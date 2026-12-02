@@ -1,0 +1,16 @@
+UniSU Dual-Boundary License Notice
+==================================
+
+1. Kernel Module (`kmod/` and kernel-mode builds of `include/`):
+   Licensed under the GNU General Public License v2.0 only (`SPDX-License-Identifier: GPL-2.0-only`),
+   with `include/unisu_uapi.h` carrying the standard Linux syscall UAPI exception
+   (`SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note`).
+
+2. Userspace Broker, CLI, Scripts, Tests, and Documentation (`userspace/`, `scripts/`, `tests/`, `README*`):
+   Licensed under the Apache License, Version 2.0 (`SPDX-License-Identifier: Apache-2.0`).
+   You may obtain a copy of the Apache License 2.0 at:
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software distributed
+   under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+   CONDITIONS OF ANY KIND, either express or implied.

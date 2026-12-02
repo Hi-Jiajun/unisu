@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0
+# Clean-room 0-GOT Linux 6.18.32-4k companion module (.this_module == 0x680, GOT == 0)
+ccflags-y += -g0 -ffile-prefix-map=$(src)=. -fno-ident -I$(src)/../include
+
+unisu_kmod-y := unisu_policy_store.o unisu_main.o
+obj-m += unisu_kmod.o

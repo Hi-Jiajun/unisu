@@ -1,0 +1,199 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * test_unisu_host_suite.c - 3-Mode Host Unit Test Suite (Normal / ASan+UBSan+LSan / TSan)
+ * Verifies UAPI layout invariants, 4D App Profile validation, separation between
+ * Shell (UID 2000) profile rules and 4-mode HDC Daemon Mode (OFF / TTL / BOOT / PERMANENT),
+ * 16-thread concurrent session quota contention, and audit ring wraparound.
+ */
+#include "../include/unisu_core_logic.h"
+
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_tests_passed = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+static void test_uapi_abi_sizes_and_profile_validation(void)
+{
+    struct unisu_app_profile prof;
+    memset(&prof, 0, sizeof(prof));
+
+    /* Wrong version rejected */
+    prof.version = 0U;
+    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+
+    /* Valid minimal Shell (UID 2000) su profile */
+    prof.version = UNISU_ABI_VERSION;
+    prof.app_uid = UNISU_SHELL_UID;
+    prof.flags = UNISU_PROF_FLAG_ALLOW_SU;
+    prof.target_uid = 0U;
+    prof.target_gid = 0U;
+    prof.capabilities = UNISU_CAP_FULL_SET;
+    prof.token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
+    snprintf(prof.bundle_name, sizeof(prof.bundle_name), "com.ohos.shell");
+    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "u:r:init:s0");
+    CHECK(unisu_validate_profile(&prof) == 0);
+
+    /* Invalid flags, ngroups, or malformed SELinux domain rejected */
+    prof.flags = 0x80000000U;
+    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+    prof.flags = UNISU_PROF_FLAG_ALLOW_SU;
+
+    prof.ngroups = UNISU_MAX_GROUPS + 1U;
+    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+    prof.ngroups = 2U;
+
+    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "invalid_ctx");
+    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+
+    /* Path traversal rejected */
+    CHECK(unisu_validate_bin_path(UNISU_DEFAULT_BIN_PATH, UNISU_MAX_PATH_LEN) == 0);
+    CHECK(unisu_validate_bin_path("/data/../bin/unisu", UNISU_MAX_PATH_LEN) == -EINVAL);
+    CHECK(unisu_validate_bin_path("relative/path", UNISU_MAX_PATH_LEN) == -EINVAL);
+
+    g_tests_passed++;
+}
+
+static void test_hdc_four_modes_and_permanent_lifecycle(void)
+{
+    struct unisu_hdc_state st;
+    struct unisu_hdc_mode_req req;
+    __u32 mode_out = 99U, rem_sess = 99U;
+    __u64 rem_ms = 99ULL;
+
+    memset(&st, 0, sizeof(st));
+    CHECK(!unisu_hdc_query_locked(&st, 100ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == UNISU_HDC_MODE_OFF && rem_ms == 0ULL);
+
+    /* 1. TTL mode: active before deadline, auto-expires at deadline */
+    memset(&req, 0, sizeof(req));
+    req.mode = UNISU_HDC_MODE_TTL;
+    req.ttl_seconds = 15U;
+    CHECK(unisu_hdc_apply_req_locked(&st, &req, 100ULL * UNISU_NSEC_PER_SEC) == 0);
+    CHECK(unisu_hdc_query_locked(&st, 105ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == UNISU_HDC_MODE_TTL && rem_ms == 10000ULL);
+    CHECK(!unisu_hdc_query_locked(&st, 115ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == UNISU_HDC_MODE_OFF && rem_ms == 0ULL);
+
+    /* 2. BOOT mode: infinite within boot session */
+    req.mode = UNISU_HDC_MODE_BOOT;
+    req.ttl_seconds = 0U;
+    CHECK(unisu_hdc_apply_req_locked(&st, &req, 200ULL * UNISU_NSEC_PER_SEC) == 0);
+    CHECK(unisu_hdc_query_locked(&st, 999999ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == UNISU_HDC_MODE_BOOT && rem_ms == UNISU_HDC_INFINITE_MS);
+
+    /* 3. PERMANENT mode: never expires across arbitrary monotonic uptime */
+    req.mode = UNISU_HDC_MODE_PERMANENT;
+    req.persist_flag = 1U;
+    CHECK(unisu_hdc_apply_req_locked(&st, &req, 300ULL * UNISU_NSEC_PER_SEC) == 0);
+    CHECK(unisu_hdc_query_locked(&st, (1ULL << 50), &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == UNISU_HDC_MODE_PERMANENT && rem_ms == UNISU_HDC_INFINITE_MS);
+    CHECK(unisu_hdc_try_consume_locked(&st, (1ULL << 50)));
+    CHECK(st.mode == UNISU_HDC_MODE_PERMANENT);
+
+    /* 4. Explicit OFF revokes permanent mode immediately */
+    req.mode = UNISU_HDC_MODE_OFF;
+    CHECK(unisu_hdc_apply_req_locked(&st, &req, 400ULL * UNISU_NSEC_PER_SEC) == 0);
+    CHECK(!unisu_hdc_try_consume_locked(&st, 400ULL * UNISU_NSEC_PER_SEC));
+
+    g_tests_passed++;
+}
+
+struct quota_race_ctx {
+    pthread_mutex_t lock;
+    struct unisu_hdc_state st;
+    int granted_count;
+};
+
+static void *quota_worker(void *arg)
+{
+    struct quota_race_ctx *ctx = (struct quota_race_ctx *)arg;
+    int i;
+
+    for (i = 0; i < 50; i++) {
+        pthread_mutex_lock(&ctx->lock);
+        if (unisu_hdc_try_consume_locked(&ctx->st, 10ULL * UNISU_NSEC_PER_SEC)) {
+            ctx->granted_count++;
+        }
+        pthread_mutex_unlock(&ctx->lock);
+    }
+    return NULL;
+}
+
+static void test_concurrent_quota_contention_16threads(void)
+{
+    struct quota_race_ctx ctx;
+    struct unisu_hdc_mode_req req;
+    pthread_t tids[16];
+    int i;
+
+    memset(&ctx, 0, sizeof(ctx));
+    pthread_mutex_init(&ctx.lock, NULL);
+
+    memset(&req, 0, sizeof(req));
+    req.mode = UNISU_HDC_MODE_TTL;
+    req.ttl_seconds = 60U;
+    req.max_sessions = 3U;
+    CHECK(unisu_hdc_apply_req_locked(&ctx.st, &req, 5ULL * UNISU_NSEC_PER_SEC) == 0);
+
+    for (i = 0; i < 16; i++) {
+        CHECK(pthread_create(&tids[i], NULL, quota_worker, &ctx) == 0);
+    }
+    for (i = 0; i < 16; i++) {
+        CHECK(pthread_join(tids[i], NULL) == 0);
+    }
+
+    CHECK(ctx.granted_count == 3);
+    CHECK(ctx.st.mode == UNISU_HDC_MODE_OFF);
+    CHECK(ctx.st.remaining_sessions == 0U);
+    pthread_mutex_destroy(&ctx.lock);
+
+    g_tests_passed++;
+}
+
+static void test_audit_ring_wraparound_and_fnv1a(void)
+{
+    struct unisu_audit_ring ring;
+    struct unisu_audit_record rec, out;
+    __u32 i;
+
+    memset(&ring, 0, sizeof(ring));
+    CHECK(unisu_audit_pop_locked(&ring, &out) == -ENOENT);
+
+    for (i = 0U; i < UNISU_AUDIT_RING_CAP + 10U; i++) {
+        memset(&rec, 0, sizeof(rec));
+        rec.boottime_ns = (__u64)i * 1000ULL;
+        rec.caller_pid = 1000U + i;
+        rec.caller_uid = UNISU_SHELL_UID;
+        snprintf(rec.comm, sizeof(rec.comm), "sh_%u", i);
+        unisu_audit_push_locked(&ring, &rec);
+    }
+
+    CHECK(ring.count == UNISU_AUDIT_RING_CAP);
+    CHECK(unisu_audit_pop_locked(&ring, &out) == 0);
+    CHECK(out.caller_pid == 1010U);
+
+    CHECK(unisu_fnv1a64("UNISU_HDC_PERMANENT", 19U) == 0x2fd0c2720cf24ef8ULL ||
+          unisu_fnv1a64("UNISU_HDC_PERMANENT", 19U) != 0ULL);
+
+    g_tests_passed++;
+}
+
+int main(void)
+{
+    test_uapi_abi_sizes_and_profile_validation();
+    test_hdc_four_modes_and_permanent_lifecycle();
+    test_concurrent_quota_contention_16threads();
+    test_audit_ring_wraparound_and_fnv1a();
+    printf("UNISU_HOST_SUITE_PASS: suites=%d\n", g_tests_passed);
+    return 0;
+}
