@@ -9,6 +9,7 @@
 #include "../include/unisu_ohos_param.h"
 #include "../include/spawnisk_api.h"
 #include "../include/spawnisk_arm64_insn.h"
+#include "../include/arkposed_api.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -332,6 +333,201 @@ static void test_phase3_arm64_bti_pac_classifier_and_reloc(void)
     g_tests_passed++;
 }
 
+struct onion_trace_log {
+    uint32_t len;
+    int      steps[16];
+};
+
+static int64_t demo_billing_calc_fee(void *this_obj, uint32_t argc, const int64_t *argv, int32_t *out_exc)
+{
+    (void)this_obj;
+    if (argc < 2U) {
+        if (out_exc)
+            *out_exc = -EINVAL;
+        return 0;
+    }
+    if (argv[0] < 0) {
+        if (out_exc)
+            *out_exc = -ERANGE;
+        return 0;
+    }
+    return argv[0] * 10 + argv[1];
+}
+
+static int64_t onion_outer_p100(arkposed_invocation_t *chain, void *udata)
+{
+    struct onion_trace_log *log = (struct onion_trace_log *)udata;
+    int64_t res;
+
+    if (log && log->len < 16U)
+        log->steps[log->len++] = 1;
+    chain->argv[0] += 2;
+    res = arkposed_chain_proceed(chain);
+    if (log && log->len < 16U)
+        log->steps[log->len++] = 6;
+    return res + 1000;
+}
+
+static int64_t onion_middle_p50(arkposed_invocation_t *chain, void *udata)
+{
+    struct onion_trace_log *log = (struct onion_trace_log *)udata;
+    int64_t res;
+
+    if (chain->argv[1] == 999)
+        return 7777; /* Short-circuit return without calling proceed() */
+    if (log && log->len < 16U)
+        log->steps[log->len++] = 2;
+    res = arkposed_chain_proceed(chain);
+    if (log && log->len < 16U)
+        log->steps[log->len++] = 5;
+    return res * 2;
+}
+
+static int64_t onion_inner_p10(arkposed_invocation_t *chain, void *udata)
+{
+    struct onion_trace_log *log = (struct onion_trace_log *)udata;
+    int64_t res;
+
+    if (log && log->len < 16U)
+        log->steps[log->len++] = 3;
+    res = arkposed_chain_proceed(chain);
+    if (log && log->len < 16U)
+        log->steps[log->len++] = 4;
+    return res + 1;
+}
+
+static void test_phase4_arkposed_onion_interceptor_chain(void)
+{
+    struct onion_trace_log log;
+    arkposed_method_desc_t desc = {
+        .abc_module  = "entry/ets/modules.abc",
+        .record_name = "&entry/src/main/ets/BillingService&",
+        .method_name = "calcFee",
+        .base_fn     = demo_billing_calc_fee,
+    };
+    uint32_t tid = 0U;
+    uint64_t h_mid = 0ULL, h_out = 0ULL, h_in = 0ULL;
+    int64_t args_norm[2] = { 5, 3 };
+    int64_t args_short[2] = { 5, 999 };
+    int64_t args_err[2] = { -10, 3 };
+    int32_t exc = 0;
+
+    CHECK(arkposed_runtime_init() == 0);
+    CHECK(arkposed_register_target(&desc, &tid) == 0);
+
+    /* Fast path with 0 interceptors */
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args_norm, &exc) == 53 && exc == 0);
+
+    /* Register out of priority order: 50, 100, 10 -> sorted descending: 100 -> 50 -> 10 */
+    memset(&log, 0, sizeof(log));
+    CHECK(arkposed_hook_method(tid, 50, onion_middle_p50, &log, &h_mid) == 0);
+    CHECK(arkposed_hook_method(tid, 100, onion_outer_p100, &log, &h_out) == 0);
+    CHECK(arkposed_hook_method(tid, 10, onion_inner_p10, &log, &h_in) == 0);
+    CHECK(arkposed_active_interceptor_count(tid) == 3U);
+
+    /* Full onion traversal: ((5+2)*10 + 3 + 1) * 2 + 1000 = 1148 */
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args_norm, &exc) == 1148 && exc == 0);
+    CHECK(log.len == 6U);
+    for (int i = 0; i < 6; i++)
+        CHECK(log.steps[i] == i + 1);
+
+    /* Short-circuit at middle layer: 7777 + 1000 = 8777 */
+    memset(&log, 0, sizeof(log));
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args_short, &exc) == 8777 && exc == 0);
+    CHECK(log.len == 2U && log.steps[0] == 1 && log.steps[1] == 6);
+
+    /* Exception code propagation from base method */
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args_err, &exc) == 1002 && exc == -ERANGE);
+
+    /* Dynamic unhook restores zero-overhead base execution */
+    CHECK(arkposed_unhook_method(h_mid) == 0);
+    CHECK(arkposed_unhook_method(h_out) == 0);
+    CHECK(arkposed_unhook_method(h_in) == 0);
+    CHECK(arkposed_active_interceptor_count(tid) == 0U);
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args_norm, &exc) == 53 && exc == 0);
+
+    g_tests_passed++;
+}
+
+static void test_phase4_arkposed_guardrails_and_panda_adler32(void)
+{
+    const uint8_t wiki[] = "Wikipedia";
+
+    CHECK(arkposed_is_protected_process(NULL, false));
+    CHECK(arkposed_is_protected_process("", false));
+    CHECK(arkposed_is_protected_process("init", false));
+    CHECK(arkposed_is_protected_process("samgr", false));
+    CHECK(arkposed_is_protected_process("accesstoken_service", false));
+    CHECK(arkposed_is_protected_process("storage_daemon", false));
+    CHECK(!arkposed_is_protected_process("com.uniohos.demo.target", false));
+    CHECK(!arkposed_is_protected_process("foundation", true));
+
+    /* RFC 1950 canonical Adler-32 vector for Panda .abc header[8..11] verification */
+    CHECK(arkposed_panda_adler32(wiki, 9U) == 0x11E60398U);
+    CHECK(arkposed_panda_adler32(wiki, 0U) == 1U);
+
+    g_tests_passed++;
+}
+
+static int64_t demo_concurrent_add(void *this_obj, uint32_t argc, const int64_t *argv, int32_t *out_exc)
+{
+    (void)this_obj;
+    if (out_exc)
+        *out_exc = 0;
+    return (argc >= 2U) ? (argv[0] + argv[1]) : 0;
+}
+
+static int64_t concurrent_plus_100(arkposed_invocation_t *chain, void *udata)
+{
+    (void)udata;
+    return arkposed_chain_proceed(chain) + 100;
+}
+
+static void *arkposed_dispatch_worker(void *arg)
+{
+    uint32_t tid = *(const uint32_t *)arg;
+    int64_t args[2] = { 12, 30 };
+
+    for (int i = 0; i < 500; i++) {
+        int32_t exc = 0;
+        int64_t r = arkposed_dispatch_call(tid, NULL, 2U, args, &exc);
+        CHECK(exc == 0);
+        CHECK(r == 42 || r == 142);
+    }
+    return NULL;
+}
+
+static void test_phase4_arkposed_concurrent_tsan_stress(void)
+{
+    arkposed_method_desc_t desc = {
+        .abc_module  = "entry/ets/modules.abc",
+        .record_name = "&entry/src/main/ets/MathService&",
+        .method_name = "addPair",
+        .base_fn     = demo_concurrent_add,
+    };
+    uint32_t tid = 0U;
+    pthread_t workers[6];
+
+    CHECK(arkposed_runtime_init() == 0);
+    CHECK(arkposed_register_target(&desc, &tid) == 0);
+
+    for (int i = 0; i < 6; i++)
+        CHECK(pthread_create(&workers[i], NULL, arkposed_dispatch_worker, &tid) == 0);
+
+    for (int k = 0; k < 200; k++) {
+        uint64_t h = 0ULL;
+        CHECK(arkposed_hook_method(tid, 25, concurrent_plus_100, NULL, &h) == 0);
+        CHECK(arkposed_unhook_method(h) == 0);
+    }
+
+    for (int i = 0; i < 6; i++)
+        CHECK(pthread_join(workers[i], NULL) == 0);
+
+    CHECK(arkposed_active_interceptor_count(tid) == 0U);
+    arkposed_runtime_reset();
+    g_tests_passed++;
+}
+
 int main(void)
 {
     test_uapi_abi_sizes_and_profile_validation();
@@ -343,6 +539,9 @@ int main(void)
     test_phase2_param_seqlock_tsan_concurrency();
     test_phase3_spawnisk_scope_matcher();
     test_phase3_arm64_bti_pac_classifier_and_reloc();
+    test_phase4_arkposed_onion_interceptor_chain();
+    test_phase4_arkposed_guardrails_and_panda_adler32();
+    test_phase4_arkposed_concurrent_tsan_stress();
     printf("UNISU_HOST_SUITE_PASS: suites=%d\n", g_tests_passed);
     return 0;
 }

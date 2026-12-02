@@ -10,7 +10,7 @@ hygiene:
 	$(PYTHON) -B scripts/check_repo_hygiene.py --root "$(CURDIR)"
 
 host-test:
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -Iinclude tests/test_unisu_host_suite.c -o $(CURDIR)/.build_tmp_host_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -Iinclude tests/test_unisu_host_suite.c arkposed/arkposed_runtime.c -o $(CURDIR)/.build_tmp_host_test
 	$(CURDIR)/.build_tmp_host_test
 	rm -f $(CURDIR)/.build_tmp_host_test
 
