@@ -4,15 +4,18 @@
 
 `UniSU` is a clean-room, native privilege governance and runtime extension foundation designed for unlocked ARM64 devices running Linux 6.x GKI kernels with OpenHarmony / HarmonyOS NEXT (`aarch64-linux-ohos` musl userland).
 
-## Key Capabilities (Phase 1 Foundation)
+## Key Capabilities (Phase 1 & Phase 2 Foundation)
 
-1. **0-GOT KMI-Clean Kernel Policy & Session Gate (`kmod/unisu_kmod.ko`)**:
-   - Built strictly against standard exported Linux 6.x KMI symbols (`misc_register`, RCU hash tables, `ktime_get_boottime_ns`, `find_vpid`, `pid_task`, `security_cred_getsecid`, `security_secid_to_secctx` with `struct lsm_context`).
+1. **0-GOT KMI-Clean Kernel Policy, Mount Registry & UniKPM Gate (`kmod/unisu_kmod.ko`)**:
+   - Built strictly against standard exported Linux 6.x KMI symbols (`misc_register`, RCU hash/list tables, `ktime_get_boottime_ns`, `find_vpid`, `pid_task`, `security_cred_getsecid`, `security_secid_to_secctx` with `struct lsm_context`).
    - Compatible with `CONFIG_CFI=y` (Clang KCFI), `CONFIG_ARM64_BTI_KERNEL=y`, and `CONFIG_SHADOW_CALL_STACK=y` (`GOT relocations == 0`).
-2. **Four-Dimensional App Profile Enforcement (`userspace/unisu`)**:
+2. **Four-Dimensional App Profile Enforcement & Auto-Umount Stealth (`userspace/unisu`)**:
    - Authenticates callers via kernel-enforced `AF_UNIX` `SO_PEERCRED` + `/dev/unisu_ctl` `UNISU_IOC_EVAL_SESSION`, passing standard streams over `SCM_RIGHTS` without requiring any SUID binary on `nosuid` partitions.
-   - Applies least-privilege 4D profiles across Mount Namespaces (`CLONE_NEWNS` / global NS), AccessToken hooks, SELinux exec attributes, and exact 64-bit Linux capability bounding/ambient sets (`PR_CAPBSET_DROP` + `capset`).
-3. **Orthogonal Two-Layer Debug Privilege Control**:
+   - Applies least-privilege 4D profiles across Mount Namespaces (`CLONE_NEWNS` + automatic `MNT_DETACH` of registered Systemless mounts), AccessToken hooks, SELinux exec attributes, and exact 64-bit Linux capability bounding/ambient sets (`PR_CAPBSET_DROP` + `capset`).
+3. **Minimal Leaf-Subtree Systemless Engine, Anti-Bootloop Fuse & Native `resetprop`**:
+   - Never mounts `OverlayFS` on partition roots (`/`, `/system`, `/vendor`); automatically selects read-only single-file `MS_BIND` for file replacements and leaf-only `OverlayFS` when new filenames are introduced, paired with a 2-strike `boot_attempt` Safe-Mode fuse.
+   - `unisu resetprop` performs C11/TSan data-race-free `MAP_SHARED` seqlock reads and hot-overrides directly on OpenHarmony `/dev/__parameters__` (`ParamTrieHeader` / `ParamTrieNode` / `ParamNode`), including >96-byte `const.*` / `ro.*` expansion.
+4. **Orthogonal Two-Layer Debug Privilege Control**:
    - **Layer 1 (`Shell UID 2000 su` Profile)**: Keeps `hdcd` unprivileged (`uid=2000`), elevating only explicit `unisu su` invocations.
    - **Layer 2 (`HDC Direct Root Mode`, analogous to `adb root` / `hdc smode`)**: Controlled via `unisu hdc-root {--off | --ttl <sec> [--max-sessions <n>] | --boot | --permanent}`, with monotonic boottime auto-expiry and `FNV-1a64` integrity-checked persistence under `/data/uniohos/unisu/config/hdc_mode.conf`.
 

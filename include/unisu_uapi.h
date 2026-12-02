@@ -16,9 +16,17 @@ typedef uint64_t __u64;
 typedef int64_t  __s64;
 #endif
 
-#define UNISU_ABI_VERSION          1U
+#define UNISU_ABI_VERSION          2U
+#define UNISU_MIN_COMPAT_ABI       1U
 #define UNISU_REBOOT_MAGIC1        0x554E4953U  /* "UNIS" */
 #define UNISU_REBOOT_MAGIC2        0x484D4F53U  /* "HMOS" */
+
+/* Kernel module capability feature bits reported in unisu_info_resp.kmod_flags */
+#define UNISU_KMOD_CAP_POLICY_RCU  (1U << 0)
+#define UNISU_KMOD_CAP_HDC_4MODE   (1U << 1)
+#define UNISU_KMOD_CAP_LSM_AUDIT   (1U << 2)
+#define UNISU_KMOD_CAP_MOUNT_LIST  (1U << 3)
+#define UNISU_KMOD_CAP_UNIKPM      (1U << 4)
 
 /* Supercall commands passed as cmd in syscall(__NR_reboot, MAGIC1, MAGIC2, cmd, &frame) */
 #define UNISU_CMD_PING_VERSION     0x00010000U
@@ -38,6 +46,11 @@ typedef int64_t  __s64;
 #define UNISU_DEFAULT_BIN_PATH     "/data/uniohos/unisu/bin/unisu"
 #define UNISU_DEFAULT_HDC_CONF     "/data/uniohos/unisu/config/hdc_mode.conf"
 #define UNISU_DEFAULT_PROF_CONF    "/data/uniohos/unisu/config/profiles.conf"
+#define UNISU_DEFAULT_BOOT_CNT     "/data/uniohos/unisu/boot_attempt"
+#define UNISU_DEFAULT_SAFE_FLAG    "/data/uniohos/unisu/.safe_mode"
+#define UNISU_MAX_MOUNT_TARGET     256U
+#define UNISU_MAX_MOUNT_ENTRIES    256U
+#define UNISU_MAX_KPM_EXTS         16U
 
 /* Four-dimensional App Profile flags */
 #define UNISU_PROF_FLAG_ALLOW_SU           (1U << 0)
@@ -137,22 +150,53 @@ struct unisu_eval_req {
     struct unisu_app_profile resolved_profile;  /* out: resolved 4D profile to apply */
 };
 
+enum unisu_mount_kind {
+    UNISU_MNT_NONE        = 0,
+    UNISU_MNT_BIND_FILE   = 1, /* Read-only single-file MS_BIND preserving sibling 64KB EROFS */
+    UNISU_MNT_OVERLAY_DIR = 2, /* Read-only leaf-directory OverlayFS */
+    UNISU_MNT_KIND_MAX    = 2,
+};
+
+struct unisu_mount_entry_req {
+    __u32 index;                                /* in: 0-based index for GET_MOUNT_AT */
+    __u32 total_count;                          /* out: total registered mounts */
+    __u32 mount_kind;                           /* enum unisu_mount_kind */
+    __u32 flags;                                /* reserved (0) */
+    char  target_path[UNISU_MAX_MOUNT_TARGET];  /* leaf target path for MNT_DETACH auto-umount */
+};
+
+struct unisu_kpm_info_req {
+    __u32 index;                                /* in: 0-based slot index */
+    __u32 active_count;                         /* out: total registered UniKPM extensions */
+    __u32 abi_version;                          /* out: extension ABI version */
+    __u32 flags;                                /* out: extension capability flags */
+    __u64 invoke_count;                         /* out: observed event counter */
+    char  name[32];                             /* out: extension identifier */
+    char  version[16];                          /* out: semantic version */
+};
+
 _Static_assert(sizeof(struct unisu_supercall_frame) == 32, "unisu_supercall_frame size drift");
 _Static_assert(sizeof(struct unisu_app_profile) == 400, "unisu_app_profile size drift");
 _Static_assert(sizeof(struct unisu_info_resp) == 168, "unisu_info_resp size drift");
 _Static_assert(sizeof(struct unisu_hdc_mode_req) == 16, "unisu_hdc_mode_req size drift");
 _Static_assert(sizeof(struct unisu_audit_record) == 88, "unisu_audit_record size drift");
 _Static_assert(sizeof(struct unisu_eval_req) == 416, "unisu_eval_req size drift");
+_Static_assert(sizeof(struct unisu_mount_entry_req) == 272, "unisu_mount_entry_req size drift");
+_Static_assert(sizeof(struct unisu_kpm_info_req) == 72, "unisu_kpm_info_req size drift");
 
-#define UNISU_IOC_GET_INFO       _IOR(UNISU_IOCTL_MAGIC, 0x01, struct unisu_info_resp)
-#define UNISU_IOC_SET_MANAGER    _IOW(UNISU_IOCTL_MAGIC, 0x02, struct unisu_app_profile)
-#define UNISU_IOC_UPSERT_PROFILE _IOW(UNISU_IOCTL_MAGIC, 0x03, struct unisu_app_profile)
-#define UNISU_IOC_DELETE_PROFILE _IOW(UNISU_IOCTL_MAGIC, 0x04, __u32)
-#define UNISU_IOC_GET_PROFILE    _IOWR(UNISU_IOCTL_MAGIC, 0x05, struct unisu_app_profile)
-#define UNISU_IOC_SET_HDC_MODE   _IOW(UNISU_IOCTL_MAGIC, 0x06, struct unisu_hdc_mode_req)
-#define UNISU_IOC_POP_AUDIT      _IOR(UNISU_IOCTL_MAGIC, 0x07, struct unisu_audit_record)
-#define UNISU_IOC_SET_SAFE_MODE  _IOW(UNISU_IOCTL_MAGIC, 0x08, __u32)
-#define UNISU_IOC_SET_BIN_PATH   _IOW(UNISU_IOCTL_MAGIC, 0x09, struct unisu_bin_path_req)
-#define UNISU_IOC_EVAL_SESSION   _IOWR(UNISU_IOCTL_MAGIC, 0x0A, struct unisu_eval_req)
+#define UNISU_IOC_GET_INFO        _IOR(UNISU_IOCTL_MAGIC, 0x01, struct unisu_info_resp)
+#define UNISU_IOC_SET_MANAGER     _IOW(UNISU_IOCTL_MAGIC, 0x02, struct unisu_app_profile)
+#define UNISU_IOC_UPSERT_PROFILE  _IOW(UNISU_IOCTL_MAGIC, 0x03, struct unisu_app_profile)
+#define UNISU_IOC_DELETE_PROFILE  _IOW(UNISU_IOCTL_MAGIC, 0x04, __u32)
+#define UNISU_IOC_GET_PROFILE     _IOWR(UNISU_IOCTL_MAGIC, 0x05, struct unisu_app_profile)
+#define UNISU_IOC_SET_HDC_MODE    _IOW(UNISU_IOCTL_MAGIC, 0x06, struct unisu_hdc_mode_req)
+#define UNISU_IOC_POP_AUDIT       _IOR(UNISU_IOCTL_MAGIC, 0x07, struct unisu_audit_record)
+#define UNISU_IOC_SET_SAFE_MODE   _IOW(UNISU_IOCTL_MAGIC, 0x08, __u32)
+#define UNISU_IOC_SET_BIN_PATH    _IOW(UNISU_IOCTL_MAGIC, 0x09, struct unisu_bin_path_req)
+#define UNISU_IOC_EVAL_SESSION    _IOWR(UNISU_IOCTL_MAGIC, 0x0A, struct unisu_eval_req)
+#define UNISU_IOC_ADD_MOUNT_PATH  _IOW(UNISU_IOCTL_MAGIC, 0x0B, struct unisu_mount_entry_req)
+#define UNISU_IOC_CLEAR_MOUNTS    _IO(UNISU_IOCTL_MAGIC, 0x0C)
+#define UNISU_IOC_GET_MOUNT_AT    _IOWR(UNISU_IOCTL_MAGIC, 0x0D, struct unisu_mount_entry_req)
+#define UNISU_IOC_GET_KPM_INFO    _IOWR(UNISU_IOCTL_MAGIC, 0x0E, struct unisu_kpm_info_req)
 
 #endif /* UNISU_PUB_UAPI_H */

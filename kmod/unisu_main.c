@@ -59,7 +59,7 @@ static int unisu_open(struct inode *inode, struct file *filp)
 	(void)inode;
 	filp->private_data = NULL;
 
-	/* Gate /dev/unisu_ctl access strictly to root, registered manager, or allowed UIDs */
+	/* Allow allowed UIDs (e.g. UNMOUNT_MODULES child) to query mount list for MNT_DETACH */
 	if (unisu_caller_is_admin() || unisu_store_is_uid_allowed_rcu(uid) ||
 	    uid == UNISU_SHELL_UID)
 		return 0;
@@ -74,6 +74,7 @@ static int unisu_handle_eval_session(struct unisu_eval_req *req, u64 now_ns)
 	char detail[48];
 	u32 secid = 0U;
 
+	unisu_kpm_notify_eval();
 	strscpy(caller_comm, current->comm, sizeof(caller_comm));
 	if (req->caller_pid != 0U) {
 		struct task_struct *tsk;
@@ -273,6 +274,51 @@ static long unisu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (rc == 0 && copy_to_user(uarg, req, sizeof(*req)) != 0UL)
 			rc = -EFAULT;
 		kfree(req);
+		return rc;
+	}
+	case UNISU_IOC_ADD_MOUNT_PATH: {
+		struct unisu_mount_entry_req *mreq;
+		int rc;
+
+		if (!unisu_caller_is_admin())
+			return -EPERM;
+		mreq = memdup_user(uarg, sizeof(*mreq));
+		if (IS_ERR(mreq))
+			return PTR_ERR(mreq);
+		rc = unisu_store_add_mount(mreq);
+		kfree(mreq);
+		return rc;
+	}
+	case UNISU_IOC_CLEAR_MOUNTS: {
+		if (!unisu_caller_is_admin())
+			return -EPERM;
+		unisu_store_clear_mounts();
+		return 0;
+	}
+	case UNISU_IOC_GET_MOUNT_AT: {
+		struct unisu_mount_entry_req *mreq;
+		int rc;
+
+		mreq = memdup_user(uarg, sizeof(*mreq));
+		if (IS_ERR(mreq))
+			return PTR_ERR(mreq);
+		rc = unisu_store_get_mount_at(mreq);
+		if (rc == 0 && copy_to_user(uarg, mreq, sizeof(*mreq)) != 0UL)
+			rc = -EFAULT;
+		kfree(mreq);
+		return rc;
+	}
+	case UNISU_IOC_GET_KPM_INFO: {
+		struct unisu_kpm_info_req kreq;
+		int rc;
+
+		if (!unisu_caller_is_admin())
+			return -EPERM;
+		if (copy_from_user(&kreq, uarg, sizeof(kreq)) != 0UL)
+			return -EFAULT;
+		rc = unisu_store_get_kpm_info(&kreq);
+		if (rc == 0 && copy_to_user(uarg, &kreq, sizeof(kreq)) != 0UL)
+			return -EFAULT;
 		return rc;
 	}
 	default:

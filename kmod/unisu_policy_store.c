@@ -21,11 +21,22 @@ struct unisu_profile_entry {
 	struct unisu_app_profile prof;
 };
 
+struct unisu_mount_node {
+	struct list_head list;
+	struct rcu_head rcu;
+	u32 mount_kind;
+	u32 flags;
+	char target_path[UNISU_MAX_MOUNT_TARGET];
+};
+
 static struct hlist_head g_prof_buckets[UNISU_PROFILE_BUCKETS];
+static LIST_HEAD(g_mount_list);
 static DEFINE_SPINLOCK(g_store_lock);
 static atomic_t g_prof_count = ATOMIC_INIT(0);
+static atomic_t g_mount_count = ATOMIC_INIT(0);
 static atomic_t g_manager_uid = ATOMIC_INIT(~0U);
 static atomic_t g_safe_mode = ATOMIC_INIT(0);
+static atomic64_t g_kpm_eval_events = ATOMIC64_INIT(0);
 
 static struct unisu_hdc_state g_hdc_state;
 static struct unisu_audit_ring g_audit_ring;
@@ -42,13 +53,16 @@ void unisu_store_init(void)
 
 	for (i = 0U; i < UNISU_PROFILE_BUCKETS; i++)
 		INIT_HLIST_HEAD(&g_prof_buckets[i]);
+	INIT_LIST_HEAD(&g_mount_list);
 
 	memset(&g_hdc_state, 0, sizeof(g_hdc_state));
 	memset(&g_audit_ring, 0, sizeof(g_audit_ring));
 	strscpy(g_bin_path, UNISU_DEFAULT_BIN_PATH, sizeof(g_bin_path));
 	atomic_set(&g_prof_count, 0);
+	atomic_set(&g_mount_count, 0);
 	atomic_set(&g_manager_uid, ~0U);
 	atomic_set(&g_safe_mode, 0);
+	atomic64_set(&g_kpm_eval_events, 0);
 }
 
 static void free_prof_rcu(struct rcu_head *head)
@@ -58,8 +72,16 @@ static void free_prof_rcu(struct rcu_head *head)
 	kfree(ent);
 }
 
+static void free_mount_rcu(struct rcu_head *head)
+{
+	struct unisu_mount_node *mn =
+		container_of(head, struct unisu_mount_node, rcu);
+	kfree(mn);
+}
+
 void unisu_store_cleanup(void)
 {
+	struct unisu_mount_node *mpos, *mtmp;
 	unsigned long flags;
 	u32 i;
 
@@ -73,7 +95,12 @@ void unisu_store_cleanup(void)
 			call_rcu(&pos->rcu, free_prof_rcu);
 		}
 	}
+	list_for_each_entry_safe(mpos, mtmp, &g_mount_list, list) {
+		list_del_rcu(&mpos->list);
+		call_rcu(&mpos->rcu, free_mount_rcu);
+	}
 	atomic_set(&g_prof_count, 0);
+	atomic_set(&g_mount_count, 0);
 	spin_unlock_irqrestore(&g_store_lock, flags);
 
 	rcu_barrier();
@@ -234,6 +261,9 @@ void unisu_store_fill_info(struct unisu_info_resp *resp, u64 now_ns)
 
 	memset(resp, 0, sizeof(*resp));
 	resp->abi_version = UNISU_ABI_VERSION;
+	resp->kmod_flags = UNISU_KMOD_CAP_POLICY_RCU | UNISU_KMOD_CAP_HDC_4MODE |
+			   UNISU_KMOD_CAP_LSM_AUDIT | UNISU_KMOD_CAP_MOUNT_LIST |
+			   UNISU_KMOD_CAP_UNIKPM;
 	resp->active_profile_count = (u32)atomic_read(&g_prof_count);
 	resp->manager_uid = (u32)atomic_read(&g_manager_uid);
 	resp->safe_mode_active = (u32)atomic_read(&g_safe_mode);
@@ -302,4 +332,117 @@ int unisu_store_pop_audit(struct unisu_audit_record *out)
 	rc = unisu_audit_pop_locked(&g_audit_ring, out);
 	spin_unlock_irqrestore(&g_store_lock, flags);
 	return rc;
+}
+
+int unisu_store_add_mount(const struct unisu_mount_entry_req *req)
+{
+	struct unisu_mount_node *fresh, *cur;
+	unsigned long flags;
+	int rc;
+
+	if (!req)
+		return -EINVAL;
+	rc = unisu_validate_mount_target(req->target_path, sizeof(req->target_path),
+					 req->mount_kind);
+	if (rc != 0)
+		return rc;
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return -ENOMEM;
+	fresh->mount_kind = req->mount_kind;
+	fresh->flags = req->flags;
+	strscpy(fresh->target_path, req->target_path, sizeof(fresh->target_path));
+
+	spin_lock_irqsave(&g_store_lock, flags);
+	list_for_each_entry(cur, &g_mount_list, list) {
+		if (strcmp(cur->target_path, fresh->target_path) == 0) {
+			cur->mount_kind = fresh->mount_kind;
+			cur->flags = fresh->flags;
+			spin_unlock_irqrestore(&g_store_lock, flags);
+			kfree(fresh);
+			return 0;
+		}
+	}
+	if ((u32)atomic_read(&g_mount_count) >= UNISU_MAX_MOUNT_ENTRIES) {
+		spin_unlock_irqrestore(&g_store_lock, flags);
+		kfree(fresh);
+		return -ENOSPC;
+	}
+	list_add_tail_rcu(&fresh->list, &g_mount_list);
+	atomic_inc(&g_mount_count);
+	spin_unlock_irqrestore(&g_store_lock, flags);
+	return 0;
+}
+
+void unisu_store_clear_mounts(void)
+{
+	struct unisu_mount_node *pos, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_store_lock, flags);
+	list_for_each_entry_safe(pos, tmp, &g_mount_list, list) {
+		list_del_rcu(&pos->list);
+		call_rcu(&pos->rcu, free_mount_rcu);
+	}
+	atomic_set(&g_mount_count, 0);
+	spin_unlock_irqrestore(&g_store_lock, flags);
+}
+
+int unisu_store_get_mount_at(struct unisu_mount_entry_req *req)
+{
+	struct unisu_mount_node *cur;
+	u32 want_idx;
+	u32 idx = 0U;
+	int rc = -ENOENT;
+
+	if (!req)
+		return -EINVAL;
+	want_idx = req->index;
+	memset(req, 0, sizeof(*req));
+	req->index = want_idx;
+	req->total_count = (u32)atomic_read(&g_mount_count);
+	if (want_idx >= req->total_count)
+		return (req->total_count == 0U && want_idx == 0U) ? 0 : -ENOENT;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(cur, &g_mount_list, list) {
+		if (idx == want_idx) {
+			req->mount_kind = cur->mount_kind;
+			req->flags = cur->flags;
+			strscpy(req->target_path, cur->target_path,
+				sizeof(req->target_path));
+			rc = 0;
+			break;
+		}
+		idx++;
+	}
+	rcu_read_unlock();
+	return rc;
+}
+
+void unisu_kpm_notify_eval(void)
+{
+	atomic64_inc(&g_kpm_eval_events);
+}
+
+int unisu_store_get_kpm_info(struct unisu_kpm_info_req *req)
+{
+	u32 slot;
+
+	if (!req)
+		return -EINVAL;
+	slot = req->index;
+	memset(req, 0, sizeof(*req));
+	req->index = slot;
+	req->active_count = 1U;
+	if (slot != 0U)
+		return -ENOENT;
+
+	req->abi_version = UNISU_ABI_VERSION;
+	req->flags = UNISU_KMOD_CAP_LSM_AUDIT | UNISU_KMOD_CAP_UNIKPM;
+	req->invoke_count = (u64)atomic64_read(&g_kpm_eval_events);
+	strscpy(req->name, "core_lsm_observer", sizeof(req->name));
+	strscpy(req->version, "2.0.0", sizeof(req->version));
+	return 0;
 }

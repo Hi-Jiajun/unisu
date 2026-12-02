@@ -30,6 +30,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -37,6 +38,7 @@
 #include <unistd.h>
 
 #include "unisu_core_logic.h"
+#include "unisu_phase2_ops.h"
 
 #define UNISU_DEFAULT_CTL_DEV   "/dev/unisu_ctl"
 #define UNISU_DEFAULT_SOCK_PATH "/dev/unisu_sock"
@@ -217,10 +219,13 @@ static int apply_4d_profile_in_child(const struct unisu_app_profile *prof)
     uint64_t caps = prof->capabilities;
     uint32_t i;
 
-    /* Dimension 1: Mount namespace isolation or global namespace retention */
+    /* Dimension 1: Mount namespace isolation + automatic Systemless module MNT_DETACH */
     if ((prof->flags & UNISU_PROF_FLAG_UNMOUNT_MODULES) != 0U) {
-        if (unshare(CLONE_NEWNS) == 0)
+        if (unshare(CLONE_NEWNS) == 0) {
+            (void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+            (void)unisu_detach_registered_mounts(UNISU_DEFAULT_CTL_DEV);
             (void)prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0);
+        }
     } else if ((prof->flags & UNISU_PROF_FLAG_GLOBAL_MNT_NS) != 0U) {
         int ns_fd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
         if (ns_fd >= 0) {
@@ -966,6 +971,30 @@ static int cmd_id_probe(void)
     return 0;
 }
 
+static int cmd_file_probe(int argc, char **argv)
+{
+    for (int i = 2; i < argc; i++) {
+        char buf[128] = { 0 };
+        int fd = open(argv[i], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            printf("PROBE path=%s exists=0\n", argv[i]);
+        } else {
+            ssize_t r = read(fd, buf, sizeof(buf) - 1U);
+            close(fd);
+            if (r > 0) {
+                for (ssize_t k = 0; k < r; k++) {
+                    if (buf[k] == '\n' || buf[k] == '\r')
+                        buf[k] = ' ';
+                }
+                buf[r] = '\0';
+            }
+            printf("PROBE path=%s exists=1 data=%s\n", argv[i], buf);
+        }
+    }
+    fflush(stdout);
+    return 0;
+}
+
 static int cmd_selftest(void)
 {
     struct unisu_app_profile p;
@@ -998,7 +1027,8 @@ int main(int argc, char **argv)
         return cmd_client_session(argc, argv, false, 1);
 
     if (argc < 2) {
-        fprintf(stderr, "Usage: unisu {daemon|su|hdc-shell|status|hdc-root|profile|audit|--selftest}\n");
+        fprintf(stderr, "Usage: unisu {daemon|su|hdc-shell|status|hdc-root|profile|audit|"
+                        "resetprop|post-fs-data|boot-completed|mounts|kpm|--selftest}\n");
         return 2;
     }
 
@@ -1018,8 +1048,20 @@ int main(int argc, char **argv)
         return cmd_profile(argc, argv);
     if (strcmp(argv[1], "audit") == 0)
         return cmd_audit(argc, argv);
+    if (strcmp(argv[1], "resetprop") == 0)
+        return unisu_cmd_resetprop(argc, argv);
+    if (strcmp(argv[1], "post-fs-data") == 0)
+        return unisu_cmd_post_fs_data(argc, argv);
+    if (strcmp(argv[1], "boot-completed") == 0)
+        return unisu_cmd_boot_completed(argc, argv);
+    if (strcmp(argv[1], "mounts") == 0)
+        return unisu_cmd_mounts(argc, argv);
+    if (strcmp(argv[1], "kpm") == 0)
+        return unisu_cmd_kpm(argc, argv);
     if (strcmp(argv[1], "id-probe") == 0)
         return cmd_id_probe();
+    if (strcmp(argv[1], "file-probe") == 0)
+        return cmd_file_probe(argc, argv);
 
     fprintf(stderr, "unisu: unknown command '%s'\n", argv[1]);
     return 2;

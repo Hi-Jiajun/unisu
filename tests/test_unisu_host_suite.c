@@ -6,6 +6,7 @@
  * 16-thread concurrent session quota contention, and audit ring wraparound.
  */
 #include "../include/unisu_core_logic.h"
+#include "../include/unisu_ohos_param.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -188,12 +189,123 @@ static void test_audit_ring_wraparound_and_fnv1a(void)
     g_tests_passed++;
 }
 
+static void test_phase2_mount_validator_and_boot_fuse(void)
+{
+    /* #00-C redline: root and top-level partition roots strictly rejected */
+    CHECK(unisu_validate_mount_target("/", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(unisu_validate_mount_target("/system", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(unisu_validate_mount_target("/system/", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(unisu_validate_mount_target("/vendor", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(unisu_validate_mount_target("/sys_prod", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(unisu_validate_mount_target("/data/uniohos", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(unisu_validate_mount_target("/system/../etc/hosts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_BIND_FILE) == -EINVAL);
+
+    /* Valid leaf subpaths accepted */
+    CHECK(unisu_validate_mount_target("/system/fonts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(unisu_validate_mount_target("/system/etc/hosts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_BIND_FILE) == 0);
+    CHECK(unisu_validate_mount_target("/vendor/etc/wifi", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
+
+    /* Bootloop 2-strike fuse state machine */
+    CHECK(!unisu_should_trigger_boot_fuse(0U, false));
+    CHECK(unisu_should_trigger_boot_fuse(1U, false));
+    CHECK(unisu_should_trigger_boot_fuse(0U, true));
+
+    g_tests_passed++;
+}
+
+static void test_phase2_ohos_param_trie_and_growth(void)
+{
+    uint32_t sz = 65536U;
+    void *ws = calloc(1U, sz);
+    char val[512];
+    const char *long_val =
+        "HarmonyOS-NEXT-7.0-UniSU-Phase2-Const-Property-Hot-Override-"
+        "Exceeding-96-Byte-Default-Slot-Capacity-Without-Corruption";
+
+    CHECK(ws != NULL);
+    CHECK(unisu_param_ws_init(ws, sz) == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == -ENOENT);
+
+    /* Insert multiple dot-segmented keys */
+    CHECK(unisu_param_ws_set(ws, sz, "const.debuggable", "0", true) == 0);
+    /* Verify non-existent left/right sibling lookup terminates cleanly with -ENOENT */
+    CHECK(unisu_param_ws_get(ws, sz, "const.build.description", val, sizeof(val)) == -ENOENT);
+    CHECK(unisu_param_ws_get(ws, sz, "const.very_long_missing_subkey", val, sizeof(val)) == -ENOENT);
+    CHECK(unisu_param_ws_set(ws, sz, "const.product.name", "generic_arm64", true) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "persist.hdc.root", "0", true) == 0);
+
+    CHECK(unisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
+          strcmp(val, "generic_arm64") == 0);
+
+    /* In-place hot override */
+    CHECK(unisu_param_ws_set(ws, sz, "const.debuggable", "1", false) == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == 0 && strcmp(val, "1") == 0);
+
+    /* Out-of-place arena tail growth when value > 96 bytes */
+    CHECK(strlen(long_val) > UNISU_PARAM_VALUE_MAX);
+    CHECK(unisu_param_ws_set(ws, sz, "const.product.name", long_val, false) == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
+          strcmp(val, long_val) == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "persist.hdc.root", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
+
+    free(ws);
+    g_tests_passed++;
+}
+
+struct param_seqlock_ctx {
+    void *ws;
+    size_t sz;
+};
+
+static void *param_reader_thread(void *arg)
+{
+    struct param_seqlock_ctx *ctx = (struct param_seqlock_ctx *)arg;
+    char buf[128];
+
+    for (int i = 0; i < 400; i++) {
+        int rc = unisu_param_ws_get(ctx->ws, ctx->sz, "ro.secure", buf, sizeof(buf));
+        CHECK(rc == 0);
+        CHECK(strcmp(buf, "state_alpha_0000") == 0 || strcmp(buf, "state_bravo_1111") == 0);
+    }
+    return NULL;
+}
+
+static void test_phase2_param_seqlock_tsan_concurrency(void)
+{
+    struct param_seqlock_ctx ctx;
+    pthread_t readers[6];
+
+    ctx.sz = 32768U;
+    ctx.ws = calloc(1U, ctx.sz);
+    CHECK(ctx.ws != NULL);
+    CHECK(unisu_param_ws_init(ctx.ws, (uint32_t)ctx.sz) == 0);
+    CHECK(unisu_param_ws_set(ctx.ws, ctx.sz, "ro.secure", "state_alpha_0000", true) == 0);
+
+    for (int i = 0; i < 6; i++)
+        CHECK(pthread_create(&readers[i], NULL, param_reader_thread, &ctx) == 0);
+
+    for (int w = 0; w < 300; w++) {
+        const char *v = (w & 1) ? "state_bravo_1111" : "state_alpha_0000";
+        CHECK(unisu_param_ws_set(ctx.ws, ctx.sz, "ro.secure", v, false) == 0);
+    }
+
+    for (int i = 0; i < 6; i++)
+        CHECK(pthread_join(readers[i], NULL) == 0);
+
+    free(ctx.ws);
+    g_tests_passed++;
+}
+
 int main(void)
 {
     test_uapi_abi_sizes_and_profile_validation();
     test_hdc_four_modes_and_permanent_lifecycle();
     test_concurrent_quota_contention_16threads();
     test_audit_ring_wraparound_and_fnv1a();
+    test_phase2_mount_validator_and_boot_fuse();
+    test_phase2_ohos_param_trie_and_growth();
+    test_phase2_param_seqlock_tsan_concurrency();
     printf("UNISU_HOST_SUITE_PASS: suites=%d\n", g_tests_passed);
     return 0;
 }

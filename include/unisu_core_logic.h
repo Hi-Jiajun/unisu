@@ -54,7 +54,7 @@ static inline int unisu_validate_profile(const struct unisu_app_profile *prof)
 {
     if (!prof)
         return -EINVAL;
-    if (prof->version != UNISU_ABI_VERSION)
+    if (prof->version < UNISU_MIN_COMPAT_ABI || prof->version > UNISU_ABI_VERSION)
         return -EINVAL;
     if ((prof->flags & ~UNISU_PROF_VALID_FLAGS_MASK) != 0U)
         return -EINVAL;
@@ -83,6 +83,58 @@ static inline int unisu_validate_bin_path(const char *path, size_t cap)
     if (strstr(path, "..") != NULL)
         return -EINVAL;
     return 0;
+}
+
+/*
+ * Enforce #00-C EROFS 64KB PTE_CONT preservation redline:
+ * Reject root ("/") and top-level partition roots ("/system", "/vendor",
+ * "/sys_prod", "/chip_prod", "/data", "/proc", "/sys", "/dev").
+ * Only canonical leaf subpaths (depth >= 2, e.g. "/system/fonts" or
+ * "/system/etc/hosts") under allowed system partitions are permitted.
+ */
+static inline int unisu_validate_mount_target(const char *path, size_t cap, __u32 kind)
+{
+    static const char *const allowed_prefixes[] = {
+        "/system/",
+        "/vendor/",
+        "/sys_prod/",
+        "/chip_prod/",
+        "/eng_system/",
+    };
+    size_t len;
+    size_t i;
+    bool prefix_ok = false;
+
+    if (kind == UNISU_MNT_NONE || kind > UNISU_MNT_KIND_MAX)
+        return -EINVAL;
+    if (!unisu_str_is_terminated(path, cap))
+        return -EINVAL;
+    len = strlen(path);
+    if (len < 9U || path[0] != '/')
+        return -EINVAL;
+    if (len > 1U && path[len - 1U] == '/')
+        return -EINVAL;
+    if (strstr(path, "..") != NULL || strstr(path, "//") != NULL)
+        return -EINVAL;
+
+    for (i = 0U; i < sizeof(allowed_prefixes) / sizeof(allowed_prefixes[0]); i++) {
+        size_t plen = strlen(allowed_prefixes[i]);
+        if (strncmp(path, allowed_prefixes[i], plen) == 0 && path[plen] != '\0') {
+            prefix_ok = true;
+            break;
+        }
+    }
+    return prefix_ok ? 0 : -EINVAL;
+}
+
+/* Anti-bootloop threshold: >= 2 consecutive unfinished boot attempts triggers Safe Mode */
+#define UNISU_BOOTLOOP_FUSE_THRESHOLD 2U
+
+static inline bool unisu_should_trigger_boot_fuse(__u32 prev_attempts, bool manual_safe_flag)
+{
+    if (manual_safe_flag)
+        return true;
+    return (prev_attempts + 1U) >= UNISU_BOOTLOOP_FUSE_THRESHOLD;
 }
 
 /* Must be called under external spinlock/mutex */

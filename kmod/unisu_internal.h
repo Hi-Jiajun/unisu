@@ -36,4 +36,11 @@ void unisu_store_record_audit(u64 now_ns, u32 pid, u32 caller_uid,
                               const char *detail);
 int unisu_store_pop_audit(struct unisu_audit_record *out);
 
+int unisu_store_add_mount(const struct unisu_mount_entry_req *req);
+void unisu_store_clear_mounts(void);
+int unisu_store_get_mount_at(struct unisu_mount_entry_req *req);
+
+void unisu_kpm_notify_eval(void);
+int unisu_store_get_kpm_info(struct unisu_kpm_info_req *req);
+
 #endif /* UNISU_PUB_INTERNAL_H */

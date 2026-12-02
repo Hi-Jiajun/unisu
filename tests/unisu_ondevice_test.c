@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -42,6 +43,34 @@
         return 1; \
     } \
 } while (0)
+
+static void mk_dir_p(const char *p, mode_t m)
+{
+    char t[256];
+    snprintf(t, sizeof(t), "%s", p);
+    for (char *q = t + 1; *q; q++) {
+        if (*q == '/') {
+            *q = '\0';
+            (void)mkdir(t, m);
+            *q = '/';
+        }
+    }
+    (void)mkdir(t, m);
+}
+
+static int write_text_file(const char *path, const char *s)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    size_t len = strlen(s);
+    if (fd < 0)
+        return -1;
+    if (write(fd, s, len) != (ssize_t)len) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
 
 static int run_as_uid_capture(uid_t uid, gid_t gid, char *const argv[],
                               char *out_buf, size_t out_cap, int *out_exit_code)
@@ -351,6 +380,171 @@ int main(void)
         printf("[PASS] Suite 6: HDC Direct Root BOOT vs PERMANENT persistence & clean --off revocation\n");
     }
 
+    /* Suite 7: Systemless Minimal Leaf Engine (MS_BIND + OverlayFS) + UNMOUNT_MODULES Stealth */
+    {
+        char *const argv_pfd[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"post-fs-data", NULL };
+        char *const argv_bc[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"boot-completed", NULL };
+        char *const argv_mnts[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"mounts", NULL };
+        char *const argv_global_probe[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"file-probe",
+            (char *)"/system/etc/hosts", (char *)"/system/fonts/harmony_custom.ttf", NULL
+        };
+        char *const argv_stealth_su[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"su",
+            (char *)"-c", (char *)"/bin/unisu file-probe /system/etc/hosts /system/fonts/harmony_custom.ttf",
+            NULL
+        };
+
+        mk_dir_p("/system", 0755);
+        mk_dir_p("/data/uniohos", 0755);
+        TEST_REQ(mount("tmpfs", "/system", "tmpfs", 0, "size=8m") == 0, "mount /system tmpfs");
+        TEST_REQ(mount("tmpfs", "/data/uniohos", "tmpfs", 0, "size=8m") == 0, "mount /data/uniohos tmpfs");
+
+        mk_dir_p("/system/etc", 0755);
+        mk_dir_p("/system/lib64", 0755);
+        mk_dir_p("/system/fonts", 0755);
+        TEST_REQ(write_text_file("/system/etc/hosts", "stock_host") == 0, "seed stock hosts");
+        TEST_REQ(write_text_file("/system/lib64/keep_64k.so", "erofs_64k_ok") == 0, "seed 64k lib");
+        TEST_REQ(write_text_file("/system/fonts/orig.ttf", "orig_font") == 0, "seed orig font");
+
+        mk_dir_p("/data/uniohos/modules/01_hosts/system/etc", 0755);
+        TEST_REQ(write_text_file("/data/uniohos/modules/01_hosts/system/etc/hosts", "unisu_host") == 0,
+                 "seed mod hosts");
+        mk_dir_p("/data/uniohos/modules/02_fonts/system/fonts", 0755);
+        TEST_REQ(write_text_file("/data/uniohos/modules/02_fonts/system/fonts/harmony_custom.ttf", "custom_font") == 0,
+                 "seed mod font");
+
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_pfd, out, sizeof(out), &code) == 0 && code == 0,
+                 "run post-fs-data");
+        TEST_REQ(strstr(out, "bind_files=1 overlay_dirs=1") != NULL,
+                 "post-fs-data must mount 1 file MS_BIND and 1 leaf OverlayFS");
+
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_mnts, out, sizeof(out), &code) == 0 && code == 0,
+                 "list registered mounts");
+        TEST_REQ(strstr(out, "kind=bind_file target=/system/etc/hosts") != NULL &&
+                 strstr(out, "kind=overlay_dir target=/system/fonts") != NULL,
+                 "kernel RCU mount registry must hold both leaf targets");
+
+        /* Global namespace sees both Systemless overlays + original sibling file */
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_global_probe, out, sizeof(out), &code) == 0 && code == 0,
+                 "global file probe");
+        TEST_REQ(strstr(out, "path=/system/etc/hosts exists=1 data=unisu_host") != NULL &&
+                 strstr(out, "path=/system/fonts/harmony_custom.ttf exists=1 data=custom_font") != NULL,
+                 "global view must expose Systemless replacements");
+
+        /* UID 20010002 (UNMOUNT_MODULES) automatically detaches both mounts in its CLONE_NEWNS */
+        TEST_REQ(run_as_uid_capture(20010002U, 20010002U, argv_stealth_su, out, sizeof(out), &code) == 0 && code == 0,
+                 "stealth su probe as UID 20010002");
+        TEST_REQ(strstr(out, "path=/system/etc/hosts exists=1 data=stock_host") != NULL &&
+                 strstr(out, "path=/system/fonts/harmony_custom.ttf exists=0") != NULL,
+                 "UNMOUNT_MODULES child must see pure stock /system with zero module mounts");
+
+        /* Global namespace remains intact after child MNT_DETACH */
+        TEST_REQ(access("/system/fonts/harmony_custom.ttf", F_OK) == 0,
+                 "global namespace must remain intact after child MNT_DETACH");
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_bc, out, sizeof(out), &code) == 0 && code == 0,
+                 "ack boot-completed");
+        printf("[PASS] Suite 7: Systemless leaf MS_BIND + OverlayFS + UNMOUNT_MODULES MNT_DETACH stealth\n");
+    }
+
+    /* Suite 8: 3-Tier Anti-Bootloop Safe-Mode Auto-Fuse (2 unfinished boots -> disable modules) */
+    {
+        char *const argv_pfd[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"post-fs-data", NULL };
+        char *const argv_bc_clr[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"boot-completed", (char *)"--clear-safe-mode", NULL
+        };
+        struct unisu_info_resp info;
+
+        (void)umount2("/system/fonts", MNT_DETACH);
+        (void)umount2("/system/etc/hosts", MNT_DETACH);
+
+        /* Unfinished boot #1 (attempts: 0 -> 1) */
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_pfd, out, sizeof(out), &code) == 0 && code == 0,
+                 "boot attempt #1");
+        (void)umount2("/system/fonts", MNT_DETACH);
+        (void)umount2("/system/etc/hosts", MNT_DETACH);
+
+        /* Unfinished boot #2 without boot-completed -> triggers Safe-Mode Fuse! */
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_pfd, out, sizeof(out), &code) == 0 && code == 0,
+                 "boot attempt #2");
+        TEST_REQ(strstr(out, "UNISU_SAFE_MODE_FUSE_TRIGGERED attempts=2") != NULL,
+                 "2nd unfinished boot must trigger Safe-Mode Fuse");
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_GET_INFO, &info) == 0 && info.safe_mode_active == 1U,
+                 "kernel safe_mode_active must be 1");
+        TEST_REQ(access("/data/uniohos/modules/01_hosts/disable", F_OK) == 0 &&
+                 access("/data/uniohos/modules/02_fonts/disable", F_OK) == 0,
+                 "Safe-Mode Fuse must mark all modules disabled");
+        TEST_REQ(access("/system/fonts/harmony_custom.ttf", F_OK) != 0,
+                 "Safe-Mode Fuse must skip mounting modules");
+
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_bc_clr, out, sizeof(out), &code) == 0 && code == 0,
+                 "boot-completed --clear-safe-mode");
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_GET_INFO, &info) == 0 && info.safe_mode_active == 0U,
+                 "clear-safe-mode must reset kernel safe_mode_active to 0");
+
+        (void)umount2("/system", MNT_DETACH);
+        (void)umount2("/data/uniohos", MNT_DETACH);
+        printf("[PASS] Suite 8: 2-strike boot_attempt Safe-Mode auto-fuse & recovery\n");
+    }
+
+    /* Suite 9: HarmonyOS /dev/__parameters__ MAP_SHARED resetprop (in-place + >96B const expansion) */
+    {
+        const char *ws_p = "/dev/__parameters__/u:object_r:default_param:s0";
+        const char *long_banner =
+            "HarmonyOS-NEXT-7.0-UniSU-Live-MAP_SHARED-Const-Property-Hot-Override-"
+            "Exceeding-Default-96B-Slot-Capacity-Verified-On-Linux-6.18";
+        char *const argv_init[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"resetprop",
+            (char *)"--init-ws", (char *)ws_p, NULL
+        };
+        char *const argv_set1[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"resetprop",
+            (char *)"const.debuggable", (char *)"0", NULL
+        };
+        char *const argv_set2[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"resetprop",
+            (char *)"-n", (char *)"const.debuggable", (char *)"1", NULL
+        };
+        char *const argv_get1[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"resetprop",
+            (char *)"const.debuggable", NULL
+        };
+        char *const argv_set_long[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"resetprop",
+            (char *)"const.build.description", (char *)long_banner, NULL
+        };
+        char *const argv_get_long[] = {
+            (char *)UNISU_BIN_UNDER_TEST, (char *)"resetprop",
+            (char *)"const.build.description", NULL
+        };
+
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_init, out, sizeof(out), &code) == 0 && code == 0,
+                 "init /dev/__parameters__ workspace");
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_set1, out, sizeof(out), &code) == 0 && code == 0,
+                 "seed const.debuggable=0");
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_set2, out, sizeof(out), &code) == 0 && code == 0,
+                 "hot-override const.debuggable=1");
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_get1, out, sizeof(out), &code) == 0 && code == 0 &&
+                 strncmp(out, "1\n", 2U) == 0,
+                 "read back overridden const.debuggable=1");
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_set_long, out, sizeof(out), &code) == 0 && code == 0,
+                 "set >96B const.build.description");
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_get_long, out, sizeof(out), &code) == 0 && code == 0 &&
+                 strstr(out, long_banner) != NULL,
+                 "read back >96B const.build.description");
+        printf("[PASS] Suite 9: HarmonyOS /dev/__parameters__ MAP_SHARED seqlock resetprop\n");
+    }
+
+    /* Suite 10: Controlled Kernel Extension Registry (UniKPM) live telemetry */
+    {
+        char *const argv_kpm[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"kpm", NULL };
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_kpm, out, sizeof(out), &code) == 0 && code == 0,
+                 "query unisu kpm");
+        TEST_REQ(strstr(out, "unikpm_active=1 slot=0 name=core_lsm_observer version=2.0.0 abi=2") != NULL,
+                 "UniKPM core_lsm_observer must be registered and active");
+        printf("[PASS] Suite 10: UniKPM controlled kernel extension registry telemetry\n");
+    }
+
     close(ctl_fd);
     /* Stop background unisud cleanly via pidfile so /dev/unisu_ctl refcount drops to 0 */
     {
@@ -371,6 +565,6 @@ int main(void)
             close(pfd);
         }
     }
-    printf("UNISU_PUB_ONDEVICE_SUITE_SUMMARY: suites=6 failed=0 result=ALL_PASS\n");
+    printf("UNISU_PUB_ONDEVICE_SUITE_SUMMARY: suites=10 failed=0 result=ALL_PASS\n");
     return 0;
 }
