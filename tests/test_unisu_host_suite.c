@@ -7,6 +7,8 @@
  */
 #include "../include/unisu_core_logic.h"
 #include "../include/unisu_ohos_param.h"
+#include "../include/spawnisk_api.h"
+#include "../include/spawnisk_arm64_insn.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -297,6 +299,39 @@ static void test_phase2_param_seqlock_tsan_concurrency(void)
     g_tests_passed++;
 }
 
+static void test_phase3_spawnisk_scope_matcher(void)
+{
+    const char *scope_cfg =
+        "# Spawnisk module target scope\n"
+        "  com.uniohos.demo.target  \n"
+        "com.example.arkweb\n";
+
+    CHECK(spawnisk_scope_matches(scope_cfg, "com.uniohos.demo.target"));
+    CHECK(spawnisk_scope_matches(scope_cfg, "com.example.arkweb"));
+    CHECK(!spawnisk_scope_matches(scope_cfg, "com.clean.banking"));
+    CHECK(!spawnisk_scope_matches(scope_cfg, "com.uniohos.demo"));
+    CHECK(spawnisk_scope_matches("*\n", "com.any.bundle"));
+
+    g_tests_passed++;
+}
+
+static void test_phase3_arm64_bti_pac_classifier_and_reloc(void)
+{
+    uint32_t relocated = 0U;
+
+    CHECK(spawnisk_a64_classify(A64_INSN_BTI_C) == A64_CLASS_BTI_PAD);
+    CHECK(spawnisk_a64_classify(A64_INSN_PACIBSP) == A64_CLASS_PAC_SIGN);
+    CHECK(spawnisk_a64_classify(0x90000008U) == A64_CLASS_PC_REL_ADRP);
+    CHECK(spawnisk_a64_classify(0x14000010U) == A64_CLASS_PC_REL_BRANCH);
+    CHECK(spawnisk_a64_classify(A64_INSN_NOP) == A64_CLASS_PLAIN_FIXED);
+
+    /* Relocate `b +0x40` (0x14000010) from PC 0x1000 -> 0x2000 (target = 0x1040, delta = -0xfc0 = -1008 words) */
+    CHECK(spawnisk_a64_relocate_b_imm26(0x14000010U, 0x1000ULL, 0x2000ULL, &relocated) == 0);
+    CHECK(relocated == (0x14000000U | ((uint32_t)(-1008) & 0x03FFFFFFU)));
+
+    g_tests_passed++;
+}
+
 int main(void)
 {
     test_uapi_abi_sizes_and_profile_validation();
@@ -306,6 +341,8 @@ int main(void)
     test_phase2_mount_validator_and_boot_fuse();
     test_phase2_ohos_param_trie_and_growth();
     test_phase2_param_seqlock_tsan_concurrency();
+    test_phase3_spawnisk_scope_matcher();
+    test_phase3_arm64_bti_pac_classifier_and_reloc();
     printf("UNISU_HOST_SUITE_PASS: suites=%d\n", g_tests_passed);
     return 0;
 }

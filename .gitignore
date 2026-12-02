@@ -29,5 +29,7 @@ build/
 /unisu
 /unisu_ondevice_test
 /unisu_ondevice_test
+/spawnisk_ondevice_test
+/spawnisk_ondevice_test
 !*.c
 !*.h
