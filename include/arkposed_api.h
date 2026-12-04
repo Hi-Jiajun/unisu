@@ -86,11 +86,17 @@ static inline uint32_t arkposed_panda_adler32(const uint8_t *data, size_t len)
     return (b << 16) | a;
 }
 
+typedef enum {
+    ARKPOSED_EXC_PROTECTIVE  = 0, /* Default: isolate interceptor-side faults & fall back to base */
+    ARKPOSED_EXC_PASSTHROUGH = 1, /* Debug: propagate interceptor-side exceptions verbatim */
+} arkposed_exception_mode_t;
+
 /* Exported runtime API implemented by libarkposed_core.z.so */
 int arkposed_runtime_init(void);
 void arkposed_runtime_reset(void);
 
 int arkposed_register_target(const arkposed_method_desc_t *desc, uint32_t *out_target_id);
+int arkposed_set_exception_mode(uint32_t target_id, arkposed_exception_mode_t mode);
 int arkposed_hook_method(uint32_t target_id, int32_t priority,
                          arkposed_interceptor_fn_t fn, void *user_data,
                          uint64_t *out_handle_id);

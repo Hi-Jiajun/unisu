@@ -176,11 +176,69 @@ static int p2_register_mount(int ctl_fd, const char *logical_path, uint32_t kind
 struct p2_mod_ctx {
     size_t mod_count;
     char   mod_paths[UNISU_MAX_MODULES][256];
-    char   sys_root[128]; /* "" for real "/", or prefix like "/mnt/test_sysroot" */
+    char   sys_root[128];   /* "" for real "/", or prefix like "/mnt/test_sysroot" */
+    char   stage_root[256]; /* Clean staging area for .replace masked directories */
     int    ctl_fd;
     uint32_t bind_count;
     uint32_t ovl_count;
+    uint32_t replace_seq;
 };
+
+static int p2_copy_entry_no_replace(const char *src_dir, const char *dst_dir)
+{
+    DIR *dp = opendir(src_dir);
+    struct dirent *de;
+
+    if (!dp)
+        return -errno;
+    p2_mkdir_p(dst_dir, 0755);
+
+    while ((de = readdir(dp)) != NULL) {
+        char sp[448];
+        char dp_out[448];
+        struct stat st;
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            strcmp(de->d_name, ".replace") == 0)
+            continue;
+        if (snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name) >= (int)sizeof(sp) ||
+            snprintf(dp_out, sizeof(dp_out), "%s/%s", dst_dir, de->d_name) >= (int)sizeof(dp_out))
+            continue;
+        if (lstat(sp, &st) != 0)
+            continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            (void)p2_copy_entry_no_replace(sp, dp_out);
+        } else if (S_ISLNK(st.st_mode)) {
+            char lbuf[384];
+            ssize_t ln = readlink(sp, lbuf, sizeof(lbuf) - 1U);
+            if (ln > 0) {
+                lbuf[ln] = '\0';
+                (void)unlink(dp_out);
+                (void)symlink(lbuf, dp_out);
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            int sfd = open(sp, O_RDONLY | O_CLOEXEC);
+            int dfd;
+            char buf[4096];
+            ssize_t r;
+            if (sfd < 0)
+                continue;
+            dfd = open(dp_out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+            if (dfd >= 0) {
+                while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+                    if (write(dfd, buf, (size_t)r) != r)
+                        break;
+                }
+                close(dfd);
+                (void)chmod(dp_out, st.st_mode & 0777);
+            }
+            close(sfd);
+        }
+    }
+    closedir(dp);
+    return 0;
+}
 
 static void p2_join_sys(const struct p2_mod_ctx *ctx, const char *logical_path,
                         char *out, size_t cap)
@@ -191,11 +249,14 @@ static void p2_join_sys(const struct p2_mod_ctx *ctx, const char *logical_path,
         snprintf(out, cap, "%s%s", ctx->sys_root, logical_path);
 }
 
-static bool p2_dir_needs_leaf_overlay(const struct p2_mod_ctx *ctx, const char *rel_no_slash)
+static bool p2_dir_needs_leaf_overlay(const struct p2_mod_ctx *ctx, const char *rel_no_slash,
+                                      bool *out_has_replace)
 {
     char real_target_dir[384];
     char logical[256];
+    bool need_ovl = false;
 
+    *out_has_replace = false;
     snprintf(logical, sizeof(logical), "/%s", rel_no_slash);
     p2_join_sys(ctx, logical, real_target_dir, sizeof(real_target_dir));
 
@@ -213,22 +274,35 @@ static bool p2_dir_needs_leaf_overlay(const struct p2_mod_ctx *ctx, const char *
 
         if (snprintf(rep_flag, sizeof(rep_flag), "%s/.replace", mdir) < (int)sizeof(rep_flag) &&
             access(rep_flag, F_OK) == 0) {
+            *out_has_replace = true;
+            need_ovl = true;
             closedir(dp);
             return true;
         }
 
         while ((de = readdir(dp)) != NULL) {
+            char mchild[448];
             char orig_child[448];
+            struct stat mst;
+            struct stat ost;
+
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
+            if (snprintf(mchild, sizeof(mchild), "%s/%s", mdir, de->d_name) < (int)sizeof(mchild) &&
+                lstat(mchild, &mst) == 0 && S_ISLNK(mst.st_mode)) {
+                need_ovl = true;
+                break;
+            }
             if (snprintf(orig_child, sizeof(orig_child), "%s/%s", real_target_dir, de->d_name) < (int)sizeof(orig_child)) {
-                if (access(orig_child, F_OK) != 0) {
-                    closedir(dp);
-                    return true;
+                if (lstat(orig_child, &ost) != 0 || S_ISLNK(ost.st_mode)) {
+                    need_ovl = true;
+                    break;
                 }
             }
         }
         closedir(dp);
+        if (need_ovl)
+            return true;
     }
     return false;
 }
@@ -237,46 +311,69 @@ static int p2_mount_subtree(struct p2_mod_ctx *ctx, const char *rel_no_slash)
 {
     char logical[256];
     char real_target[384];
+    bool has_replace = false;
 
     if (snprintf(logical, sizeof(logical), "/%s", rel_no_slash) >= (int)sizeof(logical))
         return -ENAMETOOLONG;
     p2_join_sys(ctx, logical, real_target, sizeof(real_target));
 
-    /* Check if this directory requires a leaf OverlayFS (new filenames or .replace) */
-    if (p2_dir_needs_leaf_overlay(ctx, rel_no_slash)) {
-        char lower_opt[2048];
-        size_t off = 0U;
-        unsigned layers = 0U;
+    /* Check if this directory requires a leaf OverlayFS (new filenames, symlinks, or .replace) */
+    if (p2_dir_needs_leaf_overlay(ctx, rel_no_slash, &has_replace)) {
+        char mdirs[UNISU_MAX_MODULES][384];
+        const char *mod_ptrs[UNISU_MAX_MODULES];
+        size_t layers = 0U;
 
-        /* Enforce #00-C: never mount OverlayFS on top-level /system, /vendor, etc. */
+        /* Enforce #00-C: never mount OverlayFS on top-level roots or Tier-0 64KB hot library dirs */
         if (unisu_validate_mount_target(logical, sizeof(logical), UNISU_MNT_OVERLAY_DIR) != 0) {
-            fprintf(stderr, "unisu post-fs-data: skipped forbidden top-level overlay on %s\n", logical);
+            fprintf(stderr, "unisu post-fs-data: skipped forbidden Tier-0/top-level overlay on %s\n", logical);
             return 0;
         }
 
-        off += (size_t)snprintf(lower_opt, sizeof(lower_opt), "lowerdir=");
-        /* Higher-index modules take precedence -> place first in lowerdir= */
+        /* Higher-index modules take precedence; stop collecting once a .replace layer is reached */
         for (size_t r = ctx->mod_count; r > 0U; r--) {
-            char mdir[384];
             struct stat st;
-            if (snprintf(mdir, sizeof(mdir), "%s/%s", ctx->mod_paths[r - 1U], rel_no_slash) < (int)sizeof(mdir) &&
-                stat(mdir, &st) == 0 && S_ISDIR(st.st_mode)) {
-                off += (size_t)snprintf(lower_opt + off, sizeof(lower_opt) - off,
-                                        "%s%s", (layers > 0U) ? ":" : "", mdir);
+            char rep_flag[400];
+            if (snprintf(mdirs[layers], sizeof(mdirs[layers]), "%s/%s",
+                         ctx->mod_paths[r - 1U], rel_no_slash) < (int)sizeof(mdirs[layers]) &&
+                stat(mdirs[layers], &st) == 0 && S_ISDIR(st.st_mode)) {
+                mod_ptrs[layers] = mdirs[layers];
                 layers++;
+                if (has_replace &&
+                    snprintf(rep_flag, sizeof(rep_flag), "%s/.replace", mdirs[layers - 1U]) < (int)sizeof(rep_flag) &&
+                    access(rep_flag, F_OK) == 0)
+                    break;
             }
         }
         if (layers == 0U)
             return 0;
-        snprintf(lower_opt + off, sizeof(lower_opt) - off, ":%s", real_target);
 
-        if (mount("overlay", real_target, "overlay", MS_RDONLY, lower_opt) == 0) {
-            char reg_target[256];
-            snprintf(reg_target, sizeof(reg_target), "%s",
-                     (ctx->sys_root[0] == '\0') ? logical : real_target);
-            /* Always validate logical path, register logical path when sys_root=="" */
-            (void)p2_register_mount(ctx->ctl_fd, logical, UNISU_MNT_OVERLAY_DIR);
-            ctx->ovl_count++;
+        if (has_replace) {
+            /* Mask original real_target and hide .replace sentinel via clean read-only staged dir */
+            char stage_dir[320];
+            if (snprintf(stage_dir, sizeof(stage_dir), "%s/rep_%u",
+                         ctx->stage_root, ctx->replace_seq++) >= (int)sizeof(stage_dir))
+                return -ENAMETOOLONG;
+            (void)p2_remove_tree_safe(stage_dir);
+            p2_mkdir_p(stage_dir, 0755);
+            for (size_t k = layers; k > 0U; k--)
+                (void)p2_copy_entry_no_replace(mod_ptrs[k - 1U], stage_dir);
+            if (mount(stage_dir, real_target, NULL, MS_BIND, NULL) == 0) {
+                (void)mount(NULL, real_target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
+                (void)p2_register_mount(ctx->ctl_fd, logical, UNISU_MNT_OVERLAY_DIR);
+                ctx->ovl_count++;
+            }
+            return 0;
+        }
+
+        {
+            char lower_opt[2048];
+            if (unisu_build_overlay_lowerdir(lower_opt, sizeof(lower_opt),
+                                             mod_ptrs, layers, real_target, false) != 0)
+                return -ENAMETOOLONG;
+            if (mount("overlay", real_target, "overlay", MS_RDONLY, lower_opt) == 0) {
+                (void)p2_register_mount(ctx->ctl_fd, logical, UNISU_MNT_OVERLAY_DIR);
+                ctx->ovl_count++;
+            }
         }
         return 0;
     }
@@ -385,6 +482,7 @@ int unisu_cmd_post_fs_data(int argc, char **argv)
     if (!ctx)
         return 1;
     snprintf(ctx->sys_root, sizeof(ctx->sys_root), "%s", sys_root);
+    snprintf(ctx->stage_root, sizeof(ctx->stage_root), "%s/.replace_stage", root_dir);
     ctx->ctl_fd = open(ctl_path, O_RDWR | O_CLOEXEC);
     if (ctx->ctl_fd >= 0)
         (void)ioctl(ctx->ctl_fd, UNISU_IOC_CLEAR_MOUNTS);

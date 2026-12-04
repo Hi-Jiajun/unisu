@@ -8,6 +8,9 @@
 #else
 #include <stdint.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
+#include <linux/types.h>
+#else
 typedef uint8_t  __u8;
 typedef uint16_t __u16;
 typedef uint32_t __u32;
@@ -15,11 +18,23 @@ typedef int32_t  __s32;
 typedef uint64_t __u64;
 typedef int64_t  __s64;
 #endif
+#endif
 
 #define UNISU_ABI_VERSION          2U
 #define UNISU_MIN_COMPAT_ABI       1U
-#define UNISU_REBOOT_MAGIC1        0x554E4953U  /* "UNIS" */
+#define UNISU_PRCTL_OPTION         0x554E5355U  /* "UNSU" - allowed by HarmonyOS seccomp */
+#define UNISU_REBOOT_MAGIC1        0x554E4953U  /* "UNIS" - legacy / OOT compat */
 #define UNISU_REBOOT_MAGIC2        0x484D4F53U  /* "HMOS" */
+
+/* Authorized control-handle role bitmasks bound to anon_inode private_data */
+#define UNISU_ROLE_NONE            0U
+#define UNISU_ROLE_ROOT_CLI        (1U << 0)
+#define UNISU_ROLE_SPAWN_DAEMON    (1U << 1)
+#define UNISU_ROLE_MANAGER_APP     (1U << 2)
+#define UNISU_ROLE_VALID_MASK      0x00000007U
+
+/* Default isolated SELinux privileged domain (never reuse u:r:init:s0) */
+#define UNISU_DEFAULT_ROOT_DOMAIN  "u:r:unisu_root:s0"
 
 /* Kernel module capability feature bits reported in unisu_info_resp.kmod_flags */
 #define UNISU_KMOD_CAP_POLICY_RCU  (1U << 0)
@@ -46,8 +61,11 @@ typedef int64_t  __s64;
 #define UNISU_DEFAULT_BIN_PATH     "/data/uniohos/unisu/bin/unisu"
 #define UNISU_DEFAULT_HDC_CONF     "/data/uniohos/unisu/config/hdc_mode.conf"
 #define UNISU_DEFAULT_PROF_CONF    "/data/uniohos/unisu/config/profiles.conf"
+#define UNISU_DEFAULT_HMAC_KEY     "/data/uniohos/unisu/config/.hmac.key"
 #define UNISU_DEFAULT_BOOT_CNT     "/data/uniohos/unisu/boot_attempt"
 #define UNISU_DEFAULT_SAFE_FLAG    "/data/uniohos/unisu/.safe_mode"
+#define UNISU_STAGE_LIBS_MNT       "/system/lib64/unisu_stage"
+#define UNISU_STAGE_LIBS_IMG       "/data/service/el1/public/unisu/stage_libs.erofs"
 #define UNISU_MAX_MOUNT_TARGET     256U
 #define UNISU_MAX_MOUNT_ENTRIES    256U
 #define UNISU_MAX_KPM_EXTS         16U
@@ -80,7 +98,18 @@ enum unisu_hdc_mode {
     UNISU_HDC_MODE_MAX       = 3,
 };
 
-/* Bidirectional frame exchanged via TWA_RESUME on sys_reboot supercall */
+/* Bidirectional frame exchanged via prctl(UNISU_PRCTL_OPTION, &req, ...) */
+struct unisu_prctl_req {
+    __u32 abi_version;     /* in: UNISU_ABI_VERSION; out: kernel ABI version */
+    __u32 cmd;             /* in: UNISU_CMD_PING_VERSION / UNISU_CMD_GET_CTL_FD / UNISU_CMD_ELEVATE_SELF */
+    __u32 requested_role;  /* in: UNISU_ROLE_* */
+    __u32 granted_role;    /* out: effective role bound to anon_inode fd */
+    __s32 status;          /* out: 0 on success, negative errno on failure */
+    __s32 result_fd;       /* out: O_CLOEXEC anon_inode fd */
+    __u64 flags;           /* in/out: reserved capability / diagnostic flags */
+};
+
+/* Bidirectional frame exchanged via TWA_RESUME on legacy sys_reboot supercall */
 struct unisu_supercall_frame {
     __u32 abi_version;   /* in: UNISU_ABI_VERSION; out: kernel ABI version */
     __u32 handled;       /* out: set to 1 by unisu_kmod.ko when authorized */
@@ -175,6 +204,7 @@ struct unisu_kpm_info_req {
     char  version[16];                          /* out: semantic version */
 };
 
+_Static_assert(sizeof(struct unisu_prctl_req) == 32, "unisu_prctl_req size drift");
 _Static_assert(sizeof(struct unisu_supercall_frame) == 32, "unisu_supercall_frame size drift");
 _Static_assert(sizeof(struct unisu_app_profile) == 400, "unisu_app_profile size drift");
 _Static_assert(sizeof(struct unisu_info_resp) == 168, "unisu_info_resp size drift");
@@ -197,6 +227,7 @@ _Static_assert(sizeof(struct unisu_kpm_info_req) == 72, "unisu_kpm_info_req size
 #define UNISU_IOC_ADD_MOUNT_PATH  _IOW(UNISU_IOCTL_MAGIC, 0x0B, struct unisu_mount_entry_req)
 #define UNISU_IOC_CLEAR_MOUNTS    _IO(UNISU_IOCTL_MAGIC, 0x0C)
 #define UNISU_IOC_GET_MOUNT_AT    _IOWR(UNISU_IOCTL_MAGIC, 0x0D, struct unisu_mount_entry_req)
-#define UNISU_IOC_GET_KPM_INFO    _IOWR(UNISU_IOCTL_MAGIC, 0x0E, struct unisu_kpm_info_req)
+#define UNISU_IOC_GET_KPM_INFO       _IOWR(UNISU_IOCTL_MAGIC, 0x0E, struct unisu_kpm_info_req)
+#define UNISU_IOC_DETACH_SELF_MOUNTS _IO(UNISU_IOCTL_MAGIC, 0x0F)
 
 #endif /* UNISU_PUB_UAPI_H */

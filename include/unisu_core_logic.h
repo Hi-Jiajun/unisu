@@ -87,10 +87,12 @@ static inline int unisu_validate_bin_path(const char *path, size_t cap)
 
 /*
  * Enforce #00-C EROFS 64KB PTE_CONT preservation redline:
- * Reject root ("/") and top-level partition roots ("/system", "/vendor",
- * "/sys_prod", "/chip_prod", "/data", "/proc", "/sys", "/dev").
- * Only canonical leaf subpaths (depth >= 2, e.g. "/system/fonts" or
- * "/system/etc/hosts") under allowed system partitions are permitted.
+ * 1) Reject root ("/") and top-level partition roots ("/system", "/vendor",
+ *    "/sys_prod", "/chip_prod", "/data", "/proc", "/sys", "/dev").
+ * 2) For UNISU_MNT_OVERLAY_DIR, also reject Tier-0 64KB-aligned hot library
+ *    and binary directories (e.g. "/system/lib64", "/system/bin", "/vendor/lib64")
+ *    while allowing deeper leaf subdirectories ("/system/lib64/appspawn/common",
+ *    "/system/lib64/unisu_stage", "/system/fonts") and single-file MS_BIND.
  */
 static inline int unisu_validate_mount_target(const char *path, size_t cap, __u32 kind)
 {
@@ -100,6 +102,20 @@ static inline int unisu_validate_mount_target(const char *path, size_t cap, __u3
         "/sys_prod/",
         "/chip_prod/",
         "/eng_system/",
+    };
+    static const char *const tier0_no_overlay_dirs[] = {
+        "/system/lib64",
+        "/system/lib64/platformsdk",
+        "/system/lib64/chipset-sdk",
+        "/system/lib64/chipset-pub-sdk",
+        "/system/lib64/ndk",
+        "/system/lib64/module",
+        "/system/bin",
+        "/vendor/lib64",
+        "/vendor/lib64/chipsetsdk",
+        "/vendor/bin",
+        "/sys_prod/lib64",
+        "/chip_prod/lib64",
     };
     size_t len;
     size_t i;
@@ -124,8 +140,86 @@ static inline int unisu_validate_mount_target(const char *path, size_t cap, __u3
             break;
         }
     }
-    return prefix_ok ? 0 : -EINVAL;
+    if (!prefix_ok)
+        return -EINVAL;
+
+    if (kind == UNISU_MNT_OVERLAY_DIR) {
+        for (i = 0U; i < sizeof(tier0_no_overlay_dirs) / sizeof(tier0_no_overlay_dirs[0]); i++) {
+            if (strcmp(path, tier0_no_overlay_dirs[i]) == 0)
+                return -EPERM;
+        }
+    }
+    return 0;
 }
+
+/* Safe bounded OverlayFS lowerdir= option builder with .replace masking & zero underflow */
+static inline int unisu_build_overlay_lowerdir(char *out, size_t cap,
+                                               const char *const *mod_dirs, size_t mod_count,
+                                               const char *real_target, bool has_replace)
+{
+    size_t off = 0U;
+    size_t i;
+    size_t need;
+
+    if (!out || cap < 16U || !mod_dirs || mod_count == 0U)
+        return -EINVAL;
+    if (!has_replace && (!real_target || real_target[0] != '/'))
+        return -EINVAL;
+
+    memcpy(out, "lowerdir=", 9U);
+    off = 9U;
+    out[off] = '\0';
+
+    for (i = 0U; i < mod_count; i++) {
+        size_t mlen;
+        if (!mod_dirs[i] || mod_dirs[i][0] == '\0')
+            continue;
+        mlen = strlen(mod_dirs[i]);
+        need = mlen + ((off > 9U) ? 1U : 0U);
+        if (need >= cap - off)
+            return -ENAMETOOLONG;
+        if (off > 9U)
+            out[off++] = ':';
+        memcpy(out + off, mod_dirs[i], mlen);
+        off += mlen;
+        out[off] = '\0';
+    }
+    if (off == 9U)
+        return -ENOENT;
+
+    if (!has_replace) {
+        size_t rlen = strlen(real_target);
+        if (rlen + 1U >= cap - off)
+            return -ENAMETOOLONG;
+        out[off++] = ':';
+        memcpy(out + off, real_target, rlen);
+        off += rlen;
+        out[off] = '\0';
+    }
+    return 0;
+}
+
+/* Shared persisted configuration records (single source of truth for unisu CLI & Manager N-API) */
+#define UNISU_PERSIST_HDC_MAGIC   0x554E535548444332ULL /* "UNSUHDC2" */
+#define UNISU_PERSIST_PROF_MAGIC  0x554E535550524632ULL /* "UNSUPRF2" */
+#define UNISU_MAX_PERSIST_PROFS   128U
+
+struct unisu_persisted_hdc_v2 {
+    __u64 magic;
+    __u32 version;            /* Always UNISU_ABI_VERSION (2U) */
+    __u32 permanent_enabled;  /* 1 only when UNISU_HDC_MODE_PERMANENT is active */
+    __u8  hmac_sha256[32];    /* RFC 2104 HMAC-SHA256 over bytes [0..16) */
+};
+
+struct unisu_persisted_profiles_hdr {
+    __u64 magic;
+    __u32 version;            /* Always UNISU_ABI_VERSION (2U) */
+    __u32 count;              /* 0..UNISU_MAX_PERSIST_PROFS */
+    __u8  hmac_sha256[32];    /* HMAC-SHA256 over [0..16) + count * sizeof(unisu_app_profile) */
+};
+
+_Static_assert(sizeof(struct unisu_persisted_hdc_v2) == 48, "unisu_persisted_hdc_v2 size drift");
+_Static_assert(sizeof(struct unisu_persisted_profiles_hdr) == 48, "unisu_persisted_profiles_hdr size drift");
 
 /* Anti-bootloop threshold: >= 2 consecutive unfinished boot attempts triggers Safe Mode */
 #define UNISU_BOOTLOOP_FUSE_THRESHOLD 2U

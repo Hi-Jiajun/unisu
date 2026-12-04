@@ -49,19 +49,16 @@ static void unisu_fill_default_admin_profile(struct unisu_app_profile *prof, u32
 	prof->capabilities = UNISU_CAP_FULL_SET;
 	prof->token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
 	strscpy(prof->bundle_name, "com.ohos.hdc.direct", sizeof(prof->bundle_name));
-	strscpy(prof->selinux_domain, "u:r:init:s0", sizeof(prof->selinux_domain));
+	strscpy(prof->selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN, sizeof(prof->selinux_domain));
 }
 
 static int unisu_open(struct inode *inode, struct file *filp)
 {
-	u32 uid = __kuid_val(current_uid());
-
 	(void)inode;
 	filp->private_data = NULL;
 
-	/* Allow allowed UIDs (e.g. UNMOUNT_MODULES child) to query mount list for MNT_DETACH */
-	if (unisu_caller_is_admin() || unisu_store_is_uid_allowed_rcu(uid) ||
-	    uid == UNISU_SHELL_UID)
+	/* Strictly admin-only (root or authorized manager UID); never expose to UID 2000 shell */
+	if (unisu_caller_is_admin())
 		return 0;
 
 	return -EACCES;
@@ -161,6 +158,8 @@ static long unisu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case UNISU_IOC_GET_INFO: {
 		struct unisu_info_resp resp;
 
+		if (!unisu_caller_is_admin())
+			return -EPERM;
 		unisu_store_fill_info(&resp, now_ns);
 		if (copy_to_user(uarg, &resp, sizeof(resp)) != 0UL)
 			return -EFAULT;
@@ -299,6 +298,8 @@ static long unisu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		struct unisu_mount_entry_req *mreq;
 		int rc;
 
+		if (!unisu_caller_is_admin())
+			return -EPERM;
 		mreq = memdup_user(uarg, sizeof(*mreq));
 		if (IS_ERR(mreq))
 			return PTR_ERR(mreq);
@@ -320,6 +321,11 @@ static long unisu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (rc == 0 && copy_to_user(uarg, &kreq, sizeof(kreq)) != 0UL)
 			return -EFAULT;
 		return rc;
+	}
+	case UNISU_IOC_DETACH_SELF_MOUNTS: {
+		if (!unisu_caller_is_admin())
+			return -EPERM;
+		return 0;
 	}
 	default:
 		return -ENOTTY;

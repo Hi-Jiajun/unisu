@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /*
  * test_unisu_host_suite.c - 3-Mode Host Unit Test Suite (Normal / ASan+UBSan+LSan / TSan)
  * Verifies UAPI layout invariants, 4D App Profile validation, separation between
@@ -6,6 +9,7 @@
  * 16-thread concurrent session quota contention, and audit ring wraparound.
  */
 #include "../include/unisu_core_logic.h"
+#include "../include/unisu_config_io.h"
 #include "../include/unisu_ohos_param.h"
 #include "../include/spawnisk_api.h"
 #include "../include/spawnisk_arm64_insn.h"
@@ -528,6 +532,185 @@ static void test_phase4_arkposed_concurrent_tsan_stress(void)
     g_tests_passed++;
 }
 
+static void test_s0_tier0_mount_guard_and_overlay_builder(void)
+{
+    char opt[256];
+    char tiny[20];
+    const char *mods[2] = { "/data/uniohos/modules/m2/system/fonts", "/data/uniohos/modules/m1/system/fonts" };
+
+    /* UAPI v2 prctl contract size & magic */
+    CHECK(sizeof(struct unisu_prctl_req) == 32U);
+    CHECK(UNISU_PRCTL_OPTION == 0x554E5355U);
+
+    /* #00-C Tier-0 hot shared-lib directories MUST reject OverlayFS */
+    CHECK(unisu_validate_mount_target("/system/lib64", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(unisu_validate_mount_target("/system/lib64/platformsdk", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(unisu_validate_mount_target("/system/bin", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(unisu_validate_mount_target("/vendor/lib64", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
+
+    /* Deeper leaf dirs & single-file MS_BIND inside Tier-0 remain allowed */
+    CHECK(unisu_validate_mount_target("/system/lib64/appspawn/common", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(unisu_validate_mount_target("/system/lib64/unisu_stage", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(unisu_validate_mount_target("/system/lib64/libdemo.so", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_BIND_FILE) == 0);
+
+    /* Safe lowerdir builder: normal mode appends real_target, .replace omits it, tiny buf returns -ENAMETOOLONG */
+    CHECK(unisu_build_overlay_lowerdir(opt, sizeof(opt), mods, 2U, "/system/fonts", false) == 0);
+    CHECK(strcmp(opt, "lowerdir=/data/uniohos/modules/m2/system/fonts:/data/uniohos/modules/m1/system/fonts:/system/fonts") == 0);
+    CHECK(unisu_build_overlay_lowerdir(opt, sizeof(opt), mods, 2U, "/system/fonts", true) == 0);
+    CHECK(strcmp(opt, "lowerdir=/data/uniohos/modules/m2/system/fonts:/data/uniohos/modules/m1/system/fonts") == 0);
+    CHECK(unisu_build_overlay_lowerdir(tiny, sizeof(tiny), mods, 2U, "/system/fonts", false) == -ENAMETOOLONG);
+
+    g_tests_passed++;
+}
+
+static void test_s0_rfc4231_hmac_sha256_and_config_tamper(void)
+{
+    static const uint8_t exp_sha_abc[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    static const uint8_t exp_hmac_tc2[32] = {
+        0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+        0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43
+    };
+    uint8_t digest[32];
+    const char *base_tmp = getenv("TMPDIR");
+    char dir_p[256];
+    char hdc_p[300];
+    char prof_p[300];
+    char key_p[300];
+    bool perm = false;
+
+    /* FIPS 180-4 SHA-256("abc") & RFC 4231 TC2 HMAC-SHA256 */
+    unisu_sha256("abc", 3U, digest);
+    CHECK(unisu_ct_memeq(digest, exp_sha_abc, 32U));
+    unisu_hmac_sha256("Jefe", 4U, "what do ya want for nothing?", 28U, digest);
+    CHECK(unisu_ct_memeq(digest, exp_hmac_tc2, 32U));
+
+    if (!base_tmp || base_tmp[0] == '\0')
+        base_tmp = ".";
+    snprintf(dir_p, sizeof(dir_p), "%s/unisu_s0_cfg_%d", base_tmp, (int)getpid());
+    (void)mkdir(dir_p, 0700);
+    snprintf(hdc_p, sizeof(hdc_p), "%s/hdc_mode.conf", dir_p);
+    snprintf(prof_p, sizeof(prof_p), "%s/profiles.conf", dir_p);
+    snprintf(key_p, sizeof(key_p), "%s/.hmac.key", dir_p);
+
+    /* Persisted HDC config roundtrip + single-bit tamper rejection */
+    CHECK(unisu_hdc_conf_save(hdc_p, key_p, true) == 0);
+    CHECK(unisu_hdc_conf_load(hdc_p, key_p, &perm) == 0 && perm == true);
+    {
+        int fd = open(hdc_p, O_RDWR | O_CLOEXEC);
+        uint8_t b = 0U;
+        CHECK(fd >= 0);
+        CHECK(pread(fd, &b, 1U, 12) == 1);
+        b ^= 0x01U;
+        CHECK(pwrite(fd, &b, 1U, 12) == 1);
+        close(fd);
+        CHECK(unisu_hdc_conf_load(hdc_p, key_p, &perm) == -EBADMSG);
+    }
+
+    /* Persisted profiles.conf roundtrip + tamper rejection */
+    {
+        struct unisu_app_profile in_p[2];
+        struct unisu_app_profile out_p[4];
+        uint32_t out_n = 0U;
+
+        memset(in_p, 0, sizeof(in_p));
+        in_p[0].version = UNISU_ABI_VERSION;
+        in_p[0].app_uid = 20010002U;
+        in_p[0].flags = UNISU_PROF_FLAG_ALLOW_SU | UNISU_PROF_FLAG_UNMOUNT_MODULES;
+        in_p[0].capabilities = 0x3000ULL;
+        snprintf(in_p[0].bundle_name, sizeof(in_p[0].bundle_name), "com.uniohos.netdiag");
+        snprintf(in_p[0].selinux_domain, sizeof(in_p[0].selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+
+        in_p[1].version = UNISU_ABI_VERSION;
+        in_p[1].app_uid = 2000U;
+        in_p[1].flags = UNISU_PROF_FLAG_ALLOW_SU | UNISU_PROF_FLAG_GLOBAL_MNT_NS;
+        in_p[1].capabilities = UNISU_CAP_FULL_SET;
+        snprintf(in_p[1].bundle_name, sizeof(in_p[1].bundle_name), "com.ohos.shell");
+        snprintf(in_p[1].selinux_domain, sizeof(in_p[1].selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+
+        CHECK(unisu_profiles_conf_save(prof_p, key_p, in_p, 2U) == 0);
+        CHECK(unisu_profiles_conf_load(prof_p, key_p, out_p, 4U, &out_n) == 0);
+        CHECK(out_n == 2U && out_p[0].app_uid == 20010002U &&
+              strcmp(out_p[0].selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN) == 0);
+
+        int fd = open(prof_p, O_RDWR | O_CLOEXEC);
+        uint8_t b = 0U;
+        CHECK(fd >= 0);
+        CHECK(pread(fd, &b, 1U, 56) == 1);
+        b ^= 0x80U;
+        CHECK(pwrite(fd, &b, 1U, 56) == 1);
+        close(fd);
+        CHECK(unisu_profiles_conf_load(prof_p, key_p, out_p, 4U, &out_n) == -EBADMSG);
+    }
+
+    (void)unlink(hdc_p);
+    (void)unlink(prof_p);
+    (void)unlink(key_p);
+    (void)rmdir(dir_p);
+    g_tests_passed++;
+}
+
+static int64_t retry_outer_fn(arkposed_invocation_t *chain, void *udata)
+{
+    int64_t r1, r2;
+    (void)udata;
+    chain->argv[0] = 5;
+    r1 = arkposed_chain_proceed(chain);
+    chain->argv[0] = 8;
+    r2 = arkposed_chain_proceed(chain);
+    return r1 + r2;
+}
+
+static int64_t retry_inner_plus5(arkposed_invocation_t *chain, void *udata)
+{
+    (void)udata;
+    return arkposed_chain_proceed(chain) + 5;
+}
+
+static int64_t buggy_interceptor_fn(arkposed_invocation_t *chain, void *udata)
+{
+    (void)udata;
+    chain->exception_code = -EIO;
+    return 0; /* Faults before ever calling proceed() */
+}
+
+static void test_s0_arkposed_retry_proceed_and_exception_modes(void)
+{
+    arkposed_method_desc_t desc = {
+        .abc_module  = "entry/ets/modules.abc",
+        .record_name = "&entry/src/main/ets/RetryService&",
+        .method_name = "compute",
+        .base_fn     = demo_billing_calc_fee,
+    };
+    uint32_t tid = 0U;
+    uint64_t h1 = 0ULL, h2 = 0ULL, h_bug = 0ULL;
+    int64_t args[2] = { 2, 1 };
+    int32_t exc = 0;
+
+    CHECK(arkposed_runtime_init() == 0);
+    CHECK(arkposed_register_target(&desc, &tid) == 0);
+
+    /* Multi-call retry proceed(): (5*10+1 + 5) + (8*10+1 + 5) = 56 + 86 = 142 */
+    CHECK(arkposed_hook_method(tid, 100, retry_outer_fn, NULL, &h1) == 0);
+    CHECK(arkposed_hook_method(tid, 10, retry_inner_plus5, NULL, &h2) == 0);
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args, &exc) == 142 && exc == 0);
+    CHECK(arkposed_unhook_method(h1) == 0 && arkposed_unhook_method(h2) == 0);
+
+    /* Default ARKPOSED_EXC_PROTECTIVE isolates buggy interceptor & runs base cleanly (2*10+1 = 21) */
+    CHECK(arkposed_hook_method(tid, 50, buggy_interceptor_fn, NULL, &h_bug) == 0);
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args, &exc) == 21 && exc == 0);
+
+    /* ARKPOSED_EXC_PASSTHROUGH propagates interceptor exception verbatim */
+    CHECK(arkposed_set_exception_mode(tid, ARKPOSED_EXC_PASSTHROUGH) == 0);
+    CHECK(arkposed_dispatch_call(tid, NULL, 2U, args, &exc) == 0 && exc == -EIO);
+    CHECK(arkposed_unhook_method(h_bug) == 0);
+
+    arkposed_runtime_reset();
+    g_tests_passed++;
+}
+
 int main(void)
 {
     test_uapi_abi_sizes_and_profile_validation();
@@ -542,6 +725,9 @@ int main(void)
     test_phase4_arkposed_onion_interceptor_chain();
     test_phase4_arkposed_guardrails_and_panda_adler32();
     test_phase4_arkposed_concurrent_tsan_stress();
+    test_s0_tier0_mount_guard_and_overlay_builder();
+    test_s0_rfc4231_hmac_sha256_and_config_tamper();
+    test_s0_arkposed_retry_proceed_and_exception_modes();
     printf("UNISU_HOST_SUITE_PASS: suites=%d\n", g_tests_passed);
     return 0;
 }

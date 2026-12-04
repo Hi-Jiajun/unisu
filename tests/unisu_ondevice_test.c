@@ -153,30 +153,25 @@ static int suite1_devnode_access_control(void)
     TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
              "UID 20010001 must get EACCES on /dev/unisu_ctl");
 
-    /* 1b: Shell UID 2000 can read status but gets EPERM on admin ioctls */
+    /* 1b: Unprivileged Shell UID 2000 must ALSO get EACCES on /dev/unisu_ctl (zero info/mount leak) */
     pid = fork();
     TEST_REQ(pid >= 0, "fork suite1b");
     if (pid == 0) {
-        struct unisu_info_resp info;
-        struct unisu_hdc_mode_req hreq = { .mode = UNISU_HDC_MODE_PERMANENT };
         int fd;
         if (setgroups(0, NULL) != 0 ||
             setresgid(UNISU_SHELL_UID, UNISU_SHELL_UID, UNISU_SHELL_UID) != 0 ||
             setresuid(UNISU_SHELL_UID, UNISU_SHELL_UID, UNISU_SHELL_UID) != 0)
             _exit(2);
-        fd = open(CTL_DEV_PATH, O_RDWR | O_CLOEXEC);
-        if (fd < 0)
+        fd = open(CTL_DEV_PATH, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            close(fd);
             _exit(3);
-        if (ioctl(fd, UNISU_IOC_GET_INFO, &info) != 0 || info.abi_version != UNISU_ABI_VERSION)
-            _exit(4);
-        if (ioctl(fd, UNISU_IOC_SET_HDC_MODE, &hreq) == 0 || errno != EPERM)
-            _exit(5);
-        close(fd);
-        _exit(0);
+        }
+        _exit(errno == EACCES ? 0 : 4);
     }
     TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-             "UID 2000 must read GET_INFO and get EPERM on SET_HDC_MODE");
-    printf("[PASS] Suite 1: /dev/unisu_ctl DAC + UID-gated open/ioctl enforcement\n");
+             "Unprivileged UID 2000 must get EACCES on /dev/unisu_ctl");
+    printf("[PASS] Suite 1: /dev/unisu_ctl strict admin-only open/ioctl enforcement (UID 20010001 & 2000 denied)\n");
     return 0;
 }
 
@@ -244,7 +239,7 @@ int main(void)
             (char *)"--target-gid", (char *)"3003",
             (char *)"--caps", (char *)"0x3000",
             (char *)"--unmount", (char *)"1",
-            (char *)"--domain", (char *)"u:r:init:s0",
+            (char *)"--domain", (char *)UNISU_DEFAULT_ROOT_DOMAIN,
             NULL
         };
         char *const argv_su[] = {
@@ -403,9 +398,11 @@ int main(void)
         mk_dir_p("/system/etc", 0755);
         mk_dir_p("/system/lib64", 0755);
         mk_dir_p("/system/fonts", 0755);
+        mk_dir_p("/system/rep_leaf", 0755);
         TEST_REQ(write_text_file("/system/etc/hosts", "stock_host") == 0, "seed stock hosts");
         TEST_REQ(write_text_file("/system/lib64/keep_64k.so", "erofs_64k_ok") == 0, "seed 64k lib");
         TEST_REQ(write_text_file("/system/fonts/orig.ttf", "orig_font") == 0, "seed orig font");
+        TEST_REQ(write_text_file("/system/rep_leaf/stock_gone.txt", "must_be_masked") == 0, "seed stock rep");
 
         mk_dir_p("/data/uniohos/modules/01_hosts/system/etc", 0755);
         TEST_REQ(write_text_file("/data/uniohos/modules/01_hosts/system/etc/hosts", "unisu_host") == 0,
@@ -413,11 +410,27 @@ int main(void)
         mk_dir_p("/data/uniohos/modules/02_fonts/system/fonts", 0755);
         TEST_REQ(write_text_file("/data/uniohos/modules/02_fonts/system/fonts/harmony_custom.ttf", "custom_font") == 0,
                  "seed mod font");
+        /* Negative #00-C Tier-0 test: adding new file to /system/lib64 MUST NOT mount OverlayFS on /system/lib64 */
+        mk_dir_p("/data/uniohos/modules/02_fonts/system/lib64", 0755);
+        TEST_REQ(write_text_file("/data/uniohos/modules/02_fonts/system/lib64/blocked_new.so", "no_ovl") == 0,
+                 "seed tier0 new file");
+        /* Positive .replace test: masks stock_gone.txt and hides .replace marker itself */
+        mk_dir_p("/data/uniohos/modules/03_rep/system/rep_leaf", 0755);
+        TEST_REQ(write_text_file("/data/uniohos/modules/03_rep/system/rep_leaf/.replace", "") == 0,
+                 "seed .replace");
+        TEST_REQ(write_text_file("/data/uniohos/modules/03_rep/system/rep_leaf/new_only.txt", "rep_ok") == 0,
+                 "seed replacement file");
 
         TEST_REQ(run_as_uid_capture(0U, 0U, argv_pfd, out, sizeof(out), &code) == 0 && code == 0,
                  "run post-fs-data");
-        TEST_REQ(strstr(out, "bind_files=1 overlay_dirs=1") != NULL,
-                 "post-fs-data must mount 1 file MS_BIND and 1 leaf OverlayFS");
+        TEST_REQ(strstr(out, "bind_files=1 overlay_dirs=2") != NULL,
+                 "post-fs-data must mount 1 file MS_BIND and 2 leaf overlays (fonts + rep_leaf) while skipping Tier-0 lib64");
+        TEST_REQ(access("/system/lib64/blocked_new.so", F_OK) != 0,
+                 "Tier-0 /system/lib64 must NOT be overlaid");
+        TEST_REQ(access("/system/rep_leaf/stock_gone.txt", F_OK) != 0 &&
+                 access("/system/rep_leaf/.replace", F_OK) != 0 &&
+                 access("/system/rep_leaf/new_only.txt", F_OK) == 0,
+                 ".replace must mask stock files and hide .replace marker itself");
 
         TEST_REQ(run_as_uid_capture(0U, 0U, argv_mnts, out, sizeof(out), &code) == 0 && code == 0,
                  "list registered mounts");
@@ -455,12 +468,14 @@ int main(void)
         };
         struct unisu_info_resp info;
 
+        (void)umount2("/system/rep_leaf", MNT_DETACH);
         (void)umount2("/system/fonts", MNT_DETACH);
         (void)umount2("/system/etc/hosts", MNT_DETACH);
 
         /* Unfinished boot #1 (attempts: 0 -> 1) */
         TEST_REQ(run_as_uid_capture(0U, 0U, argv_pfd, out, sizeof(out), &code) == 0 && code == 0,
                  "boot attempt #1");
+        (void)umount2("/system/rep_leaf", MNT_DETACH);
         (void)umount2("/system/fonts", MNT_DETACH);
         (void)umount2("/system/etc/hosts", MNT_DETACH);
 

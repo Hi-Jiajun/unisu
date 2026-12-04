@@ -2,33 +2,30 @@
 
 [中文说明 (Chinese Documentation)](./README.zh-CN.md)
 
-`UniSU` is a clean-room, native privilege governance and runtime extension foundation designed for unlocked ARM64 devices running Linux 6.x GKI kernels with OpenHarmony / HarmonyOS NEXT (`aarch64-linux-ohos` musl userland).
+`UniSU` is a clean-room, native privilege governance and runtime extension stack designed for unlocked ARM64 devices running Linux 6.x GKI kernels with OpenHarmony / HarmonyOS NEXT (`aarch64-linux-ohos` musl userland).
 
-## Key Capabilities (Complete Phase 1 - Phase 4 Stack)
+> **Project Maturity & Honest Implementation Status (S0 Baseline)**
+> This repository is actively progressing through an evidence-gated engineering queue (`S0 -> S4`):
+> - **Implemented & Verified Offline (Host 3-Mode Sanitizers + 4-Core SMP QEMU Linux 6.x)**: `0-GOT` KMI-clean kernel policy store (`kmod/unisu_kmod.ko`), UAPI v2 (`prctl` + `anon_inode` contract definitions), FIPS 180-4 / RFC 2104 `HMAC-SHA256` persisted configuration (`hdc_mode.conf` & `profiles.conf`), concurrent `AF_UNIX` `SO_PEERCRED` broker (`userspace/unisu`), minimal leaf-subtree Systemless engine with `.replace` masking and `#00-C` `Tier-0` OverlayFS protection, C11/TSan data-race-free `/dev/__parameters__` seqlock `resetprop`, `Spawnisk` AppSpawn stage plugin loader & ELF GOT/PLT binding, and `ArkPosed` thread-safe retry-capable Onion Interceptor Chain (`ExceptionMode.PROTECTIVE` / `PASSTHROUGH`) + Stage API 26 Manager App sources (`com.uniohos.unisu`).
+> - **In-Progress / Planned (`S1 -> S4`, Not Yet Real-Device Production Ready)**: In-kernel `prctl -> anon_inode` supercall with anti-stuffing CMS `.hap` certificate verification, in-memory SELinux `policydb` hot-injection for `Enforcing=1`, read-only loop EROFS `stage_libs.erofs` module staging, real `/system/bin/hdcd` direct elevation, `Spawnisk` 4-point zero-FD-leak lifecycle & ARM64 `bti c + pacibsp` Inline Hook, `ArkPosed` live `libruntime.z.so` PLT injection + `FunctionRef` / `mergeAbc` dual-track engine, and signed deterministic `.hap` packaging.
 
-1. **0-GOT KMI-Clean Kernel Policy, Mount Registry & UniKPM Gate (`kmod/unisu_kmod.ko`)**:
-   - Built strictly against standard exported Linux 6.x KMI symbols (`misc_register`, RCU hash/list tables, `ktime_get_boottime_ns`, `find_vpid`, `pid_task`, `security_cred_getsecid`, `security_secid_to_secctx` with `struct lsm_context`).
-   - Compatible with `CONFIG_CFI=y` (Clang KCFI), `CONFIG_ARM64_BTI_KERNEL=y`, and `CONFIG_SHADOW_CALL_STACK=y` (`GOT relocations == 0`).
-2. **Four-Dimensional App Profile Enforcement & Auto-Umount Stealth (`userspace/unisu`)**:
-   - Authenticates callers via kernel-enforced `AF_UNIX` `SO_PEERCRED` + `/dev/unisu_ctl` `UNISU_IOC_EVAL_SESSION`, passing standard streams over `SCM_RIGHTS` without requiring any SUID binary on `nosuid` partitions.
-   - Applies least-privilege 4D profiles across Mount Namespaces (`CLONE_NEWNS` + automatic `MNT_DETACH` of registered Systemless mounts), AccessToken hooks, SELinux exec attributes, and exact 64-bit Linux capability bounding/ambient sets (`PR_CAPBSET_DROP` + `capset`).
-3. **Minimal Leaf-Subtree Systemless Engine, Anti-Bootloop Fuse & Native `resetprop`**:
-   - Never mounts `OverlayFS` on partition roots (`/`, `/system`, `/vendor`); automatically selects read-only single-file `MS_BIND` for file replacements and leaf-only `OverlayFS` when new filenames are introduced, paired with a 2-strike `boot_attempt` Safe-Mode fuse.
-   - `unisu resetprop` performs C11/TSan data-race-free `MAP_SHARED` seqlock reads and hot-overrides directly on OpenHarmony `/dev/__parameters__` (`ParamTrieHeader` / `ParamTrieNode` / `ParamNode`), including >96-byte `const.*` / `ro.*` expansion.
-4. **`Spawnisk` Native AppSpawn / NWebSpawn Stage Extension Engine (`spawnisk/`)**:
-   - Registers directly with OpenHarmony `libappspawn_module_engine.so` (`AddAppSpawnHook` at `stage=31, prio=3500` post-sandbox/pre-UID-drop and `stage=33, prio=900` post-UID-drop).
-   - Enforces per-bundle scope isolation (`spawnisk/scope.conf`), automatic `MNT_DETACH` for non-scoped apps, `(dev, ino)`-scoped ELF `DT_JMPREL`/`DT_RELA` symbol rebinding, and ARM64 `BTI/PAC`-compatible dispatch adapters.
-5. **`ArkPosed` Onion Interceptor Engine & Stage Manager App (`arkposed/`, `manager-app/`)**:
-   - Thread-safe priority-ordered Onion Interceptor Chain (`libarkposed_core.z.so`, API v101) with lock-free stack-snapshot `proceed()`, core system daemon hard-exclusion guardrails, Panda `.abc` RFC 1950 `Adler-32` checksum helper, and strict-mode ArkTS SDK (`@uniohos/arkposed-api`).
-   - Native Stage Model Manager App (`com.uniohos.unisu`, API 26) backed by `libunisu_mgr_napi.z.so` and `@ohos.userIAM.userAuth` (`ATL3` biometric + PIN secondary verification).
-6. **Orthogonal Two-Layer Debug Privilege Control**:
-   - **Layer 1 (`Shell UID 2000 su` Profile)**: Keeps `hdcd` unprivileged (`uid=2000`), elevating only explicit `unisu su` invocations.
-   - **Layer 2 (`HDC Direct Root Mode`, analogous to `adb root` / `hdc smode`)**: Controlled via `unisu hdc-root {--off | --ttl <sec> [--max-sessions <n>] | --boot | --permanent}`, with monotonic boottime auto-expiry and `FNV-1a64` integrity-checked persistence under `/data/uniohos/unisu/config/hdc_mode.conf`.
+## Architecture Overview
+
+1. **Kernel Policy & Mount Registry (`kmod/unisu_kmod.ko`, `GPL-2.0-only`)**:
+   - Built strictly against standard exported Linux 6.x KMI symbols (`GOT relocations == 0`, compatible with Clang KCFI, ARM64 BTI, and Shadow Call Stack).
+   - Enforces strict admin-only control access, isolated `u:r:unisu_root:s0` default domain, RCU profile & mount tables, and monotonic boottime 4-mode `HDC Direct Root` state (`OFF` / `TTL` / `BOOT` / `PERMANENT`).
+2. **Concurrent Credential Broker, Systemless Engine & Native `resetprop` (`userspace/unisu`, `Apache-2.0`)**:
+   - Concurrent `fork()`-per-session `AF_UNIX` `SO_PEERCRED` broker with client-disconnect cleanup (`SIGHUP`/`SIGTERM` to child process group) and `HMAC-SHA256` authenticated persistence (`hdc_mode.conf`, `profiles.conf`).
+   - Leaf-subtree Systemless engine protecting partition roots and `Tier-0` shared-library directories from OverlayFS, supporting `.replace` clean masking, symlinks, and 2-strike Safe-Mode fuse.
+   - C11/TSan data-race-free `/dev/__parameters__` seqlock `resetprop` engine.
+3. **`Spawnisk` AppSpawn / NWebSpawn Stage Plugin & `ArkPosed` Onion Engine (`spawnisk/`, `arkposed/`, `manager-app/`, `Apache-2.0`)**:
+   - Native OpenHarmony `AddAppSpawnHook` stage loader with per-bundle scope isolation and `(dev, ino)` ELF dynamic symbol rebinding.
+   - Priority-ordered lock-free-snapshot Onion Interceptor Chain (`libarkposed_core.z.so`, API v101) supporting multi-call `proceed()` retries and `ARKPOSED_EXC_PROTECTIVE` fault isolation, paired with strict-mode ArkTS SDK (`@uniohos/arkposed-api`, `export type`) and Stage API 26 Manager App (`ATL3` biometric gate on all non-OFF HDC Root modes).
 
 ## Quick Verification
 
 ```bash
-# Run 12-suite host unit tests (Normal / ASan+UBSan+LSan / TSan compatible)
+# Run 15-suite host unit tests (Normal / ASan+UBSan+LSan / TSan compatible)
 cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -Iinclude tests/test_unisu_host_suite.c arkposed/arkposed_runtime.c -o test_unisu_host && ./test_unisu_host
 ```
 

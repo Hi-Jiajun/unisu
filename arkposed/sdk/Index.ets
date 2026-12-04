@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-export {
+export type {
   MethodDescriptor,
   HookOptions,
   Chain,

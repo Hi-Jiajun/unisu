@@ -19,6 +19,7 @@
 #include <grp.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -37,6 +38,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "unisu_config_io.h"
 #include "unisu_core_logic.h"
 #include "unisu_phase2_ops.h"
 
@@ -174,40 +176,85 @@ static int write_atomic_file(const char *path, const void *buf, size_t len, mode
 
 static int persist_hdc_config(const char *conf_path, bool permanent_enabled)
 {
-    struct unisu_persisted_hdc cfg;
-
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.magic = UNISU_CONF_MAGIC;
-    cfg.version = UNISU_ABI_VERSION;
-    cfg.permanent_enabled = permanent_enabled ? 1U : 0U;
-    cfg.fnv1a_tag = unisu_fnv1a64(&cfg, offsetof(struct unisu_persisted_hdc, fnv1a_tag));
-    return write_atomic_file(conf_path, &cfg, sizeof(cfg), 0600);
+    return unisu_hdc_conf_save(conf_path, NULL, permanent_enabled);
 }
 
 static int load_hdc_config(const char *conf_path, bool *out_permanent)
 {
-    struct unisu_persisted_hdc cfg;
-    uint64_t expected;
-    ssize_t r;
-    int fd;
+    return unisu_hdc_conf_load(conf_path, NULL, out_permanent);
+}
 
-    *out_permanent = false;
-    fd = open(conf_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT)
-            return 0;
-        return -errno;
+static int persist_profile_upsert(const char *prof_conf, const struct unisu_app_profile *prof)
+{
+    struct unisu_app_profile *arr = calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    uint32_t count = 0U;
+    bool replaced = false;
+    int rc;
+
+    if (!arr)
+        return -ENOMEM;
+    rc = unisu_profiles_conf_load(prof_conf, NULL, arr, UNISU_MAX_PERSIST_PROFS, &count);
+    if (rc != 0)
+        count = 0U; /* Recover cleanly if config did not exist or was corrupted */
+
+    for (uint32_t i = 0U; i < count; i++) {
+        if (arr[i].app_uid == prof->app_uid) {
+            arr[i] = *prof;
+            replaced = true;
+            break;
+        }
     }
-    r = read(fd, &cfg, sizeof(cfg));
-    close(fd);
-    if (r != (ssize_t)sizeof(cfg))
-        return -EIO;
-    if (cfg.magic != UNISU_CONF_MAGIC || cfg.version != UNISU_ABI_VERSION)
-        return -EINVAL;
-    expected = unisu_fnv1a64(&cfg, offsetof(struct unisu_persisted_hdc, fnv1a_tag));
-    if (cfg.fnv1a_tag != expected)
-        return -EBADMSG;
-    *out_permanent = (cfg.permanent_enabled == 1U);
+    if (!replaced) {
+        if (count >= UNISU_MAX_PERSIST_PROFS) {
+            free(arr);
+            return -ENOSPC;
+        }
+        arr[count++] = *prof;
+    }
+    rc = unisu_profiles_conf_save(prof_conf, NULL, arr, count);
+    free(arr);
+    return rc;
+}
+
+static int persist_profile_delete(const char *prof_conf, uint32_t app_uid)
+{
+    struct unisu_app_profile *arr = calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    uint32_t count = 0U;
+    uint32_t out_n = 0U;
+    int rc;
+
+    if (!arr)
+        return -ENOMEM;
+    rc = unisu_profiles_conf_load(prof_conf, NULL, arr, UNISU_MAX_PERSIST_PROFS, &count);
+    if (rc != 0) {
+        free(arr);
+        return 0;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        if (arr[i].app_uid != app_uid)
+            arr[out_n++] = arr[i];
+    }
+    rc = unisu_profiles_conf_save(prof_conf, NULL, arr, out_n);
+    free(arr);
+    return rc;
+}
+
+static int apply_persisted_profiles(int ctl_fd, const char *prof_conf)
+{
+    struct unisu_app_profile *arr = calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    uint32_t count = 0U;
+    int rc;
+
+    if (!arr)
+        return -ENOMEM;
+    rc = unisu_profiles_conf_load(prof_conf, NULL, arr, UNISU_MAX_PERSIST_PROFS, &count);
+    if (rc != 0) {
+        free(arr);
+        return rc;
+    }
+    for (uint32_t i = 0U; i < count; i++)
+        (void)ioctl(ctl_fd, UNISU_IOC_UPSERT_PROFILE, &arr[i]);
+    free(arr);
     return 0;
 }
 
@@ -224,7 +271,6 @@ static int apply_4d_profile_in_child(const struct unisu_app_profile *prof)
         if (unshare(CLONE_NEWNS) == 0) {
             (void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
             (void)unisu_detach_registered_mounts(UNISU_DEFAULT_CTL_DEV);
-            (void)prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0);
         }
     } else if ((prof->flags & UNISU_PROF_FLAG_GLOBAL_MNT_NS) != 0U) {
         int ns_fd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
@@ -421,6 +467,7 @@ static void handle_broker_client(int ctl_fd, int client_fd)
             if (access(sh_bin, X_OK) != 0 && access("/system/bin/sh", X_OK) == 0)
                 sh_bin = "/system/bin/sh";
 
+            (void)setpgid(0, 0);
             close(client_fd);
             close(ctl_fd);
             (void)dup2(stdio_fds[0], STDIN_FILENO);
@@ -463,15 +510,37 @@ static void handle_broker_client(int ctl_fd, int client_fd)
             _exit(127);
         } else {
             int wstatus = 0;
-            if (waitpid(pid, &wstatus, 0) < 0) {
-                wresp.decision_errno = -ECHILD;
-                wresp.exit_code = 1;
-            } else if (WIFEXITED(wstatus)) {
-                wresp.decision_errno = 0;
-                wresp.exit_code = WEXITSTATUS(wstatus);
-            } else if (WIFSIGNALED(wstatus)) {
-                wresp.decision_errno = 0;
-                wresp.exit_code = 128 + WTERMSIG(wstatus);
+            bool reaped = false;
+            bool killed_on_hup = false;
+
+            while (!reaped) {
+                pid_t wr = waitpid(pid, &wstatus, WNOHANG);
+                if (wr == pid) {
+                    reaped = true;
+                    break;
+                }
+                if (wr < 0) {
+                    wresp.decision_errno = -ECHILD;
+                    wresp.exit_code = 1;
+                    reaped = true;
+                    break;
+                }
+                {
+                    struct pollfd pfd = { .fd = client_fd, .events = POLLERR | POLLHUP };
+                    int pr = poll(&pfd, 1, 20);
+                    if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR)) && !killed_on_hup) {
+                        /* Client terminated (e.g., Ctrl+C): terminate child process group cleanly */
+                        (void)kill(-pid, SIGHUP);
+                        (void)kill(-pid, SIGTERM);
+                        killed_on_hup = true;
+                    }
+                }
+            }
+            if (wresp.decision_errno == 0) {
+                if (WIFEXITED(wstatus))
+                    wresp.exit_code = WEXITSTATUS(wstatus);
+                else if (WIFSIGNALED(wstatus))
+                    wresp.exit_code = 128 + WTERMSIG(wstatus);
             }
         }
     }
@@ -488,6 +557,7 @@ static int cmd_daemon(int argc, char **argv)
     const char *sock_path = UNISU_DEFAULT_SOCK_PATH;
     const char *pid_path = UNISU_DEFAULT_PID_PATH;
     const char *hdc_conf = UNISU_DEFAULT_HDC_CONF;
+    const char *prof_conf = UNISU_DEFAULT_PROF_CONF;
     bool background = false;
     bool perm_hdc = false;
     struct sockaddr_un addr;
@@ -505,6 +575,8 @@ static int cmd_daemon(int argc, char **argv)
             pid_path = argv[++i];
         else if (strcmp(argv[i], "--hdc-conf") == 0 && i + 1 < argc)
             hdc_conf = argv[++i];
+        else if (strcmp(argv[i], "--prof-conf") == 0 && i + 1 < argc)
+            prof_conf = argv[++i];
         else if (strcmp(argv[i], "--background") == 0)
             background = true;
     }
@@ -518,7 +590,8 @@ static int cmd_daemon(int argc, char **argv)
         return 1;
     }
 
-    /* Restore permanent HDC Direct Root mode if persisted and verified */
+    /* Restore HMAC-SHA256 verified persisted App Profiles & Permanent HDC mode */
+    (void)apply_persisted_profiles(ctl_fd, prof_conf);
     if (load_hdc_config(hdc_conf, &perm_hdc) == 0 && perm_hdc) {
         struct unisu_hdc_mode_req hreq = {
             .mode = UNISU_HDC_MODE_PERMANENT,
@@ -599,15 +672,30 @@ static int cmd_daemon(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     while (!g_daemon_stop) {
-        int cfd = accept4(srv_fd, NULL, NULL, SOCK_CLOEXEC);
+        int cfd;
+        pid_t worker;
+
+        while (waitpid(-1, NULL, WNOHANG) > 0) { }
+        cfd = accept4(srv_fd, NULL, NULL, SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        handle_broker_client(ctl_fd, cfd);
+        worker = fork();
+        if (worker == 0) {
+            close(srv_fd);
+            handle_broker_client(ctl_fd, cfd);
+            close(cfd);
+            close(ctl_fd);
+            _exit(0);
+        }
         close(cfd);
+        if (worker < 0)
+            continue;
     }
+
+    while (waitpid(-1, NULL, WNOHANG) > 0) { }
 
     close(srv_fd);
     (void)unlink(sock_path);
@@ -823,6 +911,7 @@ static int cmd_hdc_root(int argc, char **argv)
 static int cmd_profile(int argc, char **argv)
 {
     const char *ctl_path = UNISU_DEFAULT_CTL_DEV;
+    const char *prof_conf = UNISU_DEFAULT_PROF_CONF;
     const char *op;
     struct unisu_app_profile prof;
     bool set_mgr = false;
@@ -842,11 +931,13 @@ static int cmd_profile(int argc, char **argv)
     prof.capabilities = UNISU_CAP_FULL_SET;
     prof.token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
     snprintf(prof.bundle_name, sizeof(prof.bundle_name), "%s", "com.uniohos.custom");
-    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", "u:r:init:s0");
+    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
 
     for (i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
             ctl_path = argv[++i];
+        } else if (strcmp(argv[i], "--prof-conf") == 0 && i + 1 < argc) {
+            prof_conf = argv[++i];
         } else if (strcmp(argv[i], "--uid") == 0 && i + 1 < argc) {
             prof.app_uid = (uint32_t)strtoul(argv[++i], NULL, 10);
             uid_given = true;
@@ -875,6 +966,16 @@ static int cmd_profile(int argc, char **argv)
         }
     }
 
+    if (strcmp(op, "apply-persist") == 0) {
+        int rc;
+        fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+        if (fd < 0)
+            return 1;
+        rc = apply_persisted_profiles(fd, prof_conf);
+        close(fd);
+        return (rc == 0) ? 0 : 1;
+    }
+
     if (!uid_given)
         return 2;
 
@@ -888,11 +989,13 @@ static int cmd_profile(int argc, char **argv)
             close(fd);
             return 1;
         }
+        (void)persist_profile_upsert(prof_conf, &prof);
     } else if (strcmp(op, "del") == 0) {
         if (ioctl(fd, UNISU_IOC_DELETE_PROFILE, &prof.app_uid) != 0) {
             close(fd);
             return 1;
         }
+        (void)persist_profile_delete(prof_conf, prof.app_uid);
     } else if (strcmp(op, "get") == 0) {
         if (ioctl(fd, UNISU_IOC_GET_PROFILE, &prof) != 0) {
             close(fd);
@@ -1005,7 +1108,7 @@ static int cmd_selftest(void)
     p.version = UNISU_ABI_VERSION;
     p.flags = UNISU_PROF_FLAG_ALLOW_SU;
     strcpy(p.bundle_name, "com.uniohos.selftest");
-    strcpy(p.selinux_domain, "u:r:init:s0");
+    strcpy(p.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
     if (unisu_validate_profile(&p) != 0)
         return 1;
     memset(&st, 0, sizeof(st));

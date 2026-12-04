@@ -14,10 +14,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "arkposed_api.h"
 #include "spawnisk_api.h"
+#include "unisu_config_io.h"
 #include "unisu_uapi.h"
 
 struct mock_napi_module {
@@ -153,9 +155,9 @@ static int run_suite14_mgr_napi_live(void)
     int cfd;
 
     g_registered_napi_name[0] = '\0';
-    h = dlopen("/lib/libunisu_mgr_napi.z.so", RTLD_NOW);
+    h = dlopen("/lib/libunisu_mgr_napi.so", RTLD_NOW);
     if (!h) {
-        fprintf(stderr, "Suite 14 dlopen libunisu_mgr_napi.z.so failed: %s\n", dlerror());
+        fprintf(stderr, "Suite 14 dlopen libunisu_mgr_napi.so failed: %s\n", dlerror());
         return -1;
     }
     if (strcmp(g_registered_napi_name, "unisu_mgr_napi") != 0) {
@@ -181,6 +183,14 @@ static int run_suite14_mgr_napi_live(void)
         return -7;
     }
 
+    /* Verify cross-compatibility: Manager N-API persisted PERMANENT HMAC-SHA256 config readable by CLI */
+    if (f_hdc("/dev/unisu_ctl", tmp_conf, UNISU_HDC_MODE_PERMANENT, 0U, 0U) != 0)
+        return -8;
+    {
+        bool perm_loaded = false;
+        if (unisu_hdc_conf_load(tmp_conf, NULL, &perm_loaded) != 0 || !perm_loaded)
+            return -14;
+    }
     /* Restore HDC mode to OFF and delete temporary profile */
     if (f_hdc("/dev/unisu_ctl", tmp_conf, UNISU_HDC_MODE_OFF, 0U, 0U) != 0)
         return -8;

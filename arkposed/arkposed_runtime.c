@@ -28,6 +28,7 @@ struct arkposed_hook_slot {
 struct arkposed_target_entry {
     bool                      used;
     bool                      patch_active;
+    arkposed_exception_mode_t exc_mode;
     char                      abc_module[96];
     char                      record_name[128];
     char                      method_name[64];
@@ -39,6 +40,8 @@ struct arkposed_target_entry {
 /* Snapshot copied onto call stack so proceed() is lock-free and safe if unhook() occurs mid-call */
 struct arkposed_call_snapshot {
     arkposed_base_fn_t        base_fn;
+    arkposed_exception_mode_t exc_mode;
+    uint32_t                  base_called;
     uint32_t                  count;
     arkposed_interceptor_fn_t fns[ARKPOSED_MAX_INTERCEPTORS];
     void                     *udata[ARKPOSED_MAX_INTERCEPTORS];
@@ -127,6 +130,23 @@ int arkposed_register_target(const arkposed_method_desc_t *desc, uint32_t *out_t
 }
 
 __attribute__((visibility("default")))
+int arkposed_set_exception_mode(uint32_t target_id, arkposed_exception_mode_t mode)
+{
+    if (target_id >= ARKPOSED_MAX_TARGETS ||
+        (mode != ARKPOSED_EXC_PROTECTIVE && mode != ARKPOSED_EXC_PASSTHROUGH))
+        return -EINVAL;
+
+    pthread_mutex_lock(&g_ark_lock);
+    if (!g_targets[target_id].used) {
+        pthread_mutex_unlock(&g_ark_lock);
+        return -ENOENT;
+    }
+    g_targets[target_id].exc_mode = mode;
+    pthread_mutex_unlock(&g_ark_lock);
+    return 0;
+}
+
+__attribute__((visibility("default")))
 int arkposed_hook_method(uint32_t target_id, int32_t priority,
                          arkposed_interceptor_fn_t fn, void *user_data,
                          uint64_t *out_handle_id)
@@ -209,7 +229,7 @@ uint32_t arkposed_active_interceptor_count(uint32_t target_id)
 __attribute__((visibility("default")))
 int64_t arkposed_chain_proceed(arkposed_invocation_t *chain)
 {
-    const struct arkposed_call_snapshot *snap;
+    struct arkposed_call_snapshot *snap;
 
     if (!chain || !chain->internal_registry) {
         if (chain)
@@ -217,11 +237,15 @@ int64_t arkposed_chain_proceed(arkposed_invocation_t *chain)
         return 0;
     }
 
-    snap = (const struct arkposed_call_snapshot *)chain->internal_registry;
+    snap = (struct arkposed_call_snapshot *)chain->internal_registry;
     if (chain->depth_cursor < snap->count) {
         uint32_t idx = chain->depth_cursor++;
-        return snap->fns[idx](chain, snap->udata[idx]);
+        int64_t res = snap->fns[idx](chain, snap->udata[idx]);
+        /* Restore cursor upon unwind so an interceptor can safely retry proceed() */
+        chain->depth_cursor = idx;
+        return res;
     }
+    snap->base_called++;
     return snap->base_fn(chain->this_obj, chain->argc, chain->argv, &chain->exception_code);
 }
 
@@ -250,6 +274,8 @@ int64_t arkposed_dispatch_call(uint32_t target_id, void *this_obj,
         return 0;
     }
     snap.base_fn = g_targets[target_id].base_fn;
+    snap.exc_mode = g_targets[target_id].exc_mode;
+    snap.base_called = 0U;
     snap.count = 0U;
     for (size_t s = 0U; s < ARKPOSED_MAX_INTERCEPTORS && snap.count < ARKPOSED_MAX_INTERCEPTORS; s++) {
         if (g_targets[target_id].hooks[s].active) {
@@ -275,6 +301,13 @@ int64_t arkposed_dispatch_call(uint32_t target_id, void *this_obj,
     inv.internal_registry = &snap;
 
     ret = arkposed_chain_proceed(&inv);
+    /* Protective mode: isolate interceptor-side exceptions before base runs and fall back safely */
+    if (inv.exception_code != 0 && snap.base_called == 0U &&
+        snap.exc_mode == ARKPOSED_EXC_PROTECTIVE) {
+        int32_t base_exc = 0;
+        ret = snap.base_fn(this_obj, argc, argv, &base_exc);
+        inv.exception_code = base_exc;
+    }
     if (out_exception)
         *out_exception = inv.exception_code;
     return ret;

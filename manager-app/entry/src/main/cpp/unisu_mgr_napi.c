@@ -20,17 +20,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "unisu_config_io.h"
 #include "unisu_core_logic.h"
 #include "unisu_mgr_napi.h"
-
-#define UNISU_MGR_CONF_MAGIC 0x554E535543464731ULL
-
-struct mgr_persisted_hdc {
-    uint64_t magic;
-    uint32_t version;
-    uint32_t permanent_enabled;
-    uint64_t fnv1a_tag;
-};
 
 /* Minimal OpenHarmony N-API ABI structures for dynamic registration */
 typedef struct napi_env__ *napi_env;
@@ -166,7 +158,6 @@ int unisu_mgr_set_hdc_mode(const char *ctl_path, const char *conf_path,
     const char *dev = (ctl_path && ctl_path[0]) ? ctl_path : "/dev/unisu_ctl";
     const char *cfg_p = (conf_path && conf_path[0]) ? conf_path : UNISU_DEFAULT_HDC_CONF;
     struct unisu_hdc_mode_req req;
-    struct mgr_persisted_hdc pcfg;
     int fd;
 
     memset(&req, 0, sizeof(req));
@@ -185,12 +176,7 @@ int unisu_mgr_set_hdc_mode(const char *ctl_path, const char *conf_path,
     }
     close(fd);
 
-    memset(&pcfg, 0, sizeof(pcfg));
-    pcfg.magic = UNISU_MGR_CONF_MAGIC;
-    pcfg.version = 1U; /* Keep v1 config header compatibility with unisu CLI */
-    pcfg.permanent_enabled = (mode == UNISU_HDC_MODE_PERMANENT) ? 1U : 0U;
-    pcfg.fnv1a_tag = unisu_fnv1a64(&pcfg, offsetof(struct mgr_persisted_hdc, fnv1a_tag));
-    return mgr_atomic_write(cfg_p, &pcfg, sizeof(pcfg), 0600);
+    return unisu_hdc_conf_save(cfg_p, NULL, mode == UNISU_HDC_MODE_PERMANENT);
 }
 
 __attribute__((visibility("default")))
@@ -219,7 +205,7 @@ int unisu_mgr_upsert_profile(const char *ctl_path, uint32_t app_uid, const char 
     prof.capabilities = caps ? caps : UNISU_CAP_FULL_SET;
     prof.token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
     snprintf(prof.bundle_name, sizeof(prof.bundle_name), "%s", bundle_name);
-    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", "u:r:init:s0");
+    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
 
     fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd < 0)

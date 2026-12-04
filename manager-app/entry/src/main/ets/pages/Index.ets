@@ -74,8 +74,8 @@ struct Index {
   }
 
   private async switchHdcMode(mode: number, ttlSec: number, label: string): Promise<void> {
-    if (mode === 3) {
-      const passed = await BiometricGate.authenticateForPrivilegedAction('Confirm Permanent HDC Root');
+    if (mode !== 0) {
+      const passed = await BiometricGate.authenticateForPrivilegedAction(`Confirm HDC Direct Root (${label})`);
       if (!passed) {
         this.statusText = 'Biometric ATL3 check canceled';
         return;
