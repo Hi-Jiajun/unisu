@@ -4,9 +4,11 @@
  * (dev, ino)-scoped relocation table rebinding for Spawnisk modules.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <link.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@
 #include <unistd.h>
 
 #include "spawnisk_internal.h"
+#include "unisu_elf_aps2.h"
 
 #ifndef R_AARCH64_GLOB_DAT
 #define R_AARCH64_GLOB_DAT  1025U
@@ -24,30 +27,115 @@
 #ifndef R_AARCH64_JUMP_SLOT
 #define R_AARCH64_JUMP_SLOT 1026U
 #endif
+#ifndef R_X86_64_GLOB_DAT
+#define R_X86_64_GLOB_DAT   6U
+#endif
+#ifndef R_X86_64_JUMP_SLOT
+#define R_X86_64_JUMP_SLOT  7U
+#endif
 
-#define SPAWNISK_MAX_PLT_REQS 128U
+#if defined(__x86_64__)
+#define SPAWNISK_R_GLOB_DAT  R_X86_64_GLOB_DAT
+#define SPAWNISK_R_JUMP_SLOT R_X86_64_JUMP_SLOT
+#else
+#define SPAWNISK_R_GLOB_DAT  R_AARCH64_GLOB_DAT
+#define SPAWNISK_R_JUMP_SLOT R_AARCH64_JUMP_SLOT
+#endif
+
+#define SPAWNISK_MAX_PLT_REQS    128U
+#define SPAWNISK_MAX_PLT_PATCHED 256U
 
 struct spawnisk_plt_req {
     dev_t       dev;
     ino_t       ino;
-    char        symbol[128];
+    char        symbol[192];
     void       *new_func;
     void      **old_func;
     bool        applied;
 };
 
+struct spawnisk_plt_patched_slot {
+    uintptr_t   slot_addr;
+    uintptr_t   dlpi_base;
+    void       *orig_val;
+    bool        is_relro;
+};
+
+static pthread_mutex_t g_plt_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct spawnisk_plt_req g_plt_reqs[SPAWNISK_MAX_PLT_REQS];
 static size_t g_plt_req_count = 0U;
+static struct spawnisk_plt_patched_slot g_plt_patched[SPAWNISK_MAX_PLT_PATCHED];
+static size_t g_plt_patched_count = 0U;
+
+static bool spw_phdr_contains_addr(const struct dl_phdr_info *info, uintptr_t addr)
+{
+    uintptr_t base = (uintptr_t)info->dlpi_addr;
+
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type != PT_LOAD)
+            continue;
+        uintptr_t lo = base + info->dlpi_phdr[i].p_vaddr;
+        uintptr_t hi = lo + info->dlpi_phdr[i].p_memsz;
+        if (addr >= lo && addr < hi)
+            return true;
+    }
+    return false;
+}
+
+static bool spw_page_is_full_relro(uintptr_t slot_addr, uintptr_t relro_lo, uintptr_t relro_hi)
+{
+    size_t page_sz;
+    uintptr_t pbase;
+
+    if (relro_lo == 0U || relro_hi <= relro_lo)
+        return false;
+    page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    if (page_sz == 0U)
+        page_sz = 4096U;
+    pbase = slot_addr & ~(page_sz - 1U);
+    return pbase >= (relro_lo & ~(page_sz - 1U)) && (pbase + page_sz) <= relro_hi;
+}
+
+struct spw_live_check_ctx {
+    uintptr_t addr;
+    uintptr_t expected_base;
+    bool      alive;
+};
+
+static int spw_live_check_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct spw_live_check_ctx *c = (struct spw_live_check_ctx *)data;
+    (void)size;
+    if (!info || !info->dlpi_phdr)
+        return 0;
+    if ((uintptr_t)info->dlpi_addr == c->expected_base &&
+        spw_phdr_contains_addr(info, c->addr)) {
+        c->alive = true;
+        return 1;
+    }
+    return 0;
+}
+
+static bool spw_slot_mapping_is_live(uintptr_t slot_addr, uintptr_t expected_base)
+{
+    struct spw_live_check_ctx c = { slot_addr, expected_base, false };
+    (void)dl_iterate_phdr(spw_live_check_cb, &c);
+    return c.alive;
+}
 
 int spawnisk_plt_register(dev_t dev, ino_t ino, const char *symbol,
                           void *new_func, void **old_func)
 {
     struct spawnisk_plt_req *r;
 
-    if (!symbol || symbol[0] == '\0' || !new_func)
+    if (!symbol || symbol[0] == '\0' || strlen(symbol) >= sizeof(r->symbol) || !new_func)
         return -EINVAL;
-    if (g_plt_req_count >= SPAWNISK_MAX_PLT_REQS)
+
+    pthread_mutex_lock(&g_plt_lock);
+    if (g_plt_req_count >= SPAWNISK_MAX_PLT_REQS) {
+        pthread_mutex_unlock(&g_plt_lock);
         return -ENOSPC;
+    }
 
     r = &g_plt_reqs[g_plt_req_count++];
     r->dev = dev;
@@ -56,6 +144,7 @@ int spawnisk_plt_register(dev_t dev, ino_t ino, const char *symbol,
     r->new_func = new_func;
     r->old_func = old_func;
     r->applied = false;
+    pthread_mutex_unlock(&g_plt_lock);
     return 0;
 }
 
@@ -63,6 +152,10 @@ static bool resolve_phdr_dev_ino(const struct dl_phdr_info *info, dev_t *out_dev
 {
     struct stat st;
 
+    *out_dev = 0;
+    *out_ino = 0;
+    if (info->dlpi_name && strstr(info->dlpi_name, "linux-vdso") != NULL)
+        return false;
     if (info->dlpi_name && info->dlpi_name[0] == '/') {
         if (stat(info->dlpi_name, &st) == 0) {
             *out_dev = st.st_dev;
@@ -76,15 +169,43 @@ static bool resolve_phdr_dev_ino(const struct dl_phdr_info *info, dev_t *out_dev
             *out_ino = st.st_ino;
             return true;
         }
+    } else {
+        /* Relative soname (allow wildcard requests while keeping (dev,ino) zero) */
+        if (stat(info->dlpi_name, &st) == 0) {
+            *out_dev = st.st_dev;
+            *out_ino = st.st_ino;
+        }
+        return true;
     }
     return false;
 }
 
-static int update_got_slot(uintptr_t slot_addr, void *new_fn, void **old_fn)
+static bool record_patched_slot_locked(uintptr_t slot_addr, uintptr_t dlpi_base,
+                                       void *orig_val, bool is_relro)
+{
+    for (size_t i = 0U; i < g_plt_patched_count; i++) {
+        if (g_plt_patched[i].slot_addr == slot_addr)
+            return true;
+    }
+    if (g_plt_patched_count >= SPAWNISK_MAX_PLT_PATCHED)
+        return false;
+    g_plt_patched[g_plt_patched_count].slot_addr = slot_addr;
+    g_plt_patched[g_plt_patched_count].dlpi_base = dlpi_base;
+    g_plt_patched[g_plt_patched_count].orig_val = orig_val;
+    g_plt_patched[g_plt_patched_count].is_relro = is_relro;
+    g_plt_patched_count++;
+    return true;
+}
+
+static int update_got_slot_locked(const struct dl_phdr_info *info,
+                                  uintptr_t slot_addr, bool is_relro,
+                                  const char *symbol, void *new_fn, void **old_fn)
 {
     size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
     uintptr_t page_base;
     void **slot = (void **)slot_addr;
+    void *cur_val;
+    void *resolved_orig;
 
     if (page_sz == 0U)
         page_sz = 4096U;
@@ -93,47 +214,97 @@ static int update_got_slot(uintptr_t slot_addr, void *new_fn, void **old_fn)
     if (mprotect((void *)page_base, page_sz, PROT_READ | PROT_WRITE) != 0)
         return -errno;
 
-    if (old_fn && *old_fn == NULL)
-        *old_fn = *slot;
-    __atomic_store_n(slot, new_fn, __ATOMIC_RELEASE);
+    cur_val = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cur_val == new_fn) {
+        if (is_relro)
+            (void)mprotect((void *)page_base, page_sz, PROT_READ);
+        return 0;
+    }
 
-    /* Keep page readable/writable (standard GOT.PLT) or restore if needed */
+    /* Guard against lazy-binding PLT stubs pointing inside the caller DSO itself */
+    resolved_orig = cur_val;
+    if (spw_phdr_contains_addr(info, (uintptr_t)cur_val)) {
+        void *sym_addr = dlsym(RTLD_DEFAULT, symbol);
+        if (!sym_addr || sym_addr == new_fn) {
+            if (is_relro)
+                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+            return -ENOENT;
+        }
+        resolved_orig = sym_addr;
+    }
+
+    if (!record_patched_slot_locked(slot_addr, (uintptr_t)info->dlpi_addr, cur_val, is_relro)) {
+        if (is_relro)
+            (void)mprotect((void *)page_base, page_sz, PROT_READ);
+        return -ENOSPC;
+    }
+    if (old_fn && __atomic_load_n(old_fn, __ATOMIC_ACQUIRE) == NULL)
+        __atomic_store_n(old_fn, resolved_orig, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, new_fn, __ATOMIC_RELEASE);
+    /* Preserve Full RELRO hardening on PT_GNU_RELRO-covered GOT pages */
+    if (is_relro)
+        (void)mprotect((void *)page_base, page_sz, PROT_READ);
     return 0;
 }
 
-static void scan_rela_table(uintptr_t base, const Elf64_Rela *rela, size_t rela_bytes,
-                            const Elf64_Sym *symtab, const char *strtab,
-                            dev_t obj_dev, ino_t obj_ino, int *patched_out)
+struct spw_reloc_ctx {
+    const struct dl_phdr_info *info;
+    uintptr_t                  base;
+    uintptr_t                  relro_lo;
+    uintptr_t                  relro_hi;
+    const Elf64_Sym           *symtab;
+    const char                *strtab;
+    dev_t                      obj_dev;
+    ino_t                      obj_ino;
+    int                       *patched_out;
+};
+
+static void process_one_reloc_locked(uint64_t r_offset, uint64_t r_info,
+                                     int64_t r_addend, void *vctx)
 {
-    size_t count = rela_bytes / sizeof(Elf64_Rela);
+    struct spw_reloc_ctx *rc = (struct spw_reloc_ctx *)vctx;
+    uint32_t r_type = (uint32_t)ELF64_R_TYPE(r_info);
+    uint32_t sym_idx = (uint32_t)ELF64_R_SYM(r_info);
+    const char *sname;
+    uintptr_t slot_addr;
+    bool is_relro;
 
-    for (size_t i = 0U; i < count; i++) {
-        uint32_t r_type = ELF64_R_TYPE(rela[i].r_info);
-        uint32_t sym_idx = ELF64_R_SYM(rela[i].r_info);
-        const char *sname;
+    (void)r_addend;
+    if (r_type != SPAWNISK_R_JUMP_SLOT && r_type != SPAWNISK_R_GLOB_DAT)
+        return;
+    if (sym_idx == 0U)
+        return;
+    sname = rc->strtab + rc->symtab[sym_idx].st_name;
+    if (!sname || sname[0] == '\0')
+        return;
 
-        if (r_type != R_AARCH64_JUMP_SLOT && r_type != R_AARCH64_GLOB_DAT)
-            continue;
-        if (sym_idx == 0U)
-            continue;
-        sname = strtab + symtab[sym_idx].st_name;
-        if (!sname || sname[0] == '\0')
-            continue;
+    slot_addr = rc->base + (uintptr_t)r_offset;
+    is_relro = spw_page_is_full_relro(slot_addr, rc->relro_lo, rc->relro_hi);
 
-        for (size_t r = 0U; r < g_plt_req_count; r++) {
-            struct spawnisk_plt_req *req = &g_plt_reqs[r];
-            bool dev_ino_match = (req->dev == 0 && req->ino == 0) ||
-                                 (req->dev == obj_dev && req->ino == obj_ino);
-            if (!dev_ino_match)
-                continue;
-            if (strcmp(sname, req->symbol) == 0) {
-                if (update_got_slot(base + rela[i].r_offset, req->new_func, req->old_func) == 0) {
-                    req->applied = true;
-                    (*patched_out)++;
-                }
+    for (size_t r = 0U; r < g_plt_req_count; r++) {
+        struct spawnisk_plt_req *req = &g_plt_reqs[r];
+        bool dev_ino_match = (req->dev == 0 && req->ino == 0) ||
+                             (rc->obj_dev != 0 && rc->obj_ino != 0 &&
+                              req->dev == rc->obj_dev && req->ino == rc->obj_ino);
+        if (!dev_ino_match)
+            continue;
+        if (strcmp(sname, req->symbol) == 0) {
+            if (update_got_slot_locked(rc->info, slot_addr, is_relro, sname,
+                                       req->new_func, req->old_func) == 0) {
+                req->applied = true;
+                (*rc->patched_out)++;
             }
         }
     }
+}
+
+static void scan_rela_table(const Elf64_Rela *rela, size_t rela_bytes,
+                            struct spw_reloc_ctx *rc)
+{
+    size_t count = rela_bytes / sizeof(Elf64_Rela);
+
+    for (size_t i = 0U; i < count; i++)
+        process_one_reloc_locked(rela[i].r_offset, rela[i].r_info, rela[i].r_addend, rc);
 }
 
 static int phdr_iter_cb(struct dl_phdr_info *info, size_t size, void *data)
@@ -144,20 +315,33 @@ static int phdr_iter_cb(struct dl_phdr_info *info, size_t size, void *data)
     const char *strtab = NULL;
     const Elf64_Rela *jmprel = NULL;
     const Elf64_Rela *rela = NULL;
+    const uint8_t *android_rela = NULL;
     size_t pltrelsz = 0U;
     size_t relasz = 0U;
+    size_t android_relasz = 0U;
+    uint64_t pltrel_type = 0ULL;
+    uintptr_t relro_lo = 0U;
+    uintptr_t relro_hi = 0U;
     dev_t obj_dev = 0;
     ino_t obj_ino = 0;
     uintptr_t base = (uintptr_t)info->dlpi_addr;
+    uintptr_t self_addr = (uintptr_t)(void *)&spawnisk_plt_commit;
 
     (void)size;
+    if (!info || !info->dlpi_phdr)
+        return 0;
+    /* Never self-patch libappspawn_spawnisk.z.so shared library */
+    if (info->dlpi_name && info->dlpi_name[0] != '\0' && spw_phdr_contains_addr(info, self_addr))
+        return 0;
     if (!resolve_phdr_dev_ino(info, &obj_dev, &obj_ino))
         return 0;
 
     for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
             dyn = (const Elf64_Dyn *)(base + info->dlpi_phdr[i].p_vaddr);
-            break;
+        } else if (info->dlpi_phdr[i].p_type == PT_GNU_RELRO) {
+            relro_lo = base + info->dlpi_phdr[i].p_vaddr;
+            relro_hi = relro_lo + info->dlpi_phdr[i].p_memsz;
         }
     }
     if (!dyn)
@@ -182,11 +366,20 @@ static int phdr_iter_cb(struct dl_phdr_info *info, size_t size, void *data)
         case DT_PLTRELSZ:
             pltrelsz = (size_t)dyn->d_un.d_val;
             break;
+        case DT_PLTREL:
+            pltrel_type = (uint64_t)dyn->d_un.d_val;
+            break;
         case DT_RELA:
             rela = (const Elf64_Rela *)ptr_val;
             break;
         case DT_RELASZ:
             relasz = (size_t)dyn->d_un.d_val;
+            break;
+        case DT_ANDROID_RELA:
+            android_rela = (const uint8_t *)ptr_val;
+            break;
+        case DT_ANDROID_RELASZ:
+            android_relasz = (size_t)dyn->d_un.d_val;
             break;
         default:
             break;
@@ -195,10 +388,25 @@ static int phdr_iter_cb(struct dl_phdr_info *info, size_t size, void *data)
 
     if (!symtab || !strtab)
         return 0;
-    if (jmprel && pltrelsz > 0U)
-        scan_rela_table(base, jmprel, pltrelsz, symtab, strtab, obj_dev, obj_ino, patched_total);
-    if (rela && relasz > 0U)
-        scan_rela_table(base, rela, relasz, symtab, strtab, obj_dev, obj_ino, patched_total);
+    {
+        struct spw_reloc_ctx rc = {
+            .info        = info,
+            .base        = base,
+            .relro_lo    = relro_lo,
+            .relro_hi    = relro_hi,
+            .symtab      = symtab,
+            .strtab      = strtab,
+            .obj_dev     = obj_dev,
+            .obj_ino     = obj_ino,
+            .patched_out = patched_total,
+        };
+        if (jmprel && pltrelsz > 0U && (pltrel_type == 0ULL || pltrel_type == DT_RELA))
+            scan_rela_table(jmprel, pltrelsz, &rc);
+        if (rela && relasz > 0U)
+            scan_rela_table(rela, relasz, &rc);
+        if (android_rela && android_relasz >= 6U)
+            (void)unisu_aps2_decode_rela(android_rela, android_relasz, process_one_reloc_locked, &rc);
+    }
 
     return 0;
 }
@@ -207,9 +415,51 @@ int spawnisk_plt_commit(void)
 {
     int patched = 0;
 
-    if (g_plt_req_count == 0U)
+    pthread_mutex_lock(&g_plt_lock);
+    if (g_plt_req_count == 0U) {
+        pthread_mutex_unlock(&g_plt_lock);
         return 0;
+    }
     (void)dl_iterate_phdr(phdr_iter_cb, &patched);
     g_plt_req_count = 0U;
+    pthread_mutex_unlock(&g_plt_lock);
     return patched;
+}
+
+int spawnisk_plt_restore_all(void)
+{
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    int restored = 0;
+
+    if (page_sz == 0U)
+        page_sz = 4096U;
+
+    pthread_mutex_lock(&g_plt_lock);
+    for (size_t i = 0U; i < g_plt_patched_count; i++) {
+        uintptr_t addr = g_plt_patched[i].slot_addr;
+        uintptr_t page_base = addr & ~(page_sz - 1U);
+        if (addr == 0U)
+            continue;
+        /* Never touch slots belonging to DSOs that have already been dlclose()'d */
+        if (!spw_slot_mapping_is_live(addr, g_plt_patched[i].dlpi_base))
+            continue;
+        if (mprotect((void *)page_base, page_sz, PROT_READ | PROT_WRITE) == 0) {
+            __atomic_store_n((void **)addr, g_plt_patched[i].orig_val, __ATOMIC_RELEASE);
+            if (g_plt_patched[i].is_relro)
+                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+            restored++;
+        }
+    }
+    memset(g_plt_patched, 0, sizeof(g_plt_patched));
+    g_plt_patched_count = 0U;
+    pthread_mutex_unlock(&g_plt_lock);
+    return restored;
+}
+
+void spawnisk_plt_reset(void)
+{
+    pthread_mutex_lock(&g_plt_lock);
+    memset(g_plt_reqs, 0, sizeof(g_plt_reqs));
+    g_plt_req_count = 0U;
+    pthread_mutex_unlock(&g_plt_lock);
 }

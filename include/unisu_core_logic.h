@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only */
 /*
  * unisu_core_logic.h - Portable, deterministic validation and state-machine
  * primitives shared between unisu_kmod.ko and host 3-mode sanitizer tests.
@@ -10,9 +10,11 @@
 
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/fcntl.h>
 #include <linux/string.h>
 #else
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -86,7 +88,7 @@ static inline int unisu_validate_bin_path(const char *path, size_t cap)
 }
 
 /*
- * Enforce #00-C EROFS 64KB PTE_CONT preservation redline:
+ * Enforce EROFS 64KB PTE_CONT preservation redline:
  * 1) Reject root ("/") and top-level partition roots ("/system", "/vendor",
  *    "/sys_prod", "/chip_prod", "/data", "/proc", "/sys", "/dev").
  * 2) For UNISU_MNT_OVERLAY_DIR, also reject Tier-0 64KB-aligned hot library
@@ -148,6 +150,11 @@ static inline int unisu_validate_mount_target(const char *path, size_t cap, __u3
             if (strcmp(path, tier0_no_overlay_dirs[i]) == 0)
                 return -EPERM;
         }
+    } else if (kind == UNISU_MNT_STAGE_EROFS) {
+        size_t slen = strlen(UNISU_STAGE_LIBS_MNT);
+        if (strcmp(path, UNISU_STAGE_LIBS_MNT) != 0 &&
+            !(strncmp(path, UNISU_STAGE_LIBS_MNT, slen) == 0 && path[slen] == '/'))
+            return -EPERM;
     }
     return 0;
 }
@@ -374,6 +381,445 @@ static inline __u64 unisu_fnv1a64(const void *data, size_t len)
         h *= 0x100000001b3ULL;
     }
     return h;
+}
+
+/*
+ * S1: Portable prctl(167) -> anon_inode_getfd authorization & strict
+ * O_CLOEXEC + (UID, EUID, TGID/PID, SELinux secid+context, role_mask)
+ * handle-binding verification shared between unisu_kmod.ko and host tests.
+ */
+#define UNISU_FD_BINDING_MAGIC 0x554E4644U /* "UNFD" */
+
+struct unisu_caller_identity {
+    __u32 uid;
+    __u32 euid;
+    __u32 tgid;
+    __u32 pid;
+    __u32 secid;
+    __u32 reserved0;
+    __u64 self_exec_id;
+    __u64 start_time;
+    char  secontext[UNISU_MAX_SELINUX_CTX];
+};
+
+struct unisu_fd_binding {
+    __u32 magic;
+    __u32 owner_uid;
+    __u32 owner_euid;
+    __u32 owner_tgid;
+    __u32 owner_secid;
+    __u32 granted_role;
+    __u32 open_flags;
+    __u32 reserved0;
+    __u64 owner_exec_id;
+    __u64 owner_start_time;
+    __u64 issued_boottime_ns;
+    char  owner_secontext[UNISU_MAX_SELINUX_CTX];
+};
+
+static inline void unisu_copy_cstr(char *dst, size_t cap, const char *src)
+{
+    size_t n;
+
+    if (!dst || cap == 0U)
+        return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    n = 0U;
+    while (n + 1U < cap && src[n] != '\0') {
+        dst[n] = src[n];
+        n++;
+    }
+    dst[n] = '\0';
+}
+
+static inline bool unisu_secontext_is_valid_any_role(const char *ctx)
+{
+    size_t i;
+
+    if (!unisu_str_is_terminated(ctx, UNISU_MAX_SELINUX_CTX))
+        return false;
+    if (strncmp(ctx, "u:r:", 4U) == 0) {
+        if (ctx[4] == '\0')
+            return false;
+    } else if (strncmp(ctx, "u:object_r:", 11U) == 0) {
+        if (ctx[11] == '\0')
+            return false;
+    } else {
+        return false;
+    }
+    for (i = 0U; ctx[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)ctx[i];
+        if (ch < 0x21U || ch > 0x7EU)
+            return false;
+    }
+    return true;
+}
+
+static inline bool unisu_secontext_is_valid(const char *ctx)
+{
+    if (!unisu_secontext_is_valid_any_role(ctx))
+        return false;
+    return strncmp(ctx, "u:r:", 4U) == 0;
+}
+
+static inline bool unisu_secontext_is_untrusted_app(const char *ctx)
+{
+    if (!ctx)
+        return true;
+    if (strncmp(ctx, "u:r:normal_hap", 14U) == 0)
+        return true;
+    if (strncmp(ctx, "u:r:untrusted", 13U) == 0)
+        return true;
+    if (strncmp(ctx, "u:r:isolated", 12U) == 0)
+        return true;
+    return false;
+}
+
+static inline __u32 unisu_caller_allowed_roles(const struct unisu_caller_identity *cid,
+                                               __u32 manager_uid)
+{
+    if (!cid)
+        return UNISU_ROLE_NONE;
+    if (cid->uid != cid->euid)
+        return UNISU_ROLE_NONE;
+    if (cid->tgid == 0U)
+        return UNISU_ROLE_NONE;
+    if (cid->secid == 0U || !unisu_secontext_is_valid(cid->secontext))
+        return UNISU_ROLE_NONE;
+
+    if (cid->uid == 0U) {
+        if (unisu_secontext_is_untrusted_app(cid->secontext))
+            return UNISU_ROLE_NONE;
+        return UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON | UNISU_ROLE_MANAGER_APP;
+    }
+    if (cid->uid == UNISU_NWEBSPAWN_UID) {
+        if (unisu_secontext_is_untrusted_app(cid->secontext))
+            return UNISU_ROLE_NONE;
+        return UNISU_ROLE_SPAWN_DAEMON;
+    }
+    if (manager_uid != ~0U && cid->uid == manager_uid)
+        return UNISU_ROLE_MANAGER_APP;
+
+    return UNISU_ROLE_NONE;
+}
+
+static inline int unisu_prctl_validate_and_authorize(const struct unisu_prctl_req *req,
+                                                     const struct unisu_caller_identity *cid,
+                                                     __u32 manager_uid,
+                                                     __u32 *out_granted_role)
+{
+    __u32 allowed;
+
+    if (!req || !cid || !out_granted_role)
+        return -EINVAL;
+    *out_granted_role = UNISU_ROLE_NONE;
+
+    if (req->abi_version < UNISU_MIN_COMPAT_ABI || req->abi_version > UNISU_ABI_VERSION)
+        return -EINVAL;
+    if (req->flags != 0ULL)
+        return -EINVAL;
+
+    allowed = unisu_caller_allowed_roles(cid, manager_uid);
+    if (allowed == UNISU_ROLE_NONE)
+        return -EPERM;
+
+    switch (req->cmd) {
+    case UNISU_CMD_PING_VERSION:
+        if (req->requested_role != UNISU_ROLE_NONE) {
+            if ((req->requested_role & ~UNISU_ROLE_VALID_MASK) != 0U)
+                return -EINVAL;
+            if ((req->requested_role & allowed) != req->requested_role)
+                return -EPERM;
+            *out_granted_role = req->requested_role;
+        } else {
+            *out_granted_role = allowed;
+        }
+        return 0;
+
+    case UNISU_CMD_GET_CTL_FD:
+        if (req->requested_role == UNISU_ROLE_NONE ||
+            (req->requested_role & ~UNISU_ROLE_VALID_MASK) != 0U)
+            return -EINVAL;
+        if ((req->requested_role & allowed) != req->requested_role)
+            return -EPERM;
+        *out_granted_role = req->requested_role;
+        return 0;
+
+    case UNISU_CMD_ELEVATE_SELF:
+        return -EOPNOTSUPP;
+
+    default:
+        return -EINVAL;
+    }
+}
+
+static inline void unisu_fd_binding_init(struct unisu_fd_binding *b,
+                                         const struct unisu_caller_identity *cid,
+                                         __u32 granted_role,
+                                         __u32 open_flags,
+                                         __u64 now_ns)
+{
+    if (!b || !cid)
+        return;
+    memset(b, 0, sizeof(*b));
+    b->magic = UNISU_FD_BINDING_MAGIC;
+    b->owner_uid = cid->uid;
+    b->owner_euid = cid->euid;
+    b->owner_tgid = cid->tgid;
+    b->owner_secid = cid->secid;
+    b->granted_role = granted_role;
+    b->open_flags = open_flags;
+    b->owner_exec_id = cid->self_exec_id;
+    b->owner_start_time = cid->start_time;
+    b->issued_boottime_ns = now_ns;
+    unisu_copy_cstr(b->owner_secontext, sizeof(b->owner_secontext), cid->secontext);
+}
+
+static inline __u32 unisu_ioctl_required_roles(unsigned int cmd)
+{
+    switch (cmd) {
+    case UNISU_IOC_GET_INFO:
+    case UNISU_IOC_GET_MOUNT_AT:
+        return UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON | UNISU_ROLE_MANAGER_APP;
+
+    case UNISU_IOC_UPSERT_PROFILE:
+    case UNISU_IOC_DELETE_PROFILE:
+    case UNISU_IOC_GET_PROFILE:
+    case UNISU_IOC_SET_HDC_MODE:
+    case UNISU_IOC_POP_AUDIT:
+    case UNISU_IOC_SET_SAFE_MODE:
+    case UNISU_IOC_GET_KPM_INFO:
+    case UNISU_IOC_SEPOLICY_OP:
+        return UNISU_ROLE_ROOT_CLI | UNISU_ROLE_MANAGER_APP;
+
+    case UNISU_IOC_DETACH_SELF_MOUNTS:
+        return UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON;
+
+    case UNISU_IOC_SET_MANAGER:
+    case UNISU_IOC_SET_BIN_PATH:
+    case UNISU_IOC_EVAL_SESSION:
+    case UNISU_IOC_ADD_MOUNT_PATH:
+    case UNISU_IOC_CLEAR_MOUNTS:
+    case UNISU_IOC_DEL_MOUNT_PATH:
+    case UNISU_IOC_VERIFY_MANAGER_CERT:
+        return UNISU_ROLE_ROOT_CLI;
+
+    default:
+        return UNISU_ROLE_NONE;
+    }
+}
+
+static inline int unisu_fd_binding_verify(const struct unisu_fd_binding *b,
+                                          const struct unisu_caller_identity *cur,
+                                          unsigned int ioctl_cmd,
+                                          const char **out_reason)
+{
+    __u32 req_roles;
+
+    if (out_reason)
+        *out_reason = "ok";
+    if (!b || b->magic != UNISU_FD_BINDING_MAGIC) {
+        if (out_reason)
+            *out_reason = "fd-bad-magic";
+        return -EBADF;
+    }
+    if (!cur) {
+        if (out_reason)
+            *out_reason = "fd-null-caller";
+        return -EINVAL;
+    }
+    if ((b->open_flags & (__u32)O_CLOEXEC) == 0U) {
+        if (out_reason)
+            *out_reason = "fd-no-cloexec";
+        return -EPERM;
+    }
+    if (cur->uid != b->owner_uid || cur->euid != b->owner_euid || cur->uid != cur->euid) {
+        if (out_reason)
+            *out_reason = "fd-uid-mismatch";
+        return -EACCES;
+    }
+    if (cur->tgid == 0U || cur->tgid != b->owner_tgid) {
+        if (out_reason)
+            *out_reason = "fd-pid-mismatch";
+        return -EACCES;
+    }
+    if (cur->self_exec_id != b->owner_exec_id) {
+        if (out_reason)
+            *out_reason = "fd-exec-mismatch";
+        return -EACCES;
+    }
+    if (cur->start_time != b->owner_start_time) {
+        if (out_reason)
+            *out_reason = "fd-start-mismatch";
+        return -EACCES;
+    }
+    if (cur->secid == 0U || cur->secid != b->owner_secid ||
+        !unisu_secontext_is_valid(cur->secontext) ||
+        strcmp(cur->secontext, b->owner_secontext) != 0) {
+        if (out_reason)
+            *out_reason = "fd-ctx-mismatch";
+        return -EACCES;
+    }
+    req_roles = unisu_ioctl_required_roles(ioctl_cmd);
+    if (req_roles == UNISU_ROLE_NONE) {
+        if (out_reason)
+            *out_reason = "ioctl-unknown";
+        return -ENOTTY;
+    }
+    if ((b->granted_role & req_roles) == 0U) {
+        if (out_reason)
+            *out_reason = "fd-role-deny";
+        return -EPERM;
+    }
+    return 0;
+}
+
+/* S2-A: Portable validation for UNISU_IOC_VERIFY_MANAGER_CERT */
+static inline int unisu_validate_cert_verify_req(const struct unisu_cert_verify_req *req)
+{
+    if (!req)
+        return -EINVAL;
+    if (req->abi_version < UNISU_MIN_COMPAT_ABI || req->abi_version > UNISU_ABI_VERSION)
+        return -EINVAL;
+    if ((req->flags & ~UNISU_CERT_VERIFY_VALID_FLAGS_MASK) != 0U)
+        return -EINVAL;
+    if (req->payload_ptr == 0ULL || req->payload_len == 0U ||
+        req->payload_len > UNISU_MAX_CMS_VERIFY_BYTES)
+        return -EINVAL;
+    return 0;
+}
+
+/* S2-B: Fail-Closed SELinux policy token & rule validation (shared by kmod + host tests) */
+static inline bool unisu_sepol_ident_valid(const char *s, size_t cap)
+{
+    size_t i;
+
+    if (!unisu_str_is_terminated(s, cap) || s[0] == '\0')
+        return false;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')))
+        return false;
+    for (i = 0U; s[i] != '\0'; i++) {
+        char ch = s[i];
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+static inline bool unisu_sepol_src_domain_allowed(const char *src)
+{
+    if (!src)
+        return false;
+    /* Only explicitly allowlisted UniSU & core system domains may hold bridge rules */
+    if (strcmp(src, "unisu_root") == 0 ||
+        strcmp(src, "unisu_daemon") == 0 ||
+        strcmp(src, "init") == 0 ||
+        strcmp(src, "hdcd") == 0 ||
+        strcmp(src, "appspawn") == 0 ||
+        strcmp(src, "nwebspawn") == 0)
+        return true;
+    return false;
+}
+
+static inline bool unisu_sepol_class_allowed(const char *tclass)
+{
+    static const char *const allowed_classes[] = {
+        /* Standard Linux SELinux classes */
+        "process", "file", "dir", "lnk_file", "chr_file", "blk_file",
+        "sock_file", "fifo_file", "fd", "filesystem", "capability", "capability2",
+        "unix_stream_socket", "unix_dgram_socket", "netlink_route_socket",
+        "netlink_kobject_uevent_socket", "binder",
+        /* HarmonyOS NEXT custom SELinux object classes */
+        "samgr_class", "parameter_service", "hdf_devmgr_class", "xpm",
+        "hmcap", "dev_access_token_id", "encaps", "dec",
+    };
+    size_t i;
+
+    if (!tclass)
+        return false;
+    for (i = 0U; i < sizeof(allowed_classes) / sizeof(allowed_classes[0]); i++) {
+        if (strcmp(tclass, allowed_classes[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+static inline bool unisu_sepol_is_forbidden_token(const char *tok)
+{
+    if (!tok)
+        return true;
+    if (strcmp(tok, "unlabeled") == 0 ||
+        strcmp(tok, "dontaudit") == 0 ||
+        strcmp(tok, "permissive") == 0 ||
+        strcmp(tok, "dac_override") == 0 ||
+        strcmp(tok, "dac_read_search") == 0 ||
+        strcmp(tok, "mac_admin") == 0 ||
+        strcmp(tok, "mac_override") == 0 ||
+        strncmp(tok, "normal_hap", 10U) == 0 ||
+        strncmp(tok, "untrusted", 9U) == 0 ||
+        strncmp(tok, "isolated", 8U) == 0)
+        return true;
+    return false;
+}
+
+static inline int unisu_validate_sepol_req(const struct unisu_sepol_req *req, __u32 granted_role)
+{
+    if (!req)
+        return -EINVAL;
+    if (req->abi_version < UNISU_MIN_COMPAT_ABI || req->abi_version > UNISU_ABI_VERSION)
+        return -EINVAL;
+    if (req->cmd > UNISU_SEPOL_CMD_MAX)
+        return -EINVAL;
+    if ((req->flags & ~UNISU_SEPOL_VALID_FLAGS_MASK) != 0U)
+        return -EINVAL;
+
+    if (req->cmd == UNISU_SEPOL_CMD_ADD_RULE || req->cmd == UNISU_SEPOL_CMD_DEL_RULE) {
+        if ((granted_role & UNISU_ROLE_ROOT_CLI) == 0U)
+            return -EPERM;
+    }
+
+    switch (req->cmd) {
+    case UNISU_SEPOL_CMD_GET_STATUS:
+    case UNISU_SEPOL_CMD_GET_RULE_AT:
+        return 0;
+
+    case UNISU_SEPOL_CMD_CHECK_DOMAIN:
+        if (!unisu_secontext_is_valid(req->src_domain))
+            return -EINVAL;
+        if (strstr(req->src_domain, "unlabeled") != NULL)
+            return -EPERM;
+        return 0;
+
+    case UNISU_SEPOL_CMD_ADD_RULE:
+    case UNISU_SEPOL_CMD_DEL_RULE:
+    case UNISU_SEPOL_CMD_QUERY_RULE:
+        if (req->cmd == UNISU_SEPOL_CMD_ADD_RULE &&
+            req->rule_op != UNISU_SEPOL_RULE_ALLOW &&
+            req->rule_op != UNISU_SEPOL_RULE_DENY_GUARD)
+            return -EINVAL;
+        if (!unisu_sepol_ident_valid(req->src_domain, sizeof(req->src_domain)) ||
+            !unisu_sepol_ident_valid(req->tgt_type, sizeof(req->tgt_type)) ||
+            !unisu_sepol_ident_valid(req->tclass, sizeof(req->tclass)) ||
+            !unisu_sepol_ident_valid(req->perm, sizeof(req->perm)))
+            return -EINVAL;
+        if (unisu_sepol_is_forbidden_token(req->src_domain) ||
+            unisu_sepol_is_forbidden_token(req->tgt_type) ||
+            unisu_sepol_is_forbidden_token(req->perm))
+            return -EPERM;
+        if (!unisu_sepol_src_domain_allowed(req->src_domain))
+            return -EPERM;
+        if (!unisu_sepol_class_allowed(req->tclass))
+            return -EINVAL;
+        return 0;
+
+    default:
+        return -EINVAL;
+    }
 }
 
 #endif /* UNISU_PUB_CORE_LOGIC_H */

@@ -1,0 +1,50 @@
+{
+  "summary": {
+    "app": {
+      "bundleName": "com.uniohos.unisu",
+      "bundleType": "app",
+      "version": {
+        "code": 20000,
+        "name": "2.0.0"
+      }
+    },
+    "modules": [
+      {
+        "mainAbility": "EntryAbility",
+        "deviceType": [
+          "phone",
+          "tablet"
+        ],
+        "abilities": [
+          {
+            "name": "EntryAbility",
+            "label": "$string:EntryAbility_label",
+            "visible": true
+          }
+        ],
+        "distro": {
+          "moduleType": "entry",
+          "installationFree": false,
+          "deliveryWithInstall": true,
+          "moduleName": "entry"
+        },
+        "apiVersion": {
+          "compatible": 12,
+          "target": 26,
+          "releaseType": "Release"
+        }
+      }
+    ]
+  },
+  "packages": [
+    {
+      "deviceType": [
+        "phone",
+        "tablet"
+      ],
+      "moduleType": "entry",
+      "deliveryWithInstall": true,
+      "name": "entry-default"
+    }
+  ]
+}

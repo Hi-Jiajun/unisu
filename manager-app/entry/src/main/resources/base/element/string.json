@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "UniSU Native Kernel Governance and ArkPosed Manager"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "UniSU"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "UniSU Stage API 26 Privilege Manager"
+    },
+    {
+      "name": "biometric_reason",
+      "value": "Authenticate privileged kernel policy and HDC root mode updates"
+    }
+  ]
+}

@@ -44,7 +44,7 @@ static inline void unisu_store_be32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v & 0xFFU);
 }
 
-static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const uint8_t blk[64])
+static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const uint8_t *blk)
 {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -159,6 +159,29 @@ static inline void unisu_sha256(const void *data, size_t len, uint8_t out[32])
     unisu_sha256_final(&ctx, out);
 }
 
+static inline void unisu_memzero_explicit(void *buf, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+
+    if (!p)
+        return;
+    for (size_t i = 0U; i < len; i++)
+        p[i] = 0U;
+    __asm__ __volatile__("" : : "r"(p) : "memory");
+}
+
+static inline bool unisu_ct_is_all_zero(const void *buf, size_t len)
+{
+    const volatile uint8_t *p = (const volatile uint8_t *)buf;
+    uint8_t acc = 0U;
+
+    if (!p)
+        return false;
+    for (size_t i = 0U; i < len; i++)
+        acc |= p[i];
+    return acc == 0U;
+}
+
 static inline void unisu_hmac_sha256(const void *key, size_t key_len,
                                      const void *data, size_t data_len,
                                      uint8_t out[32])
@@ -189,9 +212,10 @@ static inline void unisu_hmac_sha256(const void *key, size_t key_len,
     unisu_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
     unisu_sha256_final(&ctx, out);
 
-    memset(kblock, 0, sizeof(kblock));
-    memset(pad, 0, sizeof(pad));
-    memset(inner_hash, 0, sizeof(inner_hash));
+    unisu_memzero_explicit(kblock, sizeof(kblock));
+    unisu_memzero_explicit(pad, sizeof(pad));
+    unisu_memzero_explicit(inner_hash, sizeof(inner_hash));
+    unisu_memzero_explicit(&ctx, sizeof(ctx));
 }
 
 static inline bool unisu_ct_memeq(const void *a, const void *b, size_t len)

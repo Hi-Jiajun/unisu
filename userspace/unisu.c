@@ -27,7 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -36,15 +38,19 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "unisu_config_io.h"
 #include "unisu_core_logic.h"
+#include "unisu_ctl_client.h"
+#include "unisu_hap_cms.h"
 #include "unisu_phase2_ops.h"
+#include "unisu_stage_erofs.h"
 
 #define UNISU_DEFAULT_CTL_DEV   "/dev/unisu_ctl"
-#define UNISU_DEFAULT_SOCK_PATH "/dev/unisu_sock"
-#define UNISU_DEFAULT_PID_PATH  "/dev/unisu.pid"
+#define UNISU_DEFAULT_SOCK_PATH "/dev/unix/socket/unisu_sock"
+#define UNISU_DEFAULT_PID_PATH  "/data/uniohos/unisu/unisu.pid"
 #define UNISU_CONF_MAGIC        0x554E535543464731ULL /* "UNSUCFG1" */
 #define UNISU_WIRE_MAGIC        0x554E535557495231ULL /* "UNSUWIR1" */
 
@@ -127,8 +133,10 @@ static void mkdir_parents(const char *file_path, mode_t dir_mode)
     memcpy(tmp, file_path, len + 1U);
     for (i = 1U; i < len; i++) {
         if (tmp[i] == '/') {
+            struct stat st;
             tmp[i] = '\0';
-            (void)mkdir(tmp, dir_mode);
+            if (stat(tmp, &st) != 0)
+                (void)mkdir(tmp, dir_mode);
             tmp[i] = '/';
         }
     }
@@ -136,42 +144,7 @@ static void mkdir_parents(const char *file_path, mode_t dir_mode)
 
 static int write_atomic_file(const char *path, const void *buf, size_t len, mode_t mode)
 {
-    char tmp_path[280];
-    int fd;
-    size_t off = 0U;
-
-    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp_path))
-        return -ENAMETOOLONG;
-
-    mkdir_parents(path, 0700);
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-    if (fd < 0)
-        return -errno;
-
-    while (off < len) {
-        ssize_t w = write(fd, (const uint8_t *)buf + off, len - off);
-        if (w < 0) {
-            int err = -errno;
-            close(fd);
-            (void)unlink(tmp_path);
-            return err;
-        }
-        off += (size_t)w;
-    }
-    if (fsync(fd) != 0) {
-        int err = -errno;
-        close(fd);
-        (void)unlink(tmp_path);
-        return err;
-    }
-    close(fd);
-    (void)chmod(tmp_path, mode);
-    if (rename(tmp_path, path) != 0) {
-        int err = -errno;
-        (void)unlink(tmp_path);
-        return err;
-    }
-    return 0;
+    return unisu_cfg_write_atomic(path, buf, len, mode);
 }
 
 static int persist_hdc_config(const char *conf_path, bool permanent_enabled)
@@ -404,21 +377,33 @@ static int recv_req_with_stdio(int client_fd, struct unisu_wire_req *out_req, in
     msg.msg_controllen = sizeof(cmsg_u.buf);
 
     n = recvmsg(client_fd, &msg, MSG_CMSG_CLOEXEC);
+    cmsg = (n > 0) ? CMSG_FIRSTHDR(&msg) : NULL;
+    if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+        cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        size_t rx_n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        int tmp_fds[3] = { -1, -1, -1 };
+        size_t copy_n = (rx_n > 3U) ? 3U : rx_n;
+        memcpy(tmp_fds, CMSG_DATA(cmsg), copy_n * sizeof(int));
+        if (n != (ssize_t)sizeof(*out_req) || out_req->magic != UNISU_WIRE_MAGIC || rx_n < 3U) {
+            for (size_t k = 0U; k < copy_n; k++) {
+                if (tmp_fds[k] >= 0)
+                    close(tmp_fds[k]);
+            }
+            if (n != (ssize_t)sizeof(*out_req))
+                return -EIO;
+            return (out_req->magic != UNISU_WIRE_MAGIC) ? -EBADMSG : -EINVAL;
+        }
+        memcpy(out_fds, tmp_fds, sizeof(int) * 3);
+        return 0;
+    }
     if (n != (ssize_t)sizeof(*out_req))
         return -EIO;
     if (out_req->magic != UNISU_WIRE_MAGIC)
         return -EBADMSG;
-
-    cmsg = CMSG_FIRSTHDR(&msg);
-    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
-        cmsg->cmsg_len < CMSG_LEN(sizeof(int) * 3))
-        return -EINVAL;
-
-    memcpy(out_fds, CMSG_DATA(cmsg), sizeof(int) * 3);
-    return 0;
+    return -EINVAL;
 }
 
-static void handle_broker_client(int ctl_fd, int client_fd)
+static void handle_broker_client(const char *ctl_path, int client_fd)
 {
     struct ucred peer;
     socklen_t peer_len = sizeof(peer);
@@ -426,6 +411,7 @@ static void handle_broker_client(int ctl_fd, int client_fd)
     struct unisu_wire_resp wresp;
     struct unisu_eval_req eval;
     int stdio_fds[3] = { -1, -1, -1 };
+    int ctl_fd;
     int rc;
 
     memset(&wresp, 0, sizeof(wresp));
@@ -451,96 +437,115 @@ static void handle_broker_client(int ctl_fd, int client_fd)
     eval.caller_uid = (uint32_t)peer.uid;
     eval.is_hdc_daemon = wreq.is_hdc_daemon ? 1U : 0U;
 
-    if (ioctl(ctl_fd, UNISU_IOC_EVAL_SESSION, &eval) != 0) {
+    /* Acquire worker-private PID-bound anon_inode FD and close immediately after eval */
+    ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
+    if (ctl_fd < 0) {
         wresp.decision_errno = -errno;
         wresp.exit_code = 13;
-    } else if (eval.decision_errno != 0) {
-        wresp.decision_errno = eval.decision_errno;
+    } else if (ioctl(ctl_fd, UNISU_IOC_EVAL_SESSION, &eval) != 0) {
+        wresp.decision_errno = -errno;
         wresp.exit_code = 13;
+        close(ctl_fd);
     } else {
-        pid_t pid = fork();
-        if (pid < 0) {
-            wresp.decision_errno = -errno;
-            wresp.exit_code = 1;
-        } else if (pid == 0) {
-            const char *sh_bin = "/bin/sh";
-            if (access(sh_bin, X_OK) != 0 && access("/system/bin/sh", X_OK) == 0)
-                sh_bin = "/system/bin/sh";
+        close(ctl_fd);
+        if (eval.decision_errno != 0) {
+            wresp.decision_errno = eval.decision_errno;
+            wresp.exit_code = 13;
+        } else {
+            pid_t pid = fork();
+            if (pid < 0) {
+                wresp.decision_errno = -errno;
+                wresp.exit_code = 1;
+            } else if (pid == 0) {
+                const char *sh_bin = "/bin/sh";
+                if (access(sh_bin, X_OK) != 0 && access("/system/bin/sh", X_OK) == 0)
+                    sh_bin = "/system/bin/sh";
 
-            (void)setpgid(0, 0);
-            close(client_fd);
-            close(ctl_fd);
-            (void)dup2(stdio_fds[0], STDIN_FILENO);
-            (void)dup2(stdio_fds[1], STDOUT_FILENO);
-            (void)dup2(stdio_fds[2], STDERR_FILENO);
-            if (stdio_fds[0] > 2) close(stdio_fds[0]);
-            if (stdio_fds[1] > 2) close(stdio_fds[1]);
-            if (stdio_fds[2] > 2) close(stdio_fds[2]);
+                (void)setpgid(0, 0);
+                close(client_fd);
+                (void)dup2(stdio_fds[0], STDIN_FILENO);
+                (void)dup2(stdio_fds[1], STDOUT_FILENO);
+                (void)dup2(stdio_fds[2], STDERR_FILENO);
+                if (stdio_fds[0] > 2) close(stdio_fds[0]);
+                if (stdio_fds[1] > 2) close(stdio_fds[1]);
+                if (stdio_fds[2] > 2) close(stdio_fds[2]);
 
-            if (wreq.cwd[0] == '/')
-                (void)chdir(wreq.cwd);
+                if (wreq.cwd[0] == '/')
+                    (void)chdir(wreq.cwd);
 
-            if (apply_4d_profile_in_child(&eval.resolved_profile) != 0)
-                _exit(126);
+                if (apply_4d_profile_in_child(&eval.resolved_profile) != 0)
+                    _exit(126);
 
-            if (wreq.has_cmd) {
-                /* Support direct binary execution when cmd has no shell metacharacters/spaces,
-                 * plus standard /bin/sh -c when available. */
-                if (access(sh_bin, X_OK) == 0) {
-                    char *const argv_sh[] = { (char *)sh_bin, (char *)"-c", wreq.cmd, NULL };
+                if (wreq.has_cmd) {
+                    /* Support direct binary execution when cmd has no shell metacharacters/spaces,
+                     * plus standard /bin/sh -c when available. */
+                    if (access(sh_bin, X_OK) == 0) {
+                        char *const argv_sh[] = { (char *)sh_bin, (char *)"-c", wreq.cmd, NULL };
+                        execv(sh_bin, argv_sh);
+                    }
+                    {
+                        char *argv_direct[16];
+                        size_t idx = 0U;
+                        char *save = NULL;
+                        char *tok = strtok_r(wreq.cmd, " \t", &save);
+                        while (tok && idx < 15U) {
+                            argv_direct[idx++] = tok;
+                            tok = strtok_r(NULL, " \t", &save);
+                        }
+                        argv_direct[idx] = NULL;
+                        if (idx > 0U)
+                            execv(argv_direct[0], argv_direct);
+                    }
+                } else {
+                    char *const argv_sh[] = { (char *)sh_bin, NULL };
                     execv(sh_bin, argv_sh);
                 }
-                {
-                    char *argv_direct[16];
-                    size_t idx = 0U;
-                    char *save = NULL;
-                    char *tok = strtok_r(wreq.cmd, " \t", &save);
-                    while (tok && idx < 15U) {
-                        argv_direct[idx++] = tok;
-                        tok = strtok_r(NULL, " \t", &save);
-                    }
-                    argv_direct[idx] = NULL;
-                    if (idx > 0U)
-                        execv(argv_direct[0], argv_direct);
-                }
+                _exit(127);
             } else {
-                char *const argv_sh[] = { (char *)sh_bin, NULL };
-                execv(sh_bin, argv_sh);
-            }
-            _exit(127);
-        } else {
-            int wstatus = 0;
-            bool reaped = false;
-            bool killed_on_hup = false;
+                int wstatus = 0;
+                bool reaped = false;
+                bool killed_on_hup = false;
+                int hup_waits = 0;
 
-            while (!reaped) {
-                pid_t wr = waitpid(pid, &wstatus, WNOHANG);
-                if (wr == pid) {
-                    reaped = true;
-                    break;
-                }
-                if (wr < 0) {
-                    wresp.decision_errno = -ECHILD;
-                    wresp.exit_code = 1;
-                    reaped = true;
-                    break;
-                }
-                {
-                    struct pollfd pfd = { .fd = client_fd, .events = POLLERR | POLLHUP };
-                    int pr = poll(&pfd, 1, 20);
-                    if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR)) && !killed_on_hup) {
-                        /* Client terminated (e.g., Ctrl+C): terminate child process group cleanly */
-                        (void)kill(-pid, SIGHUP);
-                        (void)kill(-pid, SIGTERM);
-                        killed_on_hup = true;
+                /* Race-free process group assignment in both parent and child */
+                (void)setpgid(pid, pid);
+
+                while (!reaped) {
+                    pid_t wr = waitpid(pid, &wstatus, WNOHANG);
+                    if (wr == pid) {
+                        reaped = true;
+                        break;
+                    }
+                    if (wr < 0) {
+                        wresp.decision_errno = -ECHILD;
+                        wresp.exit_code = 1;
+                        reaped = true;
+                        break;
+                    }
+                    if (!killed_on_hup) {
+                        struct pollfd pfd = { .fd = client_fd, .events = POLLERR | POLLHUP };
+                        int pr = poll(&pfd, 1, 20);
+                        if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
+                            /* Client terminated (e.g., Ctrl+C): terminate child process group cleanly */
+                            (void)kill(-pid, SIGHUP);
+                            (void)kill(-pid, SIGTERM);
+                            killed_on_hup = true;
+                        }
+                    } else {
+                        usleep(10000);
+                        hup_waits++;
+                        if (hup_waits == 25 || (hup_waits > 25 && (hup_waits % 25) == 0)) {
+                            (void)kill(-pid, SIGKILL);
+                            (void)kill(pid, SIGKILL);
+                        }
                     }
                 }
-            }
-            if (wresp.decision_errno == 0) {
-                if (WIFEXITED(wstatus))
-                    wresp.exit_code = WEXITSTATUS(wstatus);
-                else if (WIFSIGNALED(wstatus))
-                    wresp.exit_code = 128 + WTERMSIG(wstatus);
+                if (wresp.decision_errno == 0) {
+                    if (WIFEXITED(wstatus))
+                        wresp.exit_code = WEXITSTATUS(wstatus);
+                    else if (WIFSIGNALED(wstatus))
+                        wresp.exit_code = 128 + WTERMSIG(wstatus);
+                }
             }
         }
     }
@@ -582,11 +587,24 @@ static int cmd_daemon(int argc, char **argv)
     }
 
     mkdir_parents(hdc_conf, 0700);
-    (void)mkdir(UNISU_DEFAULT_MODULES_DIR, 0755);
+    {
+        /*
+         * Keep public socket parent directory and modules root traversable (0755)
+         * even if unisud starts under a restrictive umask such as 0077 (single-threaded
+         * startup prior to fork(), zero chmod/fchmod syscalls).
+         */
+        mode_t dir_old_mask = umask(0022);
+        struct stat mst;
+        mkdir_parents(sock_path, 0755);
+        if (stat(UNISU_DEFAULT_MODULES_DIR, &mst) != 0)
+            (void)mkdir(UNISU_DEFAULT_MODULES_DIR, 0755);
+        (void)umask(dir_old_mask);
+    }
+    mkdir_parents(pid_path, 0700);
 
-    ctl_fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+    ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (ctl_fd < 0) {
-        fprintf(stderr, "unisud: open %s failed: %s\n", ctl_path, strerror(errno));
+        fprintf(stderr, "unisud: open control channel (%s) failed: %s\n", ctl_path, strerror(errno));
         return 1;
     }
 
@@ -601,27 +619,37 @@ static int cmd_daemon(int argc, char **argv)
         };
         (void)ioctl(ctl_fd, UNISU_IOC_SET_HDC_MODE, &hreq);
     }
+    /* Close initial PID-bound anon_inode FD before daemon fork; workers open fresh per-PID FDs */
+    close(ctl_fd);
+    ctl_fd = -1;
 
     srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (srv_fd < 0) {
-        close(ctl_fd);
+    if (srv_fd < 0)
         return 1;
-    }
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1U);
     (void)unlink(sock_path);
-    if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        fprintf(stderr, "unisud: bind %s failed: %s\n", sock_path, strerror(errno));
-        close(srv_fd);
-        close(ctl_fd);
-        return 1;
+    {
+        /*
+         * Daemon startup is single-threaded prior to fork(): atomically bind
+         * with umask(0111) so the UNIX socket inode is created at 0666
+         * (0777 & ~0111) without chmod()/fchmod() or a 0755->0666 TOCTOU window.
+         */
+        mode_t old_mask = umask(0111);
+        int bind_rc = bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr));
+        int bind_errno = errno;
+        (void)umask(old_mask);
+        if (bind_rc != 0) {
+            fprintf(stderr, "unisud: bind %s failed: %s\n", sock_path, strerror(bind_errno));
+            close(srv_fd);
+            return 1;
+        }
     }
-    (void)chmod(sock_path, 0666);
     if (listen(srv_fd, 16) != 0) {
         close(srv_fd);
-        close(ctl_fd);
+        (void)unlink(sock_path);
         return 1;
     }
 
@@ -629,7 +657,6 @@ static int cmd_daemon(int argc, char **argv)
         pid_t bg = fork();
         if (bg < 0) {
             close(srv_fd);
-            close(ctl_fd);
             return 1;
         }
         if (bg > 0) {
@@ -638,7 +665,6 @@ static int cmd_daemon(int argc, char **argv)
             if (plen > 0)
                 (void)write_atomic_file(pid_path, pbuf, (size_t)plen, 0600);
             close(srv_fd);
-            close(ctl_fd);
             return 0;
         }
         (void)setsid();
@@ -685,9 +711,8 @@ static int cmd_daemon(int argc, char **argv)
         worker = fork();
         if (worker == 0) {
             close(srv_fd);
-            handle_broker_client(ctl_fd, cfd);
+            handle_broker_client(ctl_path, cfd);
             close(cfd);
-            close(ctl_fd);
             _exit(0);
         }
         close(cfd);
@@ -700,7 +725,6 @@ static int cmd_daemon(int argc, char **argv)
     close(srv_fd);
     (void)unlink(sock_path);
     (void)unlink(pid_path);
-    close(ctl_fd);
     return 0;
 }
 
@@ -793,9 +817,9 @@ static int cmd_status(int argc, char **argv)
         else if (strcmp(argv[i], "--json") == 0)
             as_json = true;
     }
-    fd = open(ctl_path, O_RDONLY | O_CLOEXEC);
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (fd < 0) {
-        fprintf(stderr, "unisu status: open %s failed: %s\n", ctl_path, strerror(errno));
+        fprintf(stderr, "unisu status: open control channel (%s) failed: %s\n", ctl_path, strerror(errno));
         return 1;
     }
     if (ioctl(fd, UNISU_IOC_GET_INFO, &info) != 0) {
@@ -861,9 +885,9 @@ static int cmd_hdc_root(int argc, char **argv)
         }
     }
 
-    fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (fd < 0) {
-        fprintf(stderr, "unisu hdc-root: open %s failed: %s\n", ctl_path, strerror(errno));
+        fprintf(stderr, "unisu hdc-root: open control channel (%s) failed: %s\n", ctl_path, strerror(errno));
         return 1;
     }
 
@@ -908,6 +932,208 @@ static int cmd_hdc_root(int argc, char **argv)
     return 0;
 }
 
+static int read_small_der_file(const char *path, uint8_t **out_buf, size_t *out_len)
+{
+    struct stat st;
+    uint8_t *buf;
+    size_t off = 0U;
+    int fd;
+
+    if (!path || !out_buf || !out_len)
+        return -EINVAL;
+    *out_buf = NULL;
+    *out_len = 0U;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return -errno;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (size_t)st.st_size > UNISU_CMS_MAX_DER_LEN) {
+        close(fd);
+        return -EINVAL;
+    }
+    buf = (uint8_t *)malloc((size_t)st.st_size);
+    if (!buf) {
+        close(fd);
+        return -ENOMEM;
+    }
+    while (off < (size_t)st.st_size) {
+        ssize_t r = read(fd, buf + off, (size_t)st.st_size - off);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            int err = (r < 0) ? -errno : -EIO;
+            free(buf);
+            close(fd);
+            return err;
+        }
+        off += (size_t)r;
+    }
+    {
+        uint8_t extra_b = 0U;
+        if (read(fd, &extra_b, 1U) != 0) {
+            free(buf);
+            close(fd);
+            return -EIO;
+        }
+    }
+    close(fd);
+    *out_buf = buf;
+    *out_len = off;
+    return 0;
+}
+
+static const char *resolve_default_root_ca_path(void)
+{
+    const char *env_ca = getenv("UNISU_DEFAULT_ROOT_CA_DER");
+
+    if (env_ca && env_ca[0] == '/' && strstr(env_ca, "..") == NULL)
+        return env_ca;
+    return UNISU_DEFAULT_ROOT_CA_DER;
+}
+
+static bool env_flag_enabled(const char *name)
+{
+    const char *v = getenv(name);
+
+    if (!v || v[0] == '\0')
+        return false;
+    if (strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "no") == 0)
+        return false;
+    return true;
+}
+
+static bool parse_u32_exact(const char *s, uint32_t *out)
+{
+    uint64_t v = 0ULL;
+
+    if (!s || !out || s[0] == '\0')
+        return false;
+    for (size_t i = 0U; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        v = v * 10ULL + (uint64_t)(s[i] - '0');
+        if (v > (uint64_t)UINT32_MAX)
+            return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool parse_positive_i64_exact(const char *s, int64_t *out)
+{
+    int64_t v = 0;
+
+    if (!s || !out || s[0] == '\0')
+        return false;
+    for (size_t i = 0U; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        if (v > (INT64_MAX - 9) / 10)
+            return false;
+        v = v * 10 + (int64_t)(s[i] - '0');
+    }
+    if (v <= 0)
+        return false;
+    *out = v;
+    return true;
+}
+
+static int verify_hap_or_cms_file(const char *path, bool cms_raw,
+                                  const char *root_ca_path,
+                                  bool require_root_ca, int64_t now_epoch,
+                                  struct unisu_cms_verify_result *out_res,
+                                  uint8_t **out_kbuf, size_t *out_klen, bool *out_kbuf_is_hap)
+{
+    struct stat st;
+    struct unisu_cms_verify_opts vopts;
+    uint8_t *anchor_buf = NULL;
+    size_t anchor_len = 0U;
+    const char *effective_ca = root_ca_path;
+    int fd;
+    void *mapped;
+    int rc;
+
+    if (!path || !out_res || now_epoch < 0)
+        return -EINVAL;
+    if (out_kbuf)
+        *out_kbuf = NULL;
+    if (out_klen)
+        *out_klen = 0U;
+    if (out_kbuf_is_hap)
+        *out_kbuf_is_hap = false;
+
+    if (!effective_ca && require_root_ca)
+        effective_ca = resolve_default_root_ca_path();
+
+    if (effective_ca) {
+        if (effective_ca[0] == '\0' || strstr(effective_ca, "..") != NULL)
+            return -EINVAL;
+        rc = read_small_der_file(effective_ca, &anchor_buf, &anchor_len);
+        if (rc != 0)
+            return require_root_ca ? -EACCES : rc;
+    } else if (require_root_ca) {
+        return -EACCES;
+    }
+
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        free(anchor_buf);
+        return -errno;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > (off_t)(256LL * 1024LL * 1024LL)) {
+        free(anchor_buf);
+        close(fd);
+        return -EINVAL;
+    }
+
+    mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        free(anchor_buf);
+        return -errno;
+    }
+
+    memset(&vopts, 0, sizeof(vopts));
+    vopts.trust_anchor_der = anchor_buf;
+    vopts.trust_anchor_len = anchor_len;
+    vopts.now_epoch = (__s64)now_epoch;
+    if (require_root_ca)
+        vopts.flags |= UNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
+
+    if (cms_raw)
+        rc = unisu_cms_parse_signed_data_opts((const uint8_t *)mapped, (size_t)st.st_size,
+                                              &vopts, out_res);
+    else
+        rc = unisu_hap_parse_and_verify_opts((const uint8_t *)mapped, (size_t)st.st_size,
+                                             &vopts, out_res);
+    free(anchor_buf);
+
+    if (rc == 0 && out_kbuf && out_klen) {
+        bool send_hap = (!cms_raw && (size_t)st.st_size <= UNISU_MAX_CMS_VERIFY_BYTES);
+        size_t copy_off = send_hap ? 0U : out_res->cms_off;
+        size_t copy_len = send_hap ? (size_t)st.st_size : out_res->cms_len;
+
+        if (copy_len == 0U || copy_len > UNISU_MAX_CMS_VERIFY_BYTES) {
+            rc = -E2BIG;
+        } else {
+            uint8_t *buf = (uint8_t *)malloc(copy_len);
+            if (!buf) {
+                rc = -ENOMEM;
+            } else {
+                memcpy(buf, (const uint8_t *)mapped + copy_off, copy_len);
+                *out_kbuf = buf;
+                *out_klen = copy_len;
+                if (out_kbuf_is_hap)
+                    *out_kbuf_is_hap = send_hap;
+            }
+        }
+    }
+
+    (void)munmap(mapped, (size_t)st.st_size);
+    return rc;
+}
+
 static int cmd_profile(int argc, char **argv)
 {
     const char *ctl_path = UNISU_DEFAULT_CTL_DEV;
@@ -933,42 +1159,115 @@ static int cmd_profile(int argc, char **argv)
     snprintf(prof.bundle_name, sizeof(prof.bundle_name), "%s", "com.uniohos.custom");
     snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
 
+    const char *hap_path_arg = NULL;
+    const char *env_root_ca = getenv("UNISU_ROOT_CA_DER");
+    const char *hap_root_ca_arg = (env_root_ca && env_root_ca[0] != '\0') ? env_root_ca : NULL;
+    bool hap_req_ca = env_flag_enabled("UNISU_REQUIRE_ROOT_CA");
+    int64_t hap_now_epoch = 0;
+
     for (i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--dev") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --dev\n"); return 2; }
             ctl_path = argv[++i];
-        } else if (strcmp(argv[i], "--prof-conf") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--prof-conf") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --prof-conf\n"); return 2; }
             prof_conf = argv[++i];
-        } else if (strcmp(argv[i], "--uid") == 0 && i + 1 < argc) {
-            prof.app_uid = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--uid") == 0) {
+            if (i + 1 >= argc || !parse_u32_exact(argv[++i], &prof.app_uid)) {
+                fprintf(stderr, "unisu profile: invalid --uid\n");
+                return 2;
+            }
             uid_given = true;
-        } else if (strcmp(argv[i], "--target-uid") == 0 && i + 1 < argc) {
-            prof.target_uid = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--target-gid") == 0 && i + 1 < argc) {
-            prof.target_gid = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--caps") == 0 && i + 1 < argc) {
-            prof.capabilities = strtoull(argv[++i], NULL, 0);
-        } else if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--target-uid") == 0) {
+            if (i + 1 >= argc || !parse_u32_exact(argv[++i], &prof.target_uid)) {
+                fprintf(stderr, "unisu profile: invalid --target-uid\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--target-gid") == 0) {
+            if (i + 1 >= argc || !parse_u32_exact(argv[++i], &prof.target_gid)) {
+                fprintf(stderr, "unisu profile: invalid --target-gid\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--caps") == 0) {
+            char *end = NULL;
+            unsigned long long v;
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                fprintf(stderr, "unisu profile: invalid --caps\n");
+                return 2;
+            }
+            errno = 0;
+            v = strtoull(argv[++i], &end, 0);
+            if (errno == ERANGE || !end || *end != '\0') {
+                fprintf(stderr, "unisu profile: invalid --caps\n");
+                return 2;
+            }
+            prof.capabilities = (uint64_t)v;
+        } else if (strcmp(argv[i], "--bundle") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --bundle\n"); return 2; }
             snprintf(prof.bundle_name, sizeof(prof.bundle_name), "%s", argv[++i]);
-        } else if (strcmp(argv[i], "--domain") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--domain") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --domain\n"); return 2; }
             snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", argv[++i]);
-        } else if (strcmp(argv[i], "--allow-su") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--allow-su") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --allow-su\n"); return 2; }
             if (atoi(argv[++i]) == 0)
                 prof.flags &= ~UNISU_PROF_FLAG_ALLOW_SU;
             else
                 prof.flags |= UNISU_PROF_FLAG_ALLOW_SU;
-        } else if (strcmp(argv[i], "--unmount") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--unmount") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --unmount\n"); return 2; }
             if (atoi(argv[++i]) != 0) {
                 prof.flags |= UNISU_PROF_FLAG_UNMOUNT_MODULES;
                 prof.flags &= ~UNISU_PROF_FLAG_GLOBAL_MNT_NS;
             }
         } else if (strcmp(argv[i], "--manager") == 0) {
             set_mgr = true;
+        } else if (strcmp(argv[i], "--cert-sha256") == 0) {
+            if (i + 1 >= argc || unisu_hap_parse_hex_sha256(argv[++i], prof.cert_sha256) != 0) {
+                fprintf(stderr, "unisu profile: invalid --cert-sha256 (expect 64 hex chars)\n");
+                return 2;
+            }
+            prof.flags |= UNISU_PROF_FLAG_VERIFY_CERT_SHA256;
+        } else if (strcmp(argv[i], "--hap") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --hap\n"); return 2; }
+            hap_path_arg = argv[++i];
+        } else if (strcmp(argv[i], "--root-ca") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --root-ca\n"); return 2; }
+            hap_root_ca_arg = argv[++i];
+        } else if (strcmp(argv[i], "--require-root-ca") == 0) {
+            hap_req_ca = true;
+        } else if (strcmp(argv[i], "--check-time") == 0) {
+            time_t now_t = time(NULL);
+            if (now_t <= 0) {
+                fprintf(stderr, "unisu profile: wall-clock unavailable for --check-time\n");
+                return 1;
+            }
+            hap_now_epoch = (int64_t)now_t;
+        } else if (strcmp(argv[i], "--now-epoch") == 0) {
+            if (i + 1 >= argc || !parse_positive_i64_exact(argv[++i], &hap_now_epoch)) {
+                fprintf(stderr, "unisu profile: invalid --now-epoch\n");
+                return 2;
+            }
+        } else {
+            fprintf(stderr, "unisu profile: unknown option '%s'\n", argv[i]);
+            return 2;
         }
+    }
+
+    if (hap_path_arg) {
+        struct unisu_cms_verify_result hres;
+        if (verify_hap_or_cms_file(hap_path_arg, false, hap_root_ca_arg, hap_req_ca,
+                                   hap_now_epoch, &hres, NULL, NULL, NULL) != 0) {
+            fprintf(stderr, "unisu profile: --hap cryptographic verification failed\n");
+            return 1;
+        }
+        memcpy(prof.cert_sha256, hres.leaf_cert_sha256, UNISU_SHA256_BYTES);
+        prof.flags |= UNISU_PROF_FLAG_VERIFY_CERT_SHA256;
     }
 
     if (strcmp(op, "apply-persist") == 0) {
         int rc;
-        fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+        fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
         if (fd < 0)
             return 1;
         rc = apply_persisted_profiles(fd, prof_conf);
@@ -979,7 +1278,7 @@ static int cmd_profile(int argc, char **argv)
     if (!uid_given)
         return 2;
 
-    fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (fd < 0)
         return 1;
 
@@ -1024,7 +1323,7 @@ static int cmd_audit(int argc, char **argv)
         if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
             ctl_path = argv[++i];
     }
-    fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (fd < 0)
         return 1;
     while (ioctl(fd, UNISU_IOC_POP_AUDIT, &rec) == 0) {
@@ -1098,6 +1397,342 @@ static int cmd_file_probe(int argc, char **argv)
     return 0;
 }
 
+static int cmd_stage_libs(int argc, char **argv)
+{
+    const char *img_path = UNISU_STAGE_LIBS_IMG;
+    const char *manifest_path = UNISU_STAGE_LIBS_MANIFEST;
+    const char *hmac_key = NULL;
+    const char *mountpoint = UNISU_STAGE_LIBS_MNT;
+    const char *ctl_path = NULL;
+    bool strict_ro = true;
+    bool detach_fallback = false;
+    const char *op;
+
+    if (argc < 3) {
+        fprintf(stderr, "Usage: unisu stage-libs {verify|mount|umount|status} [opts]\n");
+        return 2;
+    }
+    op = argv[2];
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--image") == 0 && i + 1 < argc)
+            img_path = argv[++i];
+        else if (strcmp(argv[i], "--manifest") == 0 && i + 1 < argc)
+            manifest_path = argv[++i];
+        else if (strcmp(argv[i], "--hmac-key") == 0 && i + 1 < argc)
+            hmac_key = argv[++i];
+        else if (strcmp(argv[i], "--mountpoint") == 0 && i + 1 < argc)
+            mountpoint = argv[++i];
+        else if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
+            ctl_path = argv[++i];
+        else if (strcmp(argv[i], "--allow-writable") == 0)
+            strict_ro = false;
+        else if (strcmp(argv[i], "--detach") == 0)
+            detach_fallback = true;
+    }
+
+    if (strcmp(op, "verify") == 0) {
+        uint8_t digest[32];
+        int rc = unisu_stage_verify_image_file(img_path, manifest_path, hmac_key, strict_ro, digest);
+        if (rc != 0) {
+            fprintf(stderr, "unisu stage-libs verify failed: rc=%d\n", rc);
+            return 1;
+        }
+        printf("UNISU_STAGE_LIBS_VERIFY=OK sha256=");
+        for (size_t k = 0U; k < sizeof(digest); k++)
+            printf("%02x", (unsigned)digest[k]);
+        printf("\n");
+        return 0;
+    }
+    if (strcmp(op, "mount") == 0) {
+        int rc = unisu_stage_erofs_mount(img_path, manifest_path, hmac_key,
+                                         mountpoint, ctl_path, strict_ro);
+        if (rc != 0) {
+            fprintf(stderr, "unisu stage-libs mount failed: rc=%d\n", rc);
+            return 1;
+        }
+        printf("UNISU_STAGE_LIBS_MOUNT=OK target=%s\n", mountpoint);
+        return 0;
+    }
+    if (strcmp(op, "umount") == 0) {
+        int rc = unisu_stage_erofs_umount_ctl(mountpoint, ctl_path, detach_fallback);
+        if (rc != 0) {
+            fprintf(stderr, "unisu stage-libs umount failed: rc=%d\n", rc);
+            return 1;
+        }
+        printf("UNISU_STAGE_LIBS_UMOUNT=OK target=%s\n", mountpoint);
+        return 0;
+    }
+    if (strcmp(op, "status") == 0) {
+        char dev[128] = { 0 };
+        bool is_ro_erofs = false;
+        int mounted = unisu_stage_is_mounted(mountpoint, dev, sizeof(dev), &is_ro_erofs);
+        if (mounted < 0)
+            return 1;
+        printf("mounted=%d ro_erofs=%d dev=%s target=%s\n",
+               mounted, is_ro_erofs ? 1 : 0, dev[0] ? dev : "none", mountpoint);
+        return 0;
+    }
+
+    fprintf(stderr, "unisu stage-libs: unknown subcommand '%s'\n", op);
+    return 2;
+}
+
+static int cmd_hap_verify(int argc, char **argv)
+{
+    const char *file_path = NULL;
+    const char *env_root_ca = getenv("UNISU_ROOT_CA_DER");
+    const char *root_ca_path = (env_root_ca && env_root_ca[0] != '\0') ? env_root_ca : NULL;
+    const char *expect_hex = NULL;
+    const char *ctl_path = UNISU_DEFAULT_CTL_DEV;
+    bool cms_raw = false;
+    bool bind_mgr = false;
+    bool require_root_ca = env_flag_enabled("UNISU_REQUIRE_ROOT_CA");
+    int64_t now_epoch = 0;
+    uint32_t bind_uid = 0U;
+    struct unisu_cms_verify_result res;
+    uint8_t expect_sha[32];
+    uint8_t *kbuf = NULL;
+    size_t klen = 0U;
+    bool kbuf_is_hap = false;
+    char hex_out[65];
+    int rc;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--file") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu hap-verify: missing value for --file\n"); return 2; }
+            file_path = argv[++i];
+        } else if (strcmp(argv[i], "--root-ca") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu hap-verify: missing value for --root-ca\n"); return 2; }
+            root_ca_path = argv[++i];
+        } else if (strcmp(argv[i], "--require-root-ca") == 0) {
+            require_root_ca = true;
+        } else if (strcmp(argv[i], "--check-time") == 0) {
+            time_t now_t = time(NULL);
+            if (now_t <= 0) {
+                fprintf(stderr, "unisu hap-verify: wall-clock unavailable for --check-time\n");
+                return 1;
+            }
+            now_epoch = (int64_t)now_t;
+        } else if (strcmp(argv[i], "--now-epoch") == 0) {
+            if (i + 1 >= argc || !parse_positive_i64_exact(argv[++i], &now_epoch)) {
+                fprintf(stderr, "unisu hap-verify: invalid --now-epoch\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--cms-raw") == 0) {
+            cms_raw = true;
+        } else if (strcmp(argv[i], "--expect-sha256") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu hap-verify: missing value for --expect-sha256\n"); return 2; }
+            expect_hex = argv[++i];
+        } else if (strcmp(argv[i], "--bind-manager-uid") == 0) {
+            if (i + 1 >= argc || !parse_u32_exact(argv[++i], &bind_uid)) {
+                fprintf(stderr, "unisu hap-verify: invalid --bind-manager-uid\n");
+                return 2;
+            }
+            bind_mgr = true;
+        } else if (strcmp(argv[i], "--dev") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisu hap-verify: missing value for --dev\n"); return 2; }
+            ctl_path = argv[++i];
+        } else {
+            fprintf(stderr, "unisu hap-verify: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (!file_path) {
+        fprintf(stderr, "Usage: unisu hap-verify --file <path> [--root-ca DER] [--require-root-ca] [--check-time|--now-epoch SEC] [--cms-raw] [--expect-sha256 HEX] [--bind-manager-uid UID]\n");
+        return 2;
+    }
+    memset(expect_sha, 0, sizeof(expect_sha));
+    if (expect_hex && unisu_hap_parse_hex_sha256(expect_hex, expect_sha) != 0) {
+        fprintf(stderr, "unisu hap-verify: invalid --expect-sha256\n");
+        return 2;
+    }
+
+    rc = verify_hap_or_cms_file(file_path, cms_raw, root_ca_path,
+                                require_root_ca, now_epoch, &res,
+                                bind_mgr ? &kbuf : NULL,
+                                bind_mgr ? &klen : NULL,
+                                bind_mgr ? &kbuf_is_hap : NULL);
+    if (rc != 0) {
+        fprintf(stderr, "unisu hap-verify: rejected rc=%d%s\n", rc,
+                (rc == -EACCES && require_root_ca) ? " (trusted --root-ca anchor required/mismatch)"
+                : (rc == -EKEYEXPIRED) ? " (certificate expired or not yet valid)" : "");
+        free(kbuf);
+        return 1;
+    }
+
+    if (expect_hex && !unisu_hap_ct_memeq(res.leaf_cert_sha256, expect_sha, 32U)) {
+        fprintf(stderr, "unisu hap-verify: leaf cert SHA-256 mismatch\n");
+        free(kbuf);
+        return 1;
+    }
+
+    if (bind_mgr) {
+        struct unisu_cert_verify_req creq;
+        int fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
+
+        if (fd < 0) {
+            fprintf(stderr, "unisu hap-verify: open ctl failed: %s\n", strerror(errno));
+            free(kbuf);
+            return 1;
+        }
+        memset(&creq, 0, sizeof(creq));
+        creq.abi_version = UNISU_ABI_VERSION;
+        creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER |
+                     (kbuf_is_hap ? UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP : 0U);
+        creq.target_uid = bind_uid;
+        creq.payload_len = (uint32_t)klen;
+        creq.payload_ptr = (uint64_t)(uintptr_t)kbuf;
+        if (expect_hex)
+            memcpy(creq.expected_sha256, expect_sha, 32U);
+        if (ioctl(fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) != 0 ||
+            creq.verify_errno != 0 ||
+            !unisu_hap_ct_memeq(creq.extracted_sha256, res.leaf_cert_sha256, 32U)) {
+            fprintf(stderr, "unisu hap-verify: kernel bind failed (errno=%d verify=%d)\n",
+                    errno, creq.verify_errno);
+            close(fd);
+            free(kbuf);
+            return 1;
+        }
+        close(fd);
+    }
+
+    free(kbuf);
+    unisu_hap_format_hex_sha256(res.leaf_cert_sha256, hex_out);
+    printf("UNISU_HAP_VERIFY=OK mode=%s certs=%u signers=%u econtent_digest=%s sig=%s chain=%s chain_depth=%u merkle=%s anchor=%s time=%s leaf_sha256=%s kernel_bound=%d\n",
+           cms_raw ? "cms" : (res.hap_version == 3U ? "hap_v3" : "hap_v2"),
+           res.cert_count, res.signer_count,
+           res.econtent_digest_ok ? "ok" : "none",
+           res.sig_verified ? "ok" : "fail",
+           res.chain_verified ? "ok" : "fail",
+           res.chain_depth,
+           res.merkle_verified ? "ok" : "none",
+           res.anchor_verified ? "ok" : "none",
+           res.validity_checked ? "ok" : "skip",
+           hex_out, bind_mgr ? 1 : 0);
+    return 0;
+}
+
+static int cmd_sepolicy(int argc, char **argv)
+{
+    const char *ctl_path = UNISU_DEFAULT_CTL_DEV;
+    const char *op;
+    struct unisu_sepol_req req;
+    bool require_live = false;
+    const char *pos[4] = { NULL, NULL, NULL, NULL };
+    int npos = 0;
+    int fd;
+
+    if (argc < 3) {
+        fprintf(stderr, "Usage: unisu sepolicy {status|check-domain CTX|add SRC TGT CLASS PERM|del SRC TGT CLASS PERM|list|export-cil}\n");
+        return 2;
+    }
+    op = argv[2];
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
+            ctl_path = argv[++i];
+        else if (strcmp(argv[i], "--require-live") == 0)
+            require_live = true;
+        else if (npos < 4)
+            pos[npos++] = argv[i];
+    }
+
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
+    if (fd < 0) {
+        fprintf(stderr, "unisu sepolicy: open ctl failed: %s\n", strerror(errno));
+        return 1;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.abi_version = UNISU_ABI_VERSION;
+    if (require_live)
+        req.flags |= UNISU_SEPOL_FLAG_REQUIRE_LIVE_CTX;
+
+    if (strcmp(op, "status") == 0) {
+        req.cmd = UNISU_SEPOL_CMD_GET_STATUS;
+        if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &req) != 0) {
+            close(fd);
+            return 1;
+        }
+        printf("sepol_resolver=%u unisu_root_live=%u unisu_root_secid=%u rules=%u\n",
+               (req.status_flags & UNISU_SEPOL_STATUS_RESOLVER_READY) ? 1U : 0U,
+               (req.status_flags & UNISU_SEPOL_STATUS_UNISU_ROOT_LIVE) ? 1U : 0U,
+               req.resolved_secid, req.total_rules);
+        close(fd);
+        return 0;
+    }
+
+    if (strcmp(op, "check-domain") == 0) {
+        if (npos < 1) {
+            close(fd);
+            return 2;
+        }
+        req.cmd = UNISU_SEPOL_CMD_CHECK_DOMAIN;
+        snprintf(req.src_domain, sizeof(req.src_domain), "%s", pos[0]);
+        if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &req) != 0) {
+            fprintf(stderr, "unisu sepolicy: domain '%s' not live (errno=%d)\n", pos[0], errno);
+            close(fd);
+            return 1;
+        }
+        printf("UNISU_SEPOL_DOMAIN_LIVE=1 ctx=%s secid=%u\n", pos[0], req.resolved_secid);
+        close(fd);
+        return 0;
+    }
+
+    if (strcmp(op, "add") == 0 || strcmp(op, "del") == 0) {
+        if (npos < 4) {
+            close(fd);
+            return 2;
+        }
+        req.cmd = (strcmp(op, "add") == 0) ? UNISU_SEPOL_CMD_ADD_RULE : UNISU_SEPOL_CMD_DEL_RULE;
+        req.rule_op = UNISU_SEPOL_RULE_ALLOW;
+        snprintf(req.src_domain, sizeof(req.src_domain), "%s", pos[0]);
+        snprintf(req.tgt_type, sizeof(req.tgt_type), "%s", pos[1]);
+        snprintf(req.tclass, sizeof(req.tclass), "%s", pos[2]);
+        snprintf(req.perm, sizeof(req.perm), "%s", pos[3]);
+        if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &req) != 0) {
+            fprintf(stderr, "unisu sepolicy %s failed: errno=%d\n", op, errno);
+            close(fd);
+            return 1;
+        }
+        printf("UNISU_SEPOL_%s=OK total_rules=%u\n",
+               strcmp(op, "add") == 0 ? "ADD" : "DEL", req.total_rules);
+        close(fd);
+        return 0;
+    }
+
+    if (strcmp(op, "list") == 0 || strcmp(op, "export-cil") == 0) {
+        bool as_cil = (strcmp(op, "export-cil") == 0);
+        req.cmd = UNISU_SEPOL_CMD_GET_RULE_AT;
+        req.index = 0U;
+        if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &req) != 0) {
+            close(fd);
+            return 1;
+        }
+        for (uint32_t idx = 0U; idx < req.total_rules; idx++) {
+            struct unisu_sepol_req item;
+            memset(&item, 0, sizeof(item));
+            item.abi_version = UNISU_ABI_VERSION;
+            item.cmd = UNISU_SEPOL_CMD_GET_RULE_AT;
+            item.index = idx;
+            if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &item) == 0) {
+                if (as_cil && item.rule_op == UNISU_SEPOL_RULE_ALLOW)
+                    printf("(allow %s %s (%s (%s)))\n",
+                           item.src_domain, item.tgt_type, item.tclass, item.perm);
+                else
+                    printf("idx=%u op=%u src=%s tgt=%s class=%s perm=%s\n",
+                           idx, item.rule_op, item.src_domain, item.tgt_type,
+                           item.tclass, item.perm);
+            }
+        }
+        close(fd);
+        return 0;
+    }
+
+    close(fd);
+    return 2;
+}
+
 static int cmd_selftest(void)
 {
     struct unisu_app_profile p;
@@ -1131,7 +1766,8 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         fprintf(stderr, "Usage: unisu {daemon|su|hdc-shell|status|hdc-root|profile|audit|"
-                        "resetprop|post-fs-data|boot-completed|mounts|kpm|--selftest}\n");
+                        "resetprop|post-fs-data|boot-completed|mounts|kpm|stage-libs|"
+                        "hap-verify|sepolicy|--selftest}\n");
         return 2;
     }
 
@@ -1161,6 +1797,12 @@ int main(int argc, char **argv)
         return unisu_cmd_mounts(argc, argv);
     if (strcmp(argv[1], "kpm") == 0)
         return unisu_cmd_kpm(argc, argv);
+    if (strcmp(argv[1], "stage-libs") == 0)
+        return cmd_stage_libs(argc, argv);
+    if (strcmp(argv[1], "hap-verify") == 0)
+        return cmd_hap_verify(argc, argv);
+    if (strcmp(argv[1], "sepolicy") == 0)
+        return cmd_sepolicy(argc, argv);
     if (strcmp(argv[1], "id-probe") == 0)
         return cmd_id_probe();
     if (strcmp(argv[1], "file-probe") == 0)

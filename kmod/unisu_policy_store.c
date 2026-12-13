@@ -1,7 +1,8 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * unisu_policy_store.c - RCU + spinlock profile table, 4-mode HDC session
- * controller, and bounded audit ring buffer for unisu_kmod.ko.
+ * controller, anti-stuffing Manager .hap/CMS cert binding, and bounded audit
+ * ring buffer for unisu_kmod.ko.
  */
 #include <linux/atomic.h>
 #include <linux/hash.h>
@@ -35,6 +36,10 @@ static DEFINE_SPINLOCK(g_store_lock);
 static atomic_t g_prof_count = ATOMIC_INIT(0);
 static atomic_t g_mount_count = ATOMIC_INIT(0);
 static atomic_t g_manager_uid = ATOMIC_INIT(~0U);
+static atomic_t g_active_manager_uid = ATOMIC_INIT(~0U);
+static atomic_t g_manager_cert_pinned = ATOMIC_INIT(0);
+static atomic_t g_manager_cert_verified = ATOMIC_INIT(0);
+static u8 g_manager_cert_sha256[UNISU_SHA256_BYTES];
 static atomic_t g_safe_mode = ATOMIC_INIT(0);
 static atomic64_t g_kpm_eval_events = ATOMIC64_INIT(0);
 
@@ -61,6 +66,10 @@ void unisu_store_init(void)
 	atomic_set(&g_prof_count, 0);
 	atomic_set(&g_mount_count, 0);
 	atomic_set(&g_manager_uid, ~0U);
+	atomic_set(&g_active_manager_uid, ~0U);
+	atomic_set(&g_manager_cert_pinned, 0);
+	atomic_set(&g_manager_cert_verified, 0);
+	memzero_explicit(g_manager_cert_sha256, sizeof(g_manager_cert_sha256));
 	atomic_set(&g_safe_mode, 0);
 	atomic64_set(&g_kpm_eval_events, 0);
 }
@@ -111,14 +120,202 @@ u32 unisu_store_get_manager_uid(void)
 	return (u32)atomic_read(&g_manager_uid);
 }
 
+u32 unisu_store_get_active_manager_uid(void)
+{
+	/* Single wait-free atomic updated exclusively under g_store_lock (SMP/kprobe safe) */
+	return (u32)atomic_read(&g_active_manager_uid);
+}
+
 int unisu_store_set_manager(const struct unisu_app_profile *prof)
 {
+	unsigned long flags;
+	bool pin_cert;
 	int rc = unisu_validate_profile(prof);
 
 	if (rc != 0)
 		return rc;
-	atomic_set(&g_manager_uid, (int)prof->app_uid);
-	return unisu_store_upsert_profile(prof);
+	if (prof->app_uid == 0U || prof->app_uid == ~0U ||
+	    prof->app_uid == UNISU_SHELL_UID || prof->app_uid == UNISU_NWEBSPAWN_UID)
+		return -EINVAL;
+
+	pin_cert = (prof->flags & UNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U;
+	if (pin_cert && unisu_hap_ct_is_zero(prof->cert_sha256, UNISU_SHA256_BYTES))
+		return -EINVAL;
+
+	rc = unisu_store_upsert_profile(prof);
+	if (rc != 0)
+		return rc;
+
+	spin_lock_irqsave(&g_store_lock, flags);
+	if (pin_cert) {
+		memcpy(g_manager_cert_sha256, prof->cert_sha256, UNISU_SHA256_BYTES);
+		atomic_set(&g_manager_cert_pinned, 1);
+		atomic_set(&g_manager_cert_verified, 0);
+		atomic_set(&g_manager_uid, (int)prof->app_uid);
+		atomic_set(&g_active_manager_uid, (int)~0U);
+	} else {
+		memzero_explicit(g_manager_cert_sha256, sizeof(g_manager_cert_sha256));
+		atomic_set(&g_manager_cert_pinned, 0);
+		atomic_set(&g_manager_cert_verified, 1);
+		atomic_set(&g_manager_uid, (int)prof->app_uid);
+		atomic_set(&g_active_manager_uid, (int)prof->app_uid);
+	}
+	spin_unlock_irqrestore(&g_store_lock, flags);
+	return 0;
+}
+
+static noinline int unisu_kmod_verify_cms_only(const u8 *payload, size_t payload_len,
+					       struct unisu_cms_verify_result *res)
+{
+	return unisu_cms_parse_signed_data(payload, payload_len, res);
+}
+
+static noinline int unisu_kmod_verify_hap_container(const u8 *payload, size_t payload_len,
+						    struct unisu_cms_verify_result *res)
+{
+	return unisu_hap_parse_and_verify(payload, payload_len, res);
+}
+
+int unisu_store_verify_manager_cert(struct unisu_cert_verify_req *req,
+				    const u8 *payload, size_t payload_len,
+				    u64 now_ns, u32 caller_pid, u32 caller_uid,
+				    const char *caller_comm)
+{
+	struct unisu_cms_verify_result *res;
+	unsigned long flags;
+	u8 expected[UNISU_SHA256_BYTES];
+	bool has_expected = false;
+	bool bind_mgr;
+	int rc;
+
+	if (!req || !payload || payload_len == 0U || payload_len > UNISU_MAX_CMS_VERIFY_BYTES)
+		return -EINVAL;
+
+	req->verify_errno = -EBADMSG;
+	req->cert_count = 0U;
+	req->signer_count = 0U;
+	req->hap_version = 0U;
+	memset(req->extracted_sha256, 0, sizeof(req->extracted_sha256));
+
+	res = kzalloc(sizeof(*res), GFP_KERNEL);
+	if (!res) {
+		req->verify_errno = -ENOMEM;
+		return -ENOMEM;
+	}
+
+	if ((req->flags & UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP) != 0U)
+		rc = unisu_kmod_verify_hap_container(payload, payload_len, res);
+	else
+		rc = unisu_kmod_verify_cms_only(payload, payload_len, res);
+
+	bind_mgr = (req->flags & UNISU_CERT_VERIFY_FLAG_BIND_MANAGER) != 0U;
+	if (rc == 0 && (!res->sig_verified || !res->chain_verified ||
+			(res->econtent_present && !res->econtent_digest_ok) ||
+			(((req->flags & UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP) != 0U) &&
+			 !res->merkle_verified)))
+		rc = -EBADMSG;
+	if (rc != 0) {
+		if (bind_mgr) {
+			spin_lock_irqsave(&g_store_lock, flags);
+			if ((u32)atomic_read(&g_manager_uid) == req->target_uid) {
+				atomic_set(&g_manager_cert_verified, 0);
+				if (atomic_read(&g_manager_cert_pinned) != 0)
+					atomic_set(&g_active_manager_uid, (int)~0U);
+			}
+			spin_unlock_irqrestore(&g_store_lock, flags);
+		}
+		req->verify_errno = rc;
+		unisu_store_record_audit(now_ns, caller_pid, caller_uid,
+					 req->target_uid, rc, caller_comm,
+					 "mgr-cert-parse-deny");
+		kfree(res);
+		return 0;
+	}
+
+	req->cert_count = res->cert_count;
+	req->signer_count = res->signer_count;
+	req->hap_version = res->hap_version;
+	memcpy(req->extracted_sha256, res->leaf_cert_sha256, UNISU_SHA256_BYTES);
+
+	if (!unisu_hap_ct_is_zero(req->expected_sha256, UNISU_SHA256_BYTES)) {
+		memcpy(expected, req->expected_sha256, UNISU_SHA256_BYTES);
+		has_expected = true;
+	}
+
+	if (bind_mgr) {
+		const char *audit_tag = "mgr-cert-ok";
+		int v_err = 0;
+
+		/* Atomic TOCTOU-free pin check and active-manager promotion under g_store_lock */
+		spin_lock_irqsave(&g_store_lock, flags);
+		if ((u32)atomic_read(&g_manager_uid) == ~0U ||
+		    req->target_uid != (u32)atomic_read(&g_manager_uid)) {
+			v_err = -EPERM;
+			audit_tag = "mgr-cert-uid-deny";
+		} else {
+			bool pinned = (atomic_read(&g_manager_cert_pinned) != 0);
+
+			if (pinned) {
+				if (has_expected &&
+				    !unisu_hap_ct_memeq(expected, g_manager_cert_sha256,
+							UNISU_SHA256_BYTES)) {
+					atomic_set(&g_manager_cert_verified, 0);
+					atomic_set(&g_active_manager_uid, (int)~0U);
+					v_err = -EACCES;
+					audit_tag = "mgr-cert-pin-mismatch";
+				} else if (!unisu_hap_ct_memeq(res->leaf_cert_sha256,
+							       g_manager_cert_sha256,
+							       UNISU_SHA256_BYTES)) {
+					atomic_set(&g_manager_cert_verified, 0);
+					atomic_set(&g_active_manager_uid, (int)~0U);
+					v_err = -EACCES;
+					audit_tag = "mgr-cert-hash-deny";
+				} else {
+					atomic_set(&g_manager_cert_verified, 1);
+					atomic_set(&g_active_manager_uid, (int)req->target_uid);
+				}
+			} else if (!has_expected) {
+				atomic_set(&g_manager_cert_verified, 0);
+				atomic_set(&g_active_manager_uid, (int)~0U);
+				v_err = -EINVAL;
+				audit_tag = "mgr-cert-no-pin";
+			} else if (!unisu_hap_ct_memeq(res->leaf_cert_sha256, expected,
+						       UNISU_SHA256_BYTES)) {
+				atomic_set(&g_manager_cert_verified, 0);
+				atomic_set(&g_active_manager_uid, (int)~0U);
+				v_err = -EACCES;
+				audit_tag = "mgr-cert-hash-deny";
+			} else {
+				/* Upgrade unpinned manager into cert-pinned verified state */
+				memcpy(g_manager_cert_sha256, expected, UNISU_SHA256_BYTES);
+				atomic_set(&g_manager_cert_pinned, 1);
+				atomic_set(&g_manager_cert_verified, 1);
+				atomic_set(&g_active_manager_uid, (int)req->target_uid);
+			}
+		}
+		spin_unlock_irqrestore(&g_store_lock, flags);
+
+		req->verify_errno = v_err;
+		unisu_store_record_audit(now_ns, caller_pid, caller_uid,
+					 req->target_uid, v_err, caller_comm, audit_tag);
+		kfree(res);
+		return 0;
+	}
+
+	if (has_expected && !unisu_hap_ct_memeq(res->leaf_cert_sha256, expected, UNISU_SHA256_BYTES)) {
+		req->verify_errno = -EACCES;
+		unisu_store_record_audit(now_ns, caller_pid, caller_uid,
+					 req->target_uid, -EACCES, caller_comm,
+					 "cert-hash-mismatch");
+		kfree(res);
+		return 0;
+	}
+
+	req->verify_errno = 0;
+	unisu_store_record_audit(now_ns, caller_pid, caller_uid,
+				 req->target_uid, 0, caller_comm, "cert-verify-ok");
+	kfree(res);
+	return 0;
 }
 
 u32 unisu_store_get_safe_mode(void)
@@ -187,6 +384,13 @@ int unisu_store_delete_profile(u32 app_uid)
 			atomic_dec(&g_prof_count);
 			break;
 		}
+	}
+	if (victim && (u32)atomic_read(&g_manager_uid) == app_uid) {
+		atomic_set(&g_manager_uid, (int)~0U);
+		atomic_set(&g_active_manager_uid, (int)~0U);
+		atomic_set(&g_manager_cert_pinned, 0);
+		atomic_set(&g_manager_cert_verified, 0);
+		memzero_explicit(g_manager_cert_sha256, sizeof(g_manager_cert_sha256));
 	}
 	spin_unlock_irqrestore(&g_store_lock, flags);
 
@@ -263,7 +467,9 @@ void unisu_store_fill_info(struct unisu_info_resp *resp, u64 now_ns)
 	resp->abi_version = UNISU_ABI_VERSION;
 	resp->kmod_flags = UNISU_KMOD_CAP_POLICY_RCU | UNISU_KMOD_CAP_HDC_4MODE |
 			   UNISU_KMOD_CAP_LSM_AUDIT | UNISU_KMOD_CAP_MOUNT_LIST |
-			   UNISU_KMOD_CAP_UNIKPM;
+			   UNISU_KMOD_CAP_UNIKPM | UNISU_KMOD_CAP_PRCTL_ANON_FD |
+			   UNISU_KMOD_CAP_HAP_CMS_VERIFY | UNISU_KMOD_CAP_SEPOLICY_BRIDGE |
+			   UNISU_KMOD_CAP_HAP_CRYPTO_VERIFY;
 	resp->active_profile_count = (u32)atomic_read(&g_prof_count);
 	resp->manager_uid = (u32)atomic_read(&g_manager_uid);
 	resp->safe_mode_active = (u32)atomic_read(&g_safe_mode);
@@ -357,8 +563,8 @@ int unisu_store_add_mount(const struct unisu_mount_entry_req *req)
 	spin_lock_irqsave(&g_store_lock, flags);
 	list_for_each_entry(cur, &g_mount_list, list) {
 		if (strcmp(cur->target_path, fresh->target_path) == 0) {
-			cur->mount_kind = fresh->mount_kind;
-			cur->flags = fresh->flags;
+			WRITE_ONCE(cur->mount_kind, fresh->mount_kind);
+			WRITE_ONCE(cur->flags, fresh->flags);
 			spin_unlock_irqrestore(&g_store_lock, flags);
 			kfree(fresh);
 			return 0;
@@ -372,6 +578,34 @@ int unisu_store_add_mount(const struct unisu_mount_entry_req *req)
 	list_add_tail_rcu(&fresh->list, &g_mount_list);
 	atomic_inc(&g_mount_count);
 	spin_unlock_irqrestore(&g_store_lock, flags);
+	return 0;
+}
+
+int unisu_store_del_mount(const struct unisu_mount_entry_req *req)
+{
+	struct unisu_mount_node *cur, *victim = NULL;
+	unsigned long flags;
+
+	if (!req)
+		return -EINVAL;
+	if (!unisu_str_is_terminated(req->target_path, sizeof(req->target_path)) ||
+	    req->target_path[0] != '/' || strstr(req->target_path, "..") != NULL)
+		return -EINVAL;
+
+	spin_lock_irqsave(&g_store_lock, flags);
+	list_for_each_entry(cur, &g_mount_list, list) {
+		if (strcmp(cur->target_path, req->target_path) == 0) {
+			victim = cur;
+			list_del_rcu(&victim->list);
+			atomic_dec(&g_mount_count);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_store_lock, flags);
+
+	if (!victim)
+		return -ENOENT;
+	call_rcu(&victim->rcu, free_mount_rcu);
 	return 0;
 }
 
@@ -408,8 +642,8 @@ int unisu_store_get_mount_at(struct unisu_mount_entry_req *req)
 	rcu_read_lock();
 	list_for_each_entry_rcu(cur, &g_mount_list, list) {
 		if (idx == want_idx) {
-			req->mount_kind = cur->mount_kind;
-			req->flags = cur->flags;
+			req->mount_kind = READ_ONCE(cur->mount_kind);
+			req->flags = READ_ONCE(cur->flags);
 			strscpy(req->target_path, cur->target_path,
 				sizeof(req->target_path));
 			rc = 0;

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * unisu_ohos_param.h - Clean-room OpenHarmony / HarmonyOS NEXT /dev/__parameters__
+ * unisu_ohos_param.h - Independent OpenHarmony / HarmonyOS NEXT /dev/__parameters__
  * shared-memory ParamTrieHeader / ParamTrieNode / ParamNode reader & hot-override
  * engine (verified against startup_init param_common.h & param_trie.c).
  */

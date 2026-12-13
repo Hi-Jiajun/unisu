@@ -1,0 +1,24 @@
+name: UniSU Hygiene & Host Test CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Public Hygiene & DCO 1.1 Gate
+        run: python3 -B scripts/check_hygiene.py
+      - name: Run Full Host Test Suite (FORTIFY_SOURCE=3) & SELinux CIL Gate
+        run: |
+          make hygiene host-test
+          python3 -B scripts/verify_selinux_cil.py --cil selinux/unisu_root.cil --standalone

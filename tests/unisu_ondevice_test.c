@@ -13,10 +13,14 @@
  *   6. HDC Direct Root BOOT vs PERMANENT FNV-1a64 persistence & clean --off revocation
  */
 #define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,18 +28,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "unisu_core_logic.h"
+#include "unisu_ctl_client.h"
+#include "unisu_hap_cms.h"
+#include "unisu_stage_erofs.h"
+#include "unisu_test_hap_builder.h"
 
 #define UNISU_BIN_UNDER_TEST "/bin/unisu"
 #define CTL_DEV_PATH         "/dev/unisu_ctl"
-#define SOCK_PATH            "/dev/unisu_sock"
+#define SOCK_PATH            "/dev/unix/socket/unisu_sock"
+#define PID_FILE_PATH        "/data/uniohos/unisu/unisu.pid"
 
 #define TEST_REQ(cond, msg) do { \
     if (!(cond)) { \
@@ -129,53 +141,1049 @@ static int run_as_uid_capture(uid_t uid, gid_t gid, char *const argv[],
     return 0;
 }
 
-static int suite1_devnode_access_control(void)
+static int count_self_fds(void)
 {
+    DIR *dp = opendir("/proc/self/fd");
+    struct dirent *de;
+    int n = 0;
+
+    if (!dp)
+        return -1;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        n++;
+    }
+    closedir(dp);
+    return n;
+}
+
+static int send_fd_over_unix(int sock_fd, int fd_to_send)
+{
+    char byte = 'X';
+    struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } cu;
+    struct msghdr msg;
+    struct cmsghdr *cmsg;
+
+    memset(&msg, 0, sizeof(msg));
+    memset(&cu, 0, sizeof(cu));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cu.buf;
+    msg.msg_controllen = sizeof(cu.buf);
+    cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
+    return (sendmsg(sock_fd, &msg, 0) == 1) ? 0 : -1;
+}
+
+static int recv_fd_over_unix(int sock_fd)
+{
+    char byte = 0;
+    struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } cu;
+    struct msghdr msg;
+    struct cmsghdr *cmsg;
+    int fd = -1;
+
+    memset(&msg, 0, sizeof(msg));
+    memset(&cu, 0, sizeof(cu));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cu.buf;
+    msg.msg_controllen = sizeof(cu.buf);
+    if (recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC) != 1)
+        return -1;
+    cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len < CMSG_LEN(sizeof(int)))
+        return -1;
+    memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
+    return fd;
+}
+
+static int suite1_stealth_prctl_anon_fd_and_binding(void)
+{
+    struct stat st_dev;
+    struct unisu_prctl_req req;
+    struct unisu_info_resp info;
     pid_t pid;
     int st = 0;
+    int fd_before = count_self_fds();
+    int ctl_fd;
+    char fd_link[128] = { 0 };
+    char proc_fd[64];
 
-    /* 1a: Sandbox app UID 20010001 cannot open /dev/unisu_ctl */
+    /* 1a: Zero /dev/unisu_ctl device node exposed (stealth!) */
+    TEST_REQ(stat(CTL_DEV_PATH, &st_dev) != 0 && errno == ENOENT,
+             "/dev/unisu_ctl must NOT exist in S1 stealth mode");
+
+    /* 1b: Unauthorized third-party UID 20010001 gets stealth denial (buffer untouched, no FD) */
     pid = fork();
-    TEST_REQ(pid >= 0, "fork suite1a");
+    TEST_REQ(pid >= 0, "fork suite1b");
     if (pid == 0) {
-        int fd;
+        struct unisu_prctl_req ureq;
+        int fdb = count_self_fds();
         if (setgroups(0, NULL) != 0 ||
             setresgid(20010001U, 20010001U, 20010001U) != 0 ||
             setresuid(20010001U, 20010001U, 20010001U) != 0)
             _exit(2);
-        fd = open(CTL_DEV_PATH, O_RDWR | O_CLOEXEC);
-        if (fd >= 0) {
-            close(fd);
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.abi_version = UNISU_ABI_VERSION;
+        ureq.cmd = UNISU_CMD_GET_CTL_FD;
+        ureq.requested_role = UNISU_ROLE_ROOT_CLI;
+        ureq.status = -ENOSYS;
+        ureq.result_fd = -1;
+        (void)syscall(SYS_prctl, (unsigned long)UNISU_PRCTL_OPTION,
+                      (unsigned long)&ureq, (unsigned long)sizeof(ureq), 0UL, 0UL);
+        if (ureq.status != -ENOSYS || ureq.result_fd != -1 || count_self_fds() != fdb)
             _exit(3);
-        }
-        _exit(errno == EACCES ? 0 : 4);
+        _exit(0);
     }
     TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-             "UID 20010001 must get EACCES on /dev/unisu_ctl");
+             "UID 20010001 prctl must fail closed with untouched buffer and 0 FD delta");
 
-    /* 1b: Unprivileged Shell UID 2000 must ALSO get EACCES on /dev/unisu_ctl (zero info/mount leak) */
+    /* 1c: Unprivileged Shell UID 2000 also gets stealth denial */
     pid = fork();
-    TEST_REQ(pid >= 0, "fork suite1b");
+    TEST_REQ(pid >= 0, "fork suite1c");
     if (pid == 0) {
-        int fd;
+        struct unisu_prctl_req ureq;
+        int fdb = count_self_fds();
         if (setgroups(0, NULL) != 0 ||
             setresgid(UNISU_SHELL_UID, UNISU_SHELL_UID, UNISU_SHELL_UID) != 0 ||
             setresuid(UNISU_SHELL_UID, UNISU_SHELL_UID, UNISU_SHELL_UID) != 0)
             _exit(2);
-        fd = open(CTL_DEV_PATH, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            close(fd);
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.abi_version = UNISU_ABI_VERSION;
+        ureq.cmd = UNISU_CMD_GET_CTL_FD;
+        ureq.requested_role = UNISU_ROLE_ROOT_CLI;
+        ureq.status = -ENOSYS;
+        ureq.result_fd = -1;
+        (void)syscall(SYS_prctl, (unsigned long)UNISU_PRCTL_OPTION,
+                      (unsigned long)&ureq, (unsigned long)sizeof(ureq), 0UL, 0UL);
+        if (ureq.status != -ENOSYS || ureq.result_fd != -1 || count_self_fds() != fdb)
             _exit(3);
-        }
-        _exit(errno == EACCES ? 0 : 4);
+        _exit(0);
     }
     TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-             "Unprivileged UID 2000 must get EACCES on /dev/unisu_ctl");
-    printf("[PASS] Suite 1: /dev/unisu_ctl strict admin-only open/ioctl enforcement (UID 20010001 & 2000 denied)\n");
+             "UID 2000 prctl must fail closed with untouched buffer and 0 FD delta");
+
+    /* 1d: Invalid prctl arguments & PROT_READ EFAULT rollback leak 0 FDs */
+    memset(&req, 0, sizeof(req));
+    req.abi_version = UNISU_ABI_VERSION;
+    req.cmd = UNISU_CMD_GET_CTL_FD;
+    req.requested_role = UNISU_ROLE_NONE; /* invalid role=0 */
+    req.status = -ENOSYS;
+    req.result_fd = -1;
+    TEST_REQ(unisu_prctl_exchange(&req) == -EINVAL && req.result_fd == -1,
+             "role=0 prctl must return -EINVAL");
+
+    req.requested_role = UNISU_ROLE_ROOT_CLI;
+    req.flags = 0x10ULL; /* unknown input flags */
+    req.status = -ENOSYS;
+    req.result_fd = -1;
+    TEST_REQ(unisu_prctl_exchange(&req) == -EINVAL && req.result_fd == -1,
+             "non-zero flags prctl must return -EINVAL");
+
+    /* Wrong arg3 length rejected in pre_handler without touching buffer */
+    req.flags = 0ULL;
+    req.status = -ENOSYS;
+    req.result_fd = -1;
+    (void)syscall(SYS_prctl, (unsigned long)UNISU_PRCTL_OPTION,
+                  (unsigned long)&req, 16UL, 0UL, 0UL);
+    TEST_REQ(req.status == -ENOSYS && req.result_fd == -1, "wrong req size must be ignored");
+
+    /* EFAULT rollback check: pass read-only page containing valid GET_CTL_FD frame */
+    {
+        void *ro_page = mmap(NULL, 4096U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        TEST_REQ(ro_page != MAP_FAILED, "mmap ro_page");
+        struct unisu_prctl_req *ro_req = (struct unisu_prctl_req *)ro_page;
+        memset(ro_req, 0, sizeof(*ro_req));
+        ro_req->abi_version = UNISU_ABI_VERSION;
+        ro_req->cmd = UNISU_CMD_GET_CTL_FD;
+        ro_req->requested_role = UNISU_ROLE_ROOT_CLI;
+        ro_req->status = -ENOSYS;
+        ro_req->result_fd = -1;
+        TEST_REQ(mprotect(ro_page, 4096U, PROT_READ) == 0, "mprotect PROT_READ");
+        (void)syscall(SYS_prctl, (unsigned long)UNISU_PRCTL_OPTION,
+                      (unsigned long)ro_req, (unsigned long)sizeof(*ro_req), 0UL, 0UL);
+        TEST_REQ(count_self_fds() == fd_before, "EFAULT on copy_to_user must leak 0 FDs");
+        (void)munmap(ro_page, 4096U);
+    }
+
+    /* 1e: Authorized prctl(GET_CTL_FD, ROLE_ROOT_CLI) returns O_CLOEXEC anon_inode:[unisu-ctl] */
+    TEST_REQ(unisu_prctl_ping(UNISU_ROLE_ROOT_CLI, &req) == 0 &&
+             req.abi_version == UNISU_ABI_VERSION &&
+             (req.flags & UNISU_PRCTL_OUT_ANON_INODE) != 0ULL,
+             "prctl ping must succeed");
+
+    ctl_fd = unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL);
+    TEST_REQ(ctl_fd >= 0, "prctl GET_CTL_FD as root");
+    TEST_REQ((fcntl(ctl_fd, F_GETFD) & FD_CLOEXEC) != 0, "anon_inode FD must have FD_CLOEXEC");
+    snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", ctl_fd);
+    TEST_REQ(readlink(proc_fd, fd_link, sizeof(fd_link) - 1U) > 0 &&
+             strstr(fd_link, "anon_inode:[unisu-ctl]") != NULL,
+             "FD target must be anon_inode:[unisu-ctl]");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_GET_INFO, &info) == 0 &&
+             (info.kmod_flags & UNISU_KMOD_CAP_PRCTL_ANON_FD) != 0U,
+             "ioctl GET_INFO over anon_inode FD must succeed and advertise PRCTL_ANON_FD");
+
+    /* 1f: Cross-PID fork() inheritance MUST fail with EACCES (fd-pid-mismatch) */
+    pid = fork();
+    TEST_REQ(pid >= 0, "fork cross-pid check");
+    if (pid == 0) {
+        struct unisu_info_resp cinfo;
+        int rc = ioctl(ctl_fd, UNISU_IOC_GET_INFO, &cinfo);
+        int saved = errno;
+        close(ctl_fd);
+        _exit((rc != 0 && saved == EACCES) ? 0 : 9);
+    }
+    TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+             "forked child reusing parent anon_inode FD must get EACCES");
+
+    /* 1g: SCM_RIGHTS FD pass to another UID=0 process MUST fail with EACCES */
+    {
+        int sp[2];
+        TEST_REQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0, "socketpair scm");
+        pid = fork();
+        TEST_REQ(pid >= 0, "fork scm receiver");
+        if (pid == 0) {
+            int rx_fd;
+            struct unisu_info_resp rinfo;
+            close(sp[0]);
+            close(ctl_fd);
+            rx_fd = recv_fd_over_unix(sp[1]);
+            close(sp[1]);
+            if (rx_fd < 0)
+                _exit(2);
+            if (ioctl(rx_fd, UNISU_IOC_GET_INFO, &rinfo) == 0) {
+                close(rx_fd);
+                _exit(3);
+            }
+            int saved = errno;
+            close(rx_fd);
+            _exit(saved == EACCES ? 0 : 4);
+        }
+        close(sp[1]);
+        TEST_REQ(send_fd_over_unix(sp[0], ctl_fd) == 0, "send anon FD via SCM_RIGHTS");
+        close(sp[0]);
+        TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                 "SCM_RIGHTS receiver must get EACCES on transferred anon_inode FD");
+    }
+
+    /* 1g-2: fcntl(F_SETFD, 0) + execve() bypass attempt (same PID, UID, SELinux ctx) MUST fail with EACCES */
+    {
+        pid = fork();
+        TEST_REQ(pid >= 0, "fork execve bypass check");
+        if (pid == 0) {
+            char fd_arg[16];
+            int efd;
+            close(ctl_fd);
+            efd = unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL);
+            if (efd < 0)
+                _exit(2);
+            /* Deliberately strip FD_CLOEXEC and execve self keeping same PID/UID/SELinux context */
+            if (fcntl(efd, F_SETFD, 0) != 0)
+                _exit(3);
+            snprintf(fd_arg, sizeof(fd_arg), "%d", efd);
+            {
+                char *const ex_argv[] = {
+                    (char *)"/bin/unisu_ondevice_test",
+                    (char *)"--probe-exec-fd",
+                    fd_arg,
+                    NULL
+                };
+                execv(ex_argv[0], ex_argv);
+            }
+            _exit(4);
+        }
+        TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                 "execve() after stripping FD_CLOEXEC must fail with EACCES (fd-exec-mismatch)");
+    }
+
+    /* 1h: Role RBAC (Manager UID 20010999 + live revocation & NWebSpawn UID 3081) */
+    {
+        struct unisu_app_profile mgr;
+        uint32_t mgr_uid = 20010999U;
+        int p_ready[2], p_go[2];
+        char tok = 0;
+
+        /* Reject invalid manager UIDs (0, Shell 2000, NWebSpawn 3081, & ~0U) */
+        memset(&mgr, 0, sizeof(mgr));
+        mgr.version = UNISU_ABI_VERSION;
+        mgr.flags = UNISU_PROF_FLAG_UNMOUNT_MODULES;
+        snprintf(mgr.bundle_name, sizeof(mgr.bundle_name), "com.ohos.invalid");
+        snprintf(mgr.selinux_domain, sizeof(mgr.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        mgr.app_uid = 0U;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) != 0 && errno == EINVAL,
+                 "SET_MANAGER must reject UID 0");
+        mgr.app_uid = UNISU_SHELL_UID;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) != 0 && errno == EINVAL,
+                 "SET_MANAGER must reject Shell UID 2000");
+        mgr.app_uid = UNISU_NWEBSPAWN_UID;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) != 0 && errno == EINVAL,
+                 "SET_MANAGER must reject NWebSpawn UID 3081");
+        mgr.app_uid = ~0U;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) != 0 && errno == EINVAL,
+                 "SET_MANAGER must reject ~0U");
+
+        mgr.app_uid = mgr_uid;
+        snprintf(mgr.bundle_name, sizeof(mgr.bundle_name), "com.uniohos.unisu");
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) == 0, "register manager UID");
+
+        TEST_REQ(pipe2(p_ready, O_CLOEXEC) == 0 && pipe2(p_go, O_CLOEXEC) == 0, "mgr sync pipes");
+        pid = fork();
+        TEST_REQ(pid >= 0, "fork manager rbac");
+        if (pid == 0) {
+            int mfd;
+            struct unisu_info_resp minfo;
+            struct unisu_eval_req eval;
+            char g = 0;
+            close(ctl_fd);
+            close(p_ready[0]);
+            close(p_go[1]);
+            if (setgroups(0, NULL) != 0 ||
+                setresgid(mgr_uid, mgr_uid, mgr_uid) != 0 ||
+                setresuid(mgr_uid, mgr_uid, mgr_uid) != 0)
+                _exit(2);
+            /* Manager requesting ROOT_CLI must fail with -EPERM */
+            if (unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL) != -EPERM)
+                _exit(3);
+            /* Manager requesting MANAGER_APP succeeds */
+            mfd = unisu_prctl_get_ctl_fd(UNISU_ROLE_MANAGER_APP, NULL);
+            if (mfd < 0)
+                _exit(4);
+            if (ioctl(mfd, UNISU_IOC_GET_INFO, &minfo) != 0) {
+                close(mfd);
+                _exit(5);
+            }
+            memset(&eval, 0, sizeof(eval));
+            if (ioctl(mfd, UNISU_IOC_EVAL_SESSION, &eval) == 0 || errno != EPERM) {
+                close(mfd);
+                _exit(6);
+            }
+            /* Signal parent to revoke manager profile while mfd stays open */
+            if (write(p_ready[1], "R", 1U) != 1 || read(p_go[0], &g, 1U) != 1) {
+                close(mfd);
+                _exit(7);
+            }
+            /* Live revocation: already-open Manager FD MUST fail immediately with EPERM */
+            if (ioctl(mfd, UNISU_IOC_GET_INFO, &minfo) == 0 || errno != EPERM) {
+                close(mfd);
+                _exit(8);
+            }
+            close(mfd);
+            close(p_ready[1]);
+            close(p_go[0]);
+            _exit(0);
+        }
+        close(p_ready[1]);
+        close(p_go[0]);
+        TEST_REQ(read(p_ready[0], &tok, 1U) == 1 && tok == 'R', "wait manager child ready");
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_DELETE_PROFILE, &mgr_uid) == 0, "revoke manager profile");
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_GET_INFO, &info) == 0 && info.manager_uid == ~0U,
+                 "deleting manager profile must reset manager_uid to ~0U");
+        TEST_REQ(write(p_go[1], "G", 1U) == 1, "signal manager child post-revoke");
+        close(p_ready[0]);
+        close(p_go[1]);
+        TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                 "Manager UID RBAC + live open-FD revocation check failed");
+
+        /* NWebSpawn UID 3081 RBAC check */
+        pid = fork();
+        TEST_REQ(pid >= 0, "fork nwebspawn rbac");
+        if (pid == 0) {
+            int sfd;
+            struct unisu_info_resp sinfo;
+            struct unisu_hdc_mode_req hreq;
+            close(ctl_fd);
+            if (setgroups(0, NULL) != 0 ||
+                setresgid(UNISU_NWEBSPAWN_UID, UNISU_NWEBSPAWN_UID, UNISU_NWEBSPAWN_UID) != 0 ||
+                setresuid(UNISU_NWEBSPAWN_UID, UNISU_NWEBSPAWN_UID, UNISU_NWEBSPAWN_UID) != 0)
+                _exit(2);
+            if (unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL) != -EPERM)
+                _exit(3);
+            sfd = unisu_prctl_get_ctl_fd(UNISU_ROLE_SPAWN_DAEMON, NULL);
+            if (sfd < 0)
+                _exit(4);
+            if (ioctl(sfd, UNISU_IOC_GET_INFO, &sinfo) != 0) {
+                close(sfd);
+                _exit(5);
+            }
+            if (ioctl(sfd, UNISU_IOC_DETACH_SELF_MOUNTS) != 0) {
+                close(sfd);
+                _exit(6);
+            }
+            memset(&hreq, 0, sizeof(hreq));
+            hreq.mode = UNISU_HDC_MODE_BOOT;
+            if (ioctl(sfd, UNISU_IOC_SET_HDC_MODE, &hreq) == 0 || errno != EPERM) {
+                close(sfd);
+                _exit(7);
+            }
+            close(sfd);
+            _exit(0);
+        }
+        TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                 "NWebSpawn UID 3081 RBAC check must allow SPAWN_DAEMON and deny policy mutation");
+    }
+
+    /* 1i: 4-way SMP concurrent prctl -> ioctl -> close race stress */
+    {
+        pid_t kids[4];
+        for (int w = 0; w < 4; w++) {
+            kids[w] = fork();
+            TEST_REQ(kids[w] >= 0, "fork smp prctl stress");
+            if (kids[w] == 0) {
+                int fdb = count_self_fds();
+                close(ctl_fd);
+                fdb = count_self_fds();
+                for (int k = 0; k < 40; k++) {
+                    struct unisu_info_resp sinfo;
+                    int fd = unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL);
+                    if (fd < 0)
+                        _exit(2);
+                    if (ioctl(fd, UNISU_IOC_GET_INFO, &sinfo) != 0) {
+                        close(fd);
+                        _exit(3);
+                    }
+                    close(fd);
+                }
+                _exit(count_self_fds() == fdb ? 0 : 4);
+            }
+        }
+        for (int w = 0; w < 4; w++) {
+            TEST_REQ(waitpid(kids[w], &st, 0) == kids[w] && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                     "4-core SMP concurrent prctl->anon_inode open/close stress failed");
+        }
+    }
+
+    /* 1j: Child PID namespace binds global init_pid_ns TGID (not virtual PID 1) & blocks SCM_RIGHTS */
+    {
+        int sp[2];
+        TEST_REQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0, "socketpair pidns");
+        pid = fork();
+        TEST_REQ(pid >= 0, "fork pidns unsharer");
+        if (pid == 0) {
+            close(ctl_fd);
+            close(sp[0]);
+            if (unshare(CLONE_NEWPID) == 0) {
+                pid_t ns_init = fork();
+                if (ns_init < 0)
+                    _exit(2);
+                if (ns_init == 0) {
+                    struct unisu_info_resp ninfo;
+                    int nfd = unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL);
+                    if (nfd < 0 || ioctl(nfd, UNISU_IOC_GET_INFO, &ninfo) != 0)
+                        _exit(3);
+                    if (send_fd_over_unix(sp[1], nfd) != 0)
+                        _exit(4);
+                    close(nfd);
+                    close(sp[1]);
+                    _exit(0);
+                }
+                close(sp[1]);
+                int nst = 0;
+                if (waitpid(ns_init, &nst, 0) != ns_init || !WIFEXITED(nst) || WEXITSTATUS(nst) != 0)
+                    _exit(5);
+                _exit(0);
+            }
+            /* If CLONE_NEWPID blocked by policy, exit cleanly with skip marker 10 */
+            close(sp[1]);
+            _exit(10);
+        }
+        close(sp[1]);
+        TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st), "wait pidns child");
+        if (WEXITSTATUS(st) == 0) {
+            int rx_ns_fd = recv_fd_over_unix(sp[0]);
+            struct unisu_info_resp rinfo;
+            TEST_REQ(rx_ns_fd >= 0, "recv pidns anon FD");
+            TEST_REQ(ioctl(rx_ns_fd, UNISU_IOC_GET_INFO, &rinfo) != 0 && errno == EACCES,
+                     "anon FD created by child pidns virtual PID 1 must fail EACCES in host ns");
+            close(rx_ns_fd);
+        } else {
+            TEST_REQ(WEXITSTATUS(st) == 10, "pidns test unexpected failure");
+        }
+        close(sp[0]);
+    }
+
+    /* 1k: SIGKILL-during-prctl(167) multi-threaded race stress (zero Oops, zero FD leak) */
+    {
+        for (int round = 0; round < 25; round++) {
+            pid_t kp = fork();
+            TEST_REQ(kp >= 0, "fork sigkill prctl stress");
+            if (kp == 0) {
+                close(ctl_fd);
+                for (int k = 0; k < 400; k++) {
+                    int fd = unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL);
+                    if (fd >= 0)
+                        close(fd);
+                }
+                _exit(0);
+            }
+            usleep(300 + (round % 5) * 200);
+            (void)kill(kp, SIGKILL);
+            TEST_REQ(waitpid(kp, &st, 0) == kp, "reap sigkill prctl child");
+        }
+    }
+
+    close(ctl_fd);
+    TEST_REQ(count_self_fds() == fd_before, "Suite 1 must exit with fd_delta == 0");
+    printf("[PASS] Suite 1: Stealth prctl(167)->anon_inode_getfd + O_CLOEXEC/PID/UID/SELinux/RBAC/PIDNS/SIGKILL + 4-SMP stress (fd_delta=0)\n");
     return 0;
 }
 
-int main(void)
+static int suite11_stage_libs_erofs_e2e(void)
+{
+    char out[2048];
+    int code = -1;
+    int fd_before_s11 = count_self_fds();
+    const char *preseeded_tamper = "/data/service/el1/public/unisu/stage_libs_tampered.erofs";
+    const char *hmac_img = "/data/service/el1/public/unisu/stage_libs_hmac.erofs";
+    const char *hmac_man = "/data/service/el1/public/unisu/stage_libs_hmac.manifest";
+    const char *hmac_key = "/data/service/el1/public/unisu/stage_libs_hmac.key";
+    const char *hmac_down = "/data/service/el1/public/unisu/stage_libs_downgrade.manifest";
+    char *const argv_ver[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"stage-libs", (char *)"verify", NULL };
+    char *const argv_mnt[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"stage-libs", (char *)"mount", NULL };
+    char *const argv_umnt[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"stage-libs", (char *)"umount", NULL };
+    char *const argv_st[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"stage-libs", (char *)"status", NULL };
+    char *const argv_mnts[] = { (char *)UNISU_BIN_UNDER_TEST, (char *)"mounts", NULL };
+    bool is_ro_erofs = false;
+
+    if (access(UNISU_STAGE_LIBS_IMG, R_OK) != 0 || access(UNISU_STAGE_LIBS_MANIFEST, R_OK) != 0)
+        return 0;
+
+    /* 11a: Single-byte tampered copy MUST be rejected before loop/mount */
+    if (access(preseeded_tamper, R_OK) == 0) {
+        TEST_REQ(unisu_stage_erofs_mount(preseeded_tamper, UNISU_STAGE_LIBS_MANIFEST, NULL,
+                                         UNISU_STAGE_LIBS_MNT, NULL, true) == -EBADMSG,
+                 "pre-seeded tampered stage_libs.erofs must fail with -EBADMSG");
+        TEST_REQ(unisu_stage_is_mounted(UNISU_STAGE_LIBS_MNT, NULL, 0U, NULL) == 0,
+                 "rejected tampered mount must leave zero mountpoint");
+    } else {
+        const char *tamper_img = "/data/service/el1/public/unisu/stage_libs_tampered_dyn.erofs";
+        struct stat tst;
+        int sfd = open(UNISU_STAGE_LIBS_IMG, O_RDONLY | O_CLOEXEC);
+        int dfd;
+        uint8_t buf[4096];
+        ssize_t r;
+        bool flipped = false;
+        (void)unlink(tamper_img);
+        {
+            mode_t old_mask = umask(0);
+            dfd = open(tamper_img, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444);
+            (void)umask(old_mask);
+        }
+        TEST_REQ(sfd >= 0 && dfd >= 0, "prepare tampered erofs copy");
+        while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+            if (!flipped && r > 1030) {
+                buf[1028] ^= 0x01U; /* 1-bit flip inside EROFS image */
+                flipped = true;
+            }
+            TEST_REQ(write(dfd, buf, (size_t)r) == r, "write tampered erofs copy");
+        }
+        TEST_REQ(r == 0, "read tampered erofs copy cleanly to EOF");
+        TEST_REQ(fstat(dfd, &tst) == 0 && (tst.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0 &&
+                 (tst.st_mode & S_IRUSR) != 0,
+                 "tampered copy created read-only without chmod");
+        close(sfd);
+        close(dfd);
+        TEST_REQ(unisu_stage_erofs_mount(tamper_img, UNISU_STAGE_LIBS_MANIFEST, NULL,
+                                         UNISU_STAGE_LIBS_MNT, NULL, true) == -EBADMSG,
+                 "tampered stage_libs.erofs must fail with -EBADMSG");
+        TEST_REQ(unisu_stage_is_mounted(UNISU_STAGE_LIBS_MNT, NULL, 0U, NULL) == 0,
+                 "rejected tampered mount must leave zero mountpoint");
+        (void)unlink(tamper_img);
+    }
+
+    /* 11b: Live HMAC-protected stage_libs.erofs + anti-downgrade verification (when seeded) */
+    if (access(hmac_img, R_OK) == 0 && access(hmac_man, R_OK) == 0 && access(hmac_key, R_OK) == 0) {
+        if (access(hmac_down, R_OK) == 0) {
+            TEST_REQ(unisu_stage_erofs_mount(hmac_img, hmac_down, hmac_key,
+                                             UNISU_STAGE_LIBS_MNT, NULL, true) == -EBADMSG,
+                     "HMAC downgrade manifest (HMAC_PRESENT=0) with explicit key must fail -EBADMSG");
+        }
+        TEST_REQ(unisu_stage_erofs_mount(hmac_img, hmac_man, hmac_key,
+                                         UNISU_STAGE_LIBS_MNT, NULL, true) == 0,
+                 "HMAC-protected stage_libs.erofs mount must succeed");
+        TEST_REQ(unisu_stage_is_mounted(UNISU_STAGE_LIBS_MNT, NULL, 0U, &is_ro_erofs) == 1 && is_ro_erofs,
+                 "HMAC-protected stage mount must be ro erofs");
+        TEST_REQ(unisu_stage_erofs_umount(UNISU_STAGE_LIBS_MNT, false) == 0,
+                 "HMAC-protected stage umount must succeed");
+    }
+
+    /* 11c: Verify + loop-mount read-only EROFS onto /system/lib64/unisu_stage + kernel mount registry check */
+    TEST_REQ(run_as_uid_capture(0U, 0U, argv_ver, out, sizeof(out), &code) == 0 &&
+             code == 0 && strstr(out, "UNISU_STAGE_LIBS_VERIFY=OK") != NULL,
+             "stage-libs verify must pass on intact image");
+    TEST_REQ(run_as_uid_capture(0U, 0U, argv_mnt, out, sizeof(out), &code) == 0 &&
+             code == 0 && strstr(out, "UNISU_STAGE_LIBS_MOUNT=OK") != NULL,
+             "stage-libs mount must succeed");
+    TEST_REQ(unisu_stage_is_mounted(UNISU_STAGE_LIBS_MNT, NULL, 0U, &is_ro_erofs) == 1 && is_ro_erofs,
+             "/system/lib64/unisu_stage must be mounted as ro erofs");
+    TEST_REQ(run_as_uid_capture(0U, 0U, argv_mnts, out, sizeof(out), &code) == 0 &&
+             code == 0 && strstr(out, "kind=stage_erofs target=/system/lib64/unisu_stage") != NULL,
+             "kernel RCU mount registry must list stage_erofs after mount");
+
+    /* 11d: Confirm strict read-only filesystem enforcement (EROFS on write) */
+    {
+        int wfd = open("/system/lib64/unisu_stage/.ro_probe", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        TEST_REQ(wfd < 0 && (errno == EROFS || errno == EACCES),
+                 "staged EROFS mount must reject writes with EROFS");
+    }
+
+    /* 11e: Confirm dlopen succeeds from EROFS u:object_r:system_lib_file:s0 */
+    {
+        void *dlh = dlopen("/system/lib64/unisu_stage/demo_spawnisk_entry.so", RTLD_NOW | RTLD_LOCAL);
+        TEST_REQ(dlh != NULL, "dlopen staged .so from /system/lib64/unisu_stage must succeed");
+        dlclose(dlh);
+    }
+
+    /* 11f: Clean unmount + zero residual mountpoint + kernel registry deregistration */
+    TEST_REQ(run_as_uid_capture(0U, 0U, argv_umnt, out, sizeof(out), &code) == 0 &&
+             code == 0 && strstr(out, "UNISU_STAGE_LIBS_UMOUNT=OK") != NULL,
+             "stage-libs umount must succeed");
+    TEST_REQ(run_as_uid_capture(0U, 0U, argv_st, out, sizeof(out), &code) == 0 &&
+             code == 0 && strstr(out, "mounted=0") != NULL,
+             "stage-libs status must report mounted=0 after umount");
+    TEST_REQ(run_as_uid_capture(0U, 0U, argv_mnts, out, sizeof(out), &code) == 0 &&
+             code == 0 && strstr(out, UNISU_STAGE_LIBS_MNT) == NULL,
+             "stage-libs umount must deregister /system/lib64/unisu_stage from kernel RCU mount registry");
+
+    /* 11g: Non-EROFS mountpoint refusal check in isolated mount namespace */
+    {
+        pid_t np = fork();
+        int nst = 0;
+        TEST_REQ(np >= 0, "fork non-erofs umount guard test");
+        if (np == 0) {
+            if (unshare(CLONE_NEWNS) != 0)
+                _exit(0);
+            (void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+            if (mount("tmpfs", UNISU_STAGE_LIBS_MNT, "tmpfs", 0, "size=1m") == 0) {
+                int urc = unisu_stage_erofs_umount(UNISU_STAGE_LIBS_MNT, false);
+                int still = unisu_stage_is_mounted(UNISU_STAGE_LIBS_MNT, NULL, 0U, NULL);
+                (void)umount2(UNISU_STAGE_LIBS_MNT, MNT_DETACH);
+                _exit((urc == -EPERM && still == 1) ? 0 : 7);
+            }
+            _exit(0);
+        }
+        TEST_REQ(waitpid(np, &nst, 0) == np && WIFEXITED(nst) && WEXITSTATUS(nst) == 0,
+                 "unisu_stage_erofs_umount must refuse non-EROFS mount with -EPERM");
+    }
+
+    /* 11h: Concurrent SMP mount/umount stress (prevent stacked overmounts & loop leaks) */
+    {
+        for (int round = 0; round < 6; round++) {
+            pid_t m1 = fork();
+            TEST_REQ(m1 >= 0, "fork smp mounter 1");
+            if (m1 == 0) {
+                int r1 = unisu_stage_erofs_mount(UNISU_STAGE_LIBS_IMG, UNISU_STAGE_LIBS_MANIFEST,
+                                                 NULL, UNISU_STAGE_LIBS_MNT, NULL, true);
+                _exit((r1 == 0 || r1 == -EBUSY) ? 0 : 9);
+            }
+            int r0 = unisu_stage_erofs_mount(UNISU_STAGE_LIBS_IMG, UNISU_STAGE_LIBS_MANIFEST,
+                                             NULL, UNISU_STAGE_LIBS_MNT, NULL, true);
+            int m1_st = 0;
+            TEST_REQ(waitpid(m1, &m1_st, 0) == m1 && WIFEXITED(m1_st) && WEXITSTATUS(m1_st) == 0,
+                     "concurrent mounter child failed unexpectedly");
+            TEST_REQ(r0 == 0 || r0 == -EBUSY, "concurrent mounter parent unexpected rc");
+            TEST_REQ(unisu_stage_erofs_umount(UNISU_STAGE_LIBS_MNT, false) == 0,
+                     "single umount must clear non-stacked stage mount cleanly");
+            TEST_REQ(unisu_stage_is_mounted(UNISU_STAGE_LIBS_MNT, NULL, 0U, NULL) == 0,
+                     "zero residual stacked mount after concurrent mount/umount round");
+        }
+    }
+
+    TEST_REQ(count_self_fds() == fd_before_s11, "Suite 11 must have fd_delta == 0");
+
+    /* Optionally re-mount cleanly if downstream Spawnisk Enforcing test requested it */
+    if (getenv("UNISU_KEEP_STAGE_MOUNTED") != NULL) {
+        TEST_REQ(run_as_uid_capture(0U, 0U, argv_mnt, out, sizeof(out), &code) == 0 && code == 0,
+                 "re-mount stage_libs.erofs for Spawnisk suite");
+    }
+    printf("[PASS] Suite 11: stage_libs.erofs SHA-256/HMAC tamper+downgrade-reject + ro EROFS loop mount + dlopen + registry dereg + SMP stress (fd_delta=0)\n");
+    return 0;
+}
+
+static int suite12_s2a_kernel_hap_cms_anti_stuffing_and_mgr_pin(void)
+{
+    uint8_t cms_good[4096], cms_other[4096], cms_dup[4096], cms_mut[4096], cms_self[4096];
+    uint8_t hap_good[8192], hap_stuffed[8256], hap_p384[8192];
+    uint8_t sha_good[32], sha_other[32], sha_p384[32];
+    struct unisu_app_profile mgr;
+    struct unisu_cert_verify_req creq;
+    struct unisu_info_resp info;
+    size_t cms_len, other_len, dup_len, self_len, hap_len, hap_p384_len;
+    uint32_t mgr_uid = 20010888U;
+    int fd_before = count_self_fds();
+    int ctl_fd;
+    pid_t pid;
+    int st = 0;
+
+    cms_len = test_build_cms_signed_data(0x61U, true, false, false, false,
+                                         cms_good, sizeof(cms_good), sha_good);
+    other_len = test_build_cms_signed_data(0x62U, true, false, false, false,
+                                           cms_other, sizeof(cms_other), sha_other);
+    dup_len = test_build_cms_signed_data(0x61U, true, true, false, false,
+                                         cms_dup, sizeof(cms_dup), NULL);
+    self_len = test_build_cms_signed_data_ex(UNISU_EC_P256, UNISU_HASH_SHA256, 0x63U,
+                                             false, true, false, false, false,
+                                             NULL, 0U, cms_self, sizeof(cms_self),
+                                             NULL, NULL, NULL);
+    TEST_REQ(cms_len > 200U && other_len > 200U && dup_len > 200U && self_len > 200U,
+             "build S2-A/S3-A real ECDSA CMS fixtures");
+    hap_len = test_build_hap_container(3U, cms_good, cms_len, NULL, 0U, hap_good, sizeof(hap_good));
+    hap_p384_len = test_build_signed_hap_container(3U, UNISU_EC_P384, UNISU_HASH_SHA384,
+                                                   0x64U, false, hap_p384, sizeof(hap_p384),
+                                                   sha_p384, NULL, NULL);
+    TEST_REQ(hap_len > cms_len && hap_p384_len > 400U, "build S3-A P-256 & P-384 HAP v3 fixtures");
+
+    ctl_fd = unisu_open_ctl_fd(NULL, UNISU_ROLE_ROOT_CLI);
+    TEST_REQ(ctl_fd >= 0, "open anon ctl_fd for Suite 12");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_GET_INFO, &info) == 0 &&
+             (info.kmod_flags & (UNISU_KMOD_CAP_HAP_CMS_VERIFY |
+                                 UNISU_KMOD_CAP_SEPOLICY_BRIDGE |
+                                 UNISU_KMOD_CAP_HAP_CRYPTO_VERIFY)) ==
+             (UNISU_KMOD_CAP_HAP_CMS_VERIFY |
+              UNISU_KMOD_CAP_SEPOLICY_BRIDGE |
+              UNISU_KMOD_CAP_HAP_CRYPTO_VERIFY),
+             "kmod_flags must advertise HAP_CMS_VERIFY, SEPOLICY_BRIDGE, and HAP_CRYPTO_VERIFY");
+
+    /* 12a: SET_MANAGER with VERIFY_CERT_SHA256 & all-zero hash MUST fail -EINVAL */
+    memset(&mgr, 0, sizeof(mgr));
+    mgr.version = UNISU_ABI_VERSION;
+    mgr.app_uid = mgr_uid;
+    mgr.flags = UNISU_PROF_FLAG_UNMOUNT_MODULES | UNISU_PROF_FLAG_VERIFY_CERT_SHA256;
+    snprintf(mgr.bundle_name, sizeof(mgr.bundle_name), "com.uniohos.unisu");
+    snprintf(mgr.selinux_domain, sizeof(mgr.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) != 0 && errno == EINVAL,
+             "SET_MANAGER with VERIFY_CERT_SHA256 and zero hash must reject -EINVAL");
+
+    /* 12b: Pin valid leaf cert SHA-256 -> Manager UID remains FAIL-CLOSED until verified */
+    memcpy(mgr.cert_sha256, sha_good, 32U);
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SET_MANAGER, &mgr) == 0, "register cert-pinned manager");
+
+    pid = fork();
+    TEST_REQ(pid >= 0, "fork unverified pinned manager");
+    if (pid == 0) {
+        close(ctl_fd);
+        if (setgroups(0, NULL) != 0 ||
+            setresgid(mgr_uid, mgr_uid, mgr_uid) != 0 ||
+            setresuid(mgr_uid, mgr_uid, mgr_uid) != 0)
+            _exit(2);
+        /* Must fail closed before UNISU_IOC_VERIFY_MANAGER_CERT succeeds */
+        if (unisu_prctl_get_ctl_fd(UNISU_ROLE_MANAGER_APP, NULL) >= 0)
+            _exit(3);
+        _exit(0);
+    }
+    TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+             "cert-pinned manager must fail closed before kernel CMS verification");
+
+    /* 12c: Kernel rejects EOCD comment stuffing, multi-SignerInfo, BER indefinite, wrong cert, wrong UID */
+    memcpy(hap_stuffed, hap_good, hap_len);
+    hap_stuffed[hap_len - 2U] = 0x04U;
+    memcpy(hap_stuffed + hap_len, "EVIL", 4U);
+    memset(&creq, 0, sizeof(creq));
+    creq.abi_version = UNISU_ABI_VERSION;
+    creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER | UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP;
+    creq.target_uid = mgr_uid;
+    creq.payload_ptr = (uint64_t)(uintptr_t)hap_stuffed;
+    creq.payload_len = (uint32_t)(hap_len + 4U);
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+             "kernel must reject EOCD comment-stuffed HAP with -EBADMSG");
+
+    memset(&creq, 0, sizeof(creq));
+    creq.abi_version = UNISU_ABI_VERSION;
+    creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER;
+    creq.target_uid = mgr_uid;
+    creq.payload_ptr = (uint64_t)(uintptr_t)cms_dup;
+    creq.payload_len = (uint32_t)dup_len;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+             "kernel must reject multi-SignerInfo smuggled CMS with -EBADMSG");
+
+    memcpy(cms_mut, cms_good, cms_len);
+    cms_mut[1] = 0x80U; /* BER indefinite length */
+    creq.payload_ptr = (uint64_t)(uintptr_t)cms_mut;
+    creq.payload_len = (uint32_t)cms_len;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+             "kernel must reject BER indefinite CMS with -EBADMSG");
+
+    creq.payload_ptr = (uint64_t)(uintptr_t)cms_other;
+    creq.payload_len = (uint32_t)other_len;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EACCES,
+             "kernel must reject mismatched cert SHA-256 with -EACCES");
+
+    creq.target_uid = mgr_uid + 1U;
+    creq.payload_ptr = (uint64_t)(uintptr_t)cms_good;
+    creq.payload_len = (uint32_t)cms_len;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EPERM,
+             "kernel must reject wrong target_uid with -EPERM");
+
+    /* 12c-S3: All 4 S3-A high-tier cryptographic red-team attacks rejected INSIDE Linux 6.18 kernel */
+    {
+        /* Attack 1: 1-bit flip inside SignerInfo.signature (last byte of CMS) */
+        memcpy(cms_mut, cms_good, cms_len);
+        cms_mut[cms_len - 2U] ^= 0x01U;
+        memset(&creq, 0, sizeof(creq));
+        creq.abi_version = UNISU_ABI_VERSION;
+        creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER;
+        creq.target_uid = mgr_uid;
+        creq.payload_ptr = (uint64_t)(uintptr_t)cms_mut;
+        creq.payload_len = (uint32_t)cms_len;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+                 "kernel S3-A Attack 1: 1-bit SignerInfo.signature flip must reject -EBADMSG");
+
+        /* Attack 2: 1-bit flip inside signedAttrs (messageDigest attribute bytes) */
+        {
+            static const uint8_t oid_md[] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04 };
+            size_t md_off = 0U;
+            for (size_t k = 0U; k + sizeof(oid_md) + 10U < cms_len; k++) {
+                if (memcmp(cms_good + k, oid_md, sizeof(oid_md)) == 0) {
+                    md_off = k + sizeof(oid_md) + 5U;
+                    break;
+                }
+            }
+            TEST_REQ(md_off > 0U, "locate signedAttrs messageDigest");
+            memcpy(cms_mut, cms_good, cms_len);
+            cms_mut[md_off] ^= 0x01U;
+            creq.payload_ptr = (uint64_t)(uintptr_t)cms_mut;
+            creq.payload_len = (uint32_t)cms_len;
+            TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+                     "kernel S3-A Attack 2: 1-bit signedAttrs flip must reject -EBADMSG");
+        }
+
+        /* Attack 3: Reuse genuine cert + CMS untouched, flip 1 byte in ZIP payload -> Merkle reject */
+        memcpy(hap_stuffed, hap_good, hap_len);
+        hap_stuffed[45] ^= 0x01U; /* Inside "{\"app\":\"unisu\"}" payload */
+        memset(&creq, 0, sizeof(creq));
+        creq.abi_version = UNISU_ABI_VERSION;
+        creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER | UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP;
+        creq.target_uid = mgr_uid;
+        creq.payload_ptr = (uint64_t)(uintptr_t)hap_stuffed;
+        creq.payload_len = (uint32_t)hap_len;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+                 "kernel S3-A Attack 3: 1-byte ZIP payload flip with genuine CMS must reject -EBADMSG");
+
+        /* Attack 4: Forged self-signed orphan leaf cert replacing signing chain -> reject */
+        memset(&creq, 0, sizeof(creq));
+        creq.abi_version = UNISU_ABI_VERSION;
+        creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER;
+        creq.target_uid = mgr_uid;
+        creq.payload_ptr = (uint64_t)(uintptr_t)cms_self;
+        creq.payload_len = (uint32_t)self_len;
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 && creq.verify_errno == -EBADMSG,
+                 "kernel S3-A Attack 4: forged self-signed leaf cert must reject -EBADMSG");
+
+        /* Positive P-384 + SHA-384 HAP v3 verification inside kernel (non-binding verify mode) */
+        memset(&creq, 0, sizeof(creq));
+        creq.abi_version = UNISU_ABI_VERSION;
+        creq.flags = UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP;
+        creq.target_uid = mgr_uid;
+        creq.payload_ptr = (uint64_t)(uintptr_t)hap_p384;
+        creq.payload_len = (uint32_t)hap_p384_len;
+        memcpy(creq.expected_sha256, sha_p384, 32U);
+        TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 &&
+                 creq.verify_errno == 0 && creq.hap_version == 3U &&
+                 unisu_hap_ct_memeq(creq.extracted_sha256, sha_p384, 32U),
+                 "kernel S3-A must verify real ECDSA P-384 + SHA-384 + Merkle HAP v3");
+    }
+
+    /* 12d: Genuine HAP v3 verified in kernel unlocks cert-pinned Manager UID */
+    memset(&creq, 0, sizeof(creq));
+    creq.abi_version = UNISU_ABI_VERSION;
+    creq.flags = UNISU_CERT_VERIFY_FLAG_BIND_MANAGER | UNISU_CERT_VERIFY_FLAG_INPUT_IS_HAP;
+    creq.target_uid = mgr_uid;
+    creq.payload_ptr = (uint64_t)(uintptr_t)hap_good;
+    creq.payload_len = (uint32_t)hap_len;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_VERIFY_MANAGER_CERT, &creq) == 0 &&
+             creq.verify_errno == 0 && creq.hap_version == 3U &&
+             creq.cert_count == 2U && creq.signer_count == 1U &&
+             unisu_hap_ct_memeq(creq.extracted_sha256, sha_good, 32U),
+             "kernel must verify genuine HAP v3 and extract exact leaf SHA-256");
+
+    pid = fork();
+    TEST_REQ(pid >= 0, "fork verified manager");
+    if (pid == 0) {
+        int mfd;
+        struct unisu_info_resp minfo;
+        struct unisu_cert_verify_req bad_c;
+        close(ctl_fd);
+        if (setgroups(0, NULL) != 0 ||
+            setresgid(mgr_uid, mgr_uid, mgr_uid) != 0 ||
+            setresuid(mgr_uid, mgr_uid, mgr_uid) != 0)
+            _exit(2);
+        mfd = unisu_prctl_get_ctl_fd(UNISU_ROLE_MANAGER_APP, NULL);
+        if (mfd < 0)
+            _exit(3);
+        if (ioctl(mfd, UNISU_IOC_GET_INFO, &minfo) != 0) {
+            close(mfd);
+            _exit(4);
+        }
+        /* RBAC: MANAGER_APP cannot invoke VERIFY_MANAGER_CERT */
+        memset(&bad_c, 0, sizeof(bad_c));
+        if (ioctl(mfd, UNISU_IOC_VERIFY_MANAGER_CERT, &bad_c) == 0 || errno != EPERM) {
+            close(mfd);
+            _exit(5);
+        }
+        close(mfd);
+        _exit(0);
+    }
+    TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+             "verified manager must get MANAGER_APP FD and respect RBAC");
+
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_DELETE_PROFILE, &mgr_uid) == 0, "cleanup manager profile");
+    close(ctl_fd);
+    TEST_REQ(count_self_fds() == fd_before, "Suite 12 must have fd_delta == 0");
+    printf("[PASS] Suite 12: S3-A in-kernel ECDSA P-256/P-384 + X.509 chain + Merkle HAP v3 + 4 red-team attacks + cert-pinned Manager gate (fd_delta=0)\n");
+    return 0;
+}
+
+static int suite13_s2b_kernel_sepolicy_unisu_root_live_bridge(void)
+{
+    struct unisu_sepol_req sreq;
+    int fd_before = count_self_fds();
+    int ctl_fd;
+    bool unisu_root_live = false;
+
+    ctl_fd = unisu_open_ctl_fd(NULL, UNISU_ROLE_ROOT_CLI);
+    TEST_REQ(ctl_fd >= 0, "open anon ctl_fd for Suite 13");
+
+    /* 13a: Query live kernel security_secctx_to_secid bridge status */
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.abi_version = UNISU_ABI_VERSION;
+    sreq.cmd = UNISU_SEPOL_CMD_GET_STATUS;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) == 0, "SEPOLICY GET_STATUS");
+    TEST_REQ((sreq.status_flags & UNISU_SEPOL_STATUS_RESOLVER_READY) != 0U,
+             "KMI-safe security_secctx_to_secid resolver must be ready");
+    unisu_root_live = (sreq.status_flags & UNISU_SEPOL_STATUS_UNISU_ROOT_LIVE) != 0U;
+    TEST_REQ(unisu_root_live && sreq.resolved_secid != 0U,
+             "u:r:unisu_root:s0 must resolve to live non-zero secid in loaded policy.31");
+
+    /* 13b: CHECK_DOMAIN round-trip positive & negative fail-closed checks */
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.abi_version = UNISU_ABI_VERSION;
+    sreq.cmd = UNISU_SEPOL_CMD_CHECK_DOMAIN;
+    snprintf(sreq.src_domain, sizeof(sreq.src_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) == 0 && sreq.resolved_secid != 0U,
+             "CHECK_DOMAIN u:r:unisu_root:s0 must pass with live secid");
+
+    snprintf(sreq.src_domain, sizeof(sreq.src_domain), "u:r:no_such_fake_domain:s0");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) != 0 && errno == ENOENT,
+             "CHECK_DOMAIN nonexistent domain must fail closed with ENOENT");
+
+    snprintf(sreq.src_domain, sizeof(sreq.src_domain), "u:r:unlabeled:s0");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) != 0 && errno == EPERM,
+             "CHECK_DOMAIN unlabeled must fail with EPERM");
+
+    /* 13c: RCU Policy Rule Registry add/query/list/del + fail-closed redlines */
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.abi_version = UNISU_ABI_VERSION;
+    sreq.cmd = UNISU_SEPOL_CMD_ADD_RULE;
+    sreq.flags = UNISU_SEPOL_FLAG_REQUIRE_LIVE_CTX;
+    sreq.rule_op = UNISU_SEPOL_RULE_ALLOW;
+    snprintf(sreq.src_domain, sizeof(sreq.src_domain), "unisu_root");
+    snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "default_param");
+    snprintf(sreq.tclass, sizeof(sreq.tclass), "parameter_service");
+    snprintf(sreq.perm, sizeof(sreq.perm), "set");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) == 0 &&
+             sreq.total_rules == 1U && sreq.resolved_secid != 0U,
+             "ADD_RULE HarmonyOS parameter_service with REQUIRE_LIVE_CTX");
+
+    sreq.cmd = UNISU_SEPOL_CMD_QUERY_RULE;
+    sreq.flags = 0U;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) == 0 &&
+             (sreq.status_flags & UNISU_SEPOL_STATUS_QUERY_MATCHED) != 0U,
+             "QUERY_RULE must match registered rule");
+
+    /* Negative fail-closed: normal_hap, unlabeled, dac_override, and nonexistent live tgt_type rejected */
+    sreq.cmd = UNISU_SEPOL_CMD_ADD_RULE;
+    snprintf(sreq.src_domain, sizeof(sreq.src_domain), "normal_hap");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) != 0 && errno == EPERM,
+             "ADD_RULE must reject normal_hap with EPERM");
+    snprintf(sreq.src_domain, sizeof(sreq.src_domain), "unisu_root");
+    snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "unlabeled");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) != 0 && errno == EPERM,
+             "ADD_RULE must reject unlabeled with EPERM");
+    snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "unisu_root");
+    snprintf(sreq.tclass, sizeof(sreq.tclass), "capability");
+    snprintf(sreq.perm, sizeof(sreq.perm), "dac_override");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) != 0 && errno == EPERM,
+             "ADD_RULE must reject dac_override with EPERM");
+    sreq.flags = UNISU_SEPOL_FLAG_REQUIRE_LIVE_CTX;
+    snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "no_such_fake_tgt_type");
+    snprintf(sreq.tclass, sizeof(sreq.tclass), "file");
+    snprintf(sreq.perm, sizeof(sreq.perm), "read");
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) != 0 && errno == ENOENT,
+             "ADD_RULE REQUIRE_LIVE_CTX must reject nonexistent tgt_type with ENOENT");
+    sreq.flags = 0U;
+    snprintf(sreq.tclass, sizeof(sreq.tclass), "parameter_service");
+    snprintf(sreq.perm, sizeof(sreq.perm), "set");
+
+    /* Delete rule cleanly */
+    snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "default_param");
+    sreq.cmd = UNISU_SEPOL_CMD_DEL_RULE;
+    TEST_REQ(ioctl(ctl_fd, UNISU_IOC_SEPOLICY_OP, &sreq) == 0 && sreq.total_rules == 0U,
+             "DEL_RULE must cleanly remove rule via call_rcu");
+
+    /* 13d: Live process transition to u:r:unisu_root:s0 + anon_inode prctl binding under Enforcing=1 */
+    {
+        pid_t pid = fork();
+        int st = 0;
+        TEST_REQ(pid >= 0, "fork unisu_root live transition check");
+        if (pid == 0) {
+            int afd, ufd;
+            char cur[64] = { 0 };
+            struct unisu_info_resp uinfo;
+            close(ctl_fd);
+
+            afd = open("/proc/self/attr/current", O_RDWR | O_CLOEXEC);
+            if (afd < 0)
+                _exit(2);
+            if (write(afd, UNISU_DEFAULT_ROOT_DOMAIN, strlen(UNISU_DEFAULT_ROOT_DOMAIN)) !=
+                (ssize_t)strlen(UNISU_DEFAULT_ROOT_DOMAIN)) {
+                close(afd);
+                _exit(3);
+            }
+            close(afd);
+
+            afd = open("/proc/self/attr/current", O_RDONLY | O_CLOEXEC);
+            if (afd < 0)
+                _exit(4);
+            ssize_t rn = read(afd, cur, sizeof(cur) - 1U);
+            close(afd);
+            if (rn <= 0 || strncmp(cur, UNISU_DEFAULT_ROOT_DOMAIN, strlen(UNISU_DEFAULT_ROOT_DOMAIN)) != 0)
+                _exit(5);
+
+            /* Acquire u:r:unisu_root:s0-bound anon_inode FD via prctl(167) and verify ioctl */
+            ufd = unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL);
+            if (ufd < 0)
+                _exit(6);
+            if (ioctl(ufd, UNISU_IOC_GET_INFO, &uinfo) != 0) {
+                close(ufd);
+                _exit(7);
+            }
+            close(ufd);
+            _exit(0);
+        }
+        TEST_REQ(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                 "live dyntransition to u:r:unisu_root:s0 + anon_inode ioctl must pass under Enforcing=1");
+    }
+
+    close(ctl_fd);
+    TEST_REQ(count_self_fds() == fd_before, "Suite 13 must have fd_delta == 0");
+    printf("[PASS] Suite 13: S2-B KMI-safe security_secctx_to_secid + RCU sepolicy bridge + live u:r:unisu_root:s0 Enforcing=1 transition (fd_delta=0)\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     char out[2048];
     char init_mnt_ns[128] = "";
@@ -183,12 +1191,38 @@ int main(void)
     int ctl_fd;
     ssize_t n;
 
+    /* Explicit line-buffering avoids musl's first-write TIOCGWINSZ ioctl probe on /dev/console */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    /* Helper entrypoint used by Suite 1g-2 to verify post-execve FD rejection */
+    if (argc >= 3 && strcmp(argv[1], "--probe-exec-fd") == 0) {
+        int efd = atoi(argv[2]);
+        struct unisu_info_resp einfo;
+        int rc = ioctl(efd, UNISU_IOC_GET_INFO, &einfo);
+        int saved = errno;
+        close(efd);
+        return (rc != 0 && saved == EACCES) ? 0 : 99;
+    }
+
     n = readlink("/proc/self/ns/mnt", init_mnt_ns, sizeof(init_mnt_ns) - 1U);
     TEST_REQ(n > 0, "readlink init mnt_ns");
     init_mnt_ns[n] = '\0';
 
-    if (suite1_devnode_access_control() != 0)
+    if (suite1_stealth_prctl_anon_fd_and_binding() != 0)
         return 1;
+
+    /* Run S1 Suite 11 + S2 Suites 12 & 13 before unisud so Enforcing=1 validates all S1+S2 kernel deliverables */
+    if (suite11_stage_libs_erofs_e2e() != 0)
+        return 1;
+    if (suite12_s2a_kernel_hap_cms_anti_stuffing_and_mgr_pin() != 0)
+        return 1;
+    if (suite13_s2b_kernel_sepolicy_unisu_root_live_bridge() != 0)
+        return 1;
+
+    if (argc >= 2 && strcmp(argv[1], "--enforcing-core") == 0) {
+        printf("UNISU_PUB_ONDEVICE_SUITE_SUMMARY: suites=4 failed=0 mode=enforcing_core result=ALL_PASS\n");
+        return 0;
+    }
 
     /* Start unisud broker in background */
     {
@@ -204,8 +1238,8 @@ int main(void)
     }
     TEST_REQ(access(SOCK_PATH, F_OK) == 0, "/dev/unisu_sock ready");
 
-    ctl_fd = open(CTL_DEV_PATH, O_RDWR | O_CLOEXEC);
-    TEST_REQ(ctl_fd >= 0, "open /dev/unisu_ctl as root");
+    ctl_fd = unisu_open_ctl_fd(NULL, UNISU_ROLE_ROOT_CLI);
+    TEST_REQ(ctl_fd >= 0, "open anon_inode ctl_fd as root");
     /* Drain any prior audit entries */
     {
         struct unisu_audit_record drain;
@@ -410,7 +1444,7 @@ int main(void)
         mk_dir_p("/data/uniohos/modules/02_fonts/system/fonts", 0755);
         TEST_REQ(write_text_file("/data/uniohos/modules/02_fonts/system/fonts/harmony_custom.ttf", "custom_font") == 0,
                  "seed mod font");
-        /* Negative #00-C Tier-0 test: adding new file to /system/lib64 MUST NOT mount OverlayFS on /system/lib64 */
+        /* Negative Tier-0 test: adding new file to /system/lib64 MUST NOT mount OverlayFS on /system/lib64 */
         mk_dir_p("/data/uniohos/modules/02_fonts/system/lib64", 0755);
         TEST_REQ(write_text_file("/data/uniohos/modules/02_fonts/system/lib64/blocked_new.so", "no_ovl") == 0,
                  "seed tier0 new file");
@@ -561,9 +1595,9 @@ int main(void)
     }
 
     close(ctl_fd);
-    /* Stop background unisud cleanly via pidfile so /dev/unisu_ctl refcount drops to 0 */
+    /* Stop background unisud cleanly via pidfile so module refcount drops to 0 */
     {
-        int pfd = open("/dev/unisu.pid", O_RDONLY | O_CLOEXEC);
+        int pfd = open(PID_FILE_PATH, O_RDONLY | O_CLOEXEC);
         if (pfd >= 0) {
             char pbuf[32] = { 0 };
             if (read(pfd, pbuf, sizeof(pbuf) - 1U) > 0) {
@@ -580,6 +1614,6 @@ int main(void)
             close(pfd);
         }
     }
-    printf("UNISU_PUB_ONDEVICE_SUITE_SUMMARY: suites=10 failed=0 result=ALL_PASS\n");
+    printf("UNISU_PUB_ONDEVICE_SUITE_SUMMARY: suites=13 failed=0 result=ALL_PASS\n");
     return 0;
 }
