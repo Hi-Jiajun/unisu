@@ -22,7 +22,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "unisu_config_io.h"
 #include "unisu_core_logic.h"
+#include "unisu_ctl_client.h"
 #include "unisu_ohos_param.h"
 #include "unisu_phase2_ops.h"
 
@@ -52,45 +54,7 @@ static void p2_mkdir_p(const char *dir_path, mode_t mode)
 
 static int p2_write_atomic(const char *path, const void *data, size_t len, mode_t mode)
 {
-    char parent[320];
-    char tmp[340];
-    const char *slash;
-    int fd;
-    size_t off = 0U;
-
-    slash = strrchr(path, '/');
-    if (slash && (size_t)(slash - path) < sizeof(parent)) {
-        memcpy(parent, path, (size_t)(slash - path));
-        parent[slash - path] = '\0';
-        if (parent[0] != '\0')
-            p2_mkdir_p(parent, 0700);
-    }
-
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp))
-        return -ENAMETOOLONG;
-
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-    if (fd < 0)
-        return -errno;
-    while (off < len) {
-        ssize_t w = write(fd, (const uint8_t *)data + off, len - off);
-        if (w < 0) {
-            int err = -errno;
-            close(fd);
-            (void)unlink(tmp);
-            return err;
-        }
-        off += (size_t)w;
-    }
-    (void)fsync(fd);
-    close(fd);
-    (void)chmod(tmp, mode);
-    if (rename(tmp, path) != 0) {
-        int err = -errno;
-        (void)unlink(tmp);
-        return err;
-    }
-    return 0;
+    return unisu_cfg_write_atomic(path, data, len, mode);
 }
 
 static uint32_t p2_read_u32_file(const char *path)
@@ -137,7 +101,7 @@ static int p2_remove_tree_safe(const char *dir_path)
 int unisu_detach_registered_mounts(const char *ctl_path)
 {
     struct unisu_mount_entry_req req;
-    int fd = open(ctl_path ? ctl_path : "/dev/unisu_ctl", O_RDONLY | O_CLOEXEC);
+    int fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     uint32_t total;
 
     if (fd < 0)
@@ -188,9 +152,16 @@ static int p2_copy_entry_no_replace(const char *src_dir, const char *dst_dir)
 {
     DIR *dp = opendir(src_dir);
     struct dirent *de;
+    mode_t old_mask;
 
     if (!dp)
         return -errno;
+    /*
+     * Preserve exact source mode bits (0755/0644/0444/0600) for .replace staged
+     * system overlays without calling chmod()/fchmod(), even when the single-threaded
+     * unisu CLI runs under a restrictive umask such as 0077.
+     */
+    old_mask = umask(0);
     p2_mkdir_p(dst_dir, 0755);
 
     while ((de = readdir(dp)) != NULL) {
@@ -215,28 +186,57 @@ static int p2_copy_entry_no_replace(const char *src_dir, const char *dst_dir)
             if (ln > 0) {
                 lbuf[ln] = '\0';
                 (void)unlink(dp_out);
-                (void)symlink(lbuf, dp_out);
+                if (symlink(lbuf, dp_out) != 0) {
+                    /* Best-effort overlay symlink staging; continue remaining entries. */
+                }
             }
         } else if (S_ISREG(st.st_mode)) {
-            int sfd = open(sp, O_RDONLY | O_CLOEXEC);
+            int sfd = open(sp, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            struct stat fst;
             int dfd;
             char buf[4096];
             ssize_t r;
+            bool copy_ok = true;
             if (sfd < 0)
                 continue;
-            dfd = open(dp_out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+            if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+                close(sfd);
+                continue;
+            }
+            (void)unlink(dp_out);
+            dfd = open(dp_out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                       fst.st_mode & (mode_t)0777);
             if (dfd >= 0) {
-                while ((r = read(sfd, buf, sizeof(buf))) > 0) {
-                    if (write(dfd, buf, (size_t)r) != r)
+                while ((r = read(sfd, buf, sizeof(buf))) != 0) {
+                    size_t off = 0U;
+                    if (r < 0) {
+                        if (errno == EINTR)
+                            continue;
+                        copy_ok = false;
+                        break;
+                    }
+                    while (off < (size_t)r) {
+                        ssize_t w = write(dfd, buf + off, (size_t)r - off);
+                        if (w <= 0) {
+                            if (w < 0 && errno == EINTR)
+                                continue;
+                            copy_ok = false;
+                            break;
+                        }
+                        off += (size_t)w;
+                    }
+                    if (!copy_ok)
                         break;
                 }
                 close(dfd);
-                (void)chmod(dp_out, st.st_mode & 0777);
+                if (!copy_ok)
+                    (void)unlink(dp_out);
             }
             close(sfd);
         }
     }
     closedir(dp);
+    (void)umask(old_mask);
     return 0;
 }
 
@@ -323,7 +323,7 @@ static int p2_mount_subtree(struct p2_mod_ctx *ctx, const char *rel_no_slash)
         const char *mod_ptrs[UNISU_MAX_MODULES];
         size_t layers = 0U;
 
-        /* Enforce #00-C: never mount OverlayFS on top-level roots or Tier-0 64KB hot library dirs */
+        /* Enforce : never mount OverlayFS on top-level roots or Tier-0 64KB hot library dirs */
         if (unisu_validate_mount_target(logical, sizeof(logical), UNISU_MNT_OVERLAY_DIR) != 0) {
             fprintf(stderr, "unisu post-fs-data: skipped forbidden Tier-0/top-level overlay on %s\n", logical);
             return 0;
@@ -354,7 +354,11 @@ static int p2_mount_subtree(struct p2_mod_ctx *ctx, const char *rel_no_slash)
                          ctx->stage_root, ctx->replace_seq++) >= (int)sizeof(stage_dir))
                 return -ENAMETOOLONG;
             (void)p2_remove_tree_safe(stage_dir);
-            p2_mkdir_p(stage_dir, 0755);
+            {
+                mode_t stg_old_mask = umask(0022);
+                p2_mkdir_p(stage_dir, 0755);
+                (void)umask(stg_old_mask);
+            }
             for (size_t k = layers; k > 0U; k--)
                 (void)p2_copy_entry_no_replace(mod_ptrs[k - 1U], stage_dir);
             if (mount(stage_dir, real_target, NULL, MS_BIND, NULL) == 0) {
@@ -483,7 +487,7 @@ int unisu_cmd_post_fs_data(int argc, char **argv)
         return 1;
     snprintf(ctx->sys_root, sizeof(ctx->sys_root), "%s", sys_root);
     snprintf(ctx->stage_root, sizeof(ctx->stage_root), "%s/.replace_stage", root_dir);
-    ctx->ctl_fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+    ctx->ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (ctx->ctl_fd >= 0)
         (void)ioctl(ctx->ctl_fd, UNISU_IOC_CLEAR_MOUNTS);
 
@@ -597,7 +601,7 @@ int unisu_cmd_boot_completed(int argc, char **argv)
 
     if (clear_safe) {
         uint32_t sm_zero = 0U;
-        int fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+        int fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
         (void)unlink(safe_flag_path);
         if (fd >= 0) {
             (void)ioctl(fd, UNISU_IOC_SET_SAFE_MODE, &sm_zero);
@@ -745,7 +749,7 @@ int unisu_cmd_mounts(int argc, char **argv)
         if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
             ctl_path = argv[++i];
     }
-    fd = open(ctl_path, O_RDONLY | O_CLOEXEC);
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (fd < 0)
         return 1;
 
@@ -766,9 +770,12 @@ int unisu_cmd_mounts(int argc, char **argv)
         memset(&item, 0, sizeof(item));
         item.index = idx;
         if (ioctl(fd, UNISU_IOC_GET_MOUNT_AT, &item) == 0) {
-            printf("idx=%u kind=%s target=%s\n", item.index,
-                   (item.mount_kind == UNISU_MNT_BIND_FILE) ? "bind_file" : "overlay_dir",
-                   item.target_path);
+            const char *kstr = "overlay_dir";
+            if (item.mount_kind == UNISU_MNT_BIND_FILE)
+                kstr = "bind_file";
+            else if (item.mount_kind == UNISU_MNT_STAGE_EROFS)
+                kstr = "stage_erofs";
+            printf("idx=%u kind=%s target=%s\n", item.index, kstr, item.target_path);
         }
     }
     close(fd);
@@ -785,7 +792,7 @@ int unisu_cmd_kpm(int argc, char **argv)
         if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
             ctl_path = argv[++i];
     }
-    fd = open(ctl_path, O_RDWR | O_CLOEXEC);
+    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
     if (fd < 0)
         return 1;
 

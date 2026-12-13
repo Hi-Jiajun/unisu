@@ -27,7 +27,7 @@ extern "C" {
 
 static inline void unisu_cfg_mkdir_parents(const char *file_path, mode_t dir_mode)
 {
-    char tmp[320];
+    char tmp[384];
     size_t len;
 
     if (!file_path)
@@ -47,23 +47,54 @@ static inline void unisu_cfg_mkdir_parents(const char *file_path, mode_t dir_mod
 
 static inline int unisu_cfg_write_atomic(const char *path, const void *buf, size_t len, mode_t mode)
 {
-    char tmp_path[352];
+    static volatile unsigned int s_tmp_seq = 0U;
+    char tmp_path[384];
+    long tid = (long)syscall(SYS_gettid);
+    unsigned int seq = __atomic_add_fetch(&s_tmp_seq, 1U, __ATOMIC_RELAXED);
+    mode_t req_mode = mode & (mode_t)0777;
+    struct stat st;
     int fd;
     size_t off = 0U;
 
-    if (!path || !buf)
+    if (!path || path[0] == '\0' || !buf)
         return -EINVAL;
-    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp_path))
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%ld.%u",
+                 path, (int)getpid(), tid, seq) >= (int)sizeof(tmp_path))
         return -ENAMETOOLONG;
 
     unisu_cfg_mkdir_parents(path, 0700);
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, req_mode);
     if (fd < 0)
         return -errno;
+    if (fstat(fd, &st) != 0) {
+        int err = -errno;
+        close(fd);
+        (void)unlink(tmp_path);
+        return err;
+    }
+    /*
+     * Enforce least-privilege without calling chmod()/fchmod()/fchmodat()
+     * (forbidden under OHOS Enforcing=1 setattr rules and ELF symbol gates)
+     * and without mutating process-global umask() in a shared header linked
+     * into multi-threaded processes such as libunisu_mgr_napi.so.
+     * open(O_CREAT|O_EXCL|O_NOFOLLOW, req_mode) yields (req_mode & ~umask),
+     * so fail closed if unexpected bits are set (e.g. default ACL widening)
+     * or if a pathological umask strips requested owner-read permission.
+     */
+    if (!S_ISREG(st.st_mode) ||
+        ((st.st_mode & (mode_t)07777) & ~req_mode) != 0 ||
+        ((req_mode & S_IRUSR) != 0 && (st.st_mode & S_IRUSR) == 0)) {
+        close(fd);
+        (void)unlink(tmp_path);
+        return -EPERM;
+    }
     while (off < len) {
         ssize_t w = write(fd, (const uint8_t *)buf + off, len - off);
-        if (w < 0) {
-            int err = -errno;
+        if (w <= 0) {
+            int err;
+            if (w < 0 && errno == EINTR)
+                continue;
+            err = (w < 0) ? -errno : -EIO;
             close(fd);
             (void)unlink(tmp_path);
             return err;
@@ -77,7 +108,6 @@ static inline int unisu_cfg_write_atomic(const char *path, const void *buf, size
         return err;
     }
     close(fd);
-    (void)chmod(tmp_path, mode);
     if (rename(tmp_path, path) != 0) {
         int err = -errno;
         (void)unlink(tmp_path);
@@ -108,12 +138,20 @@ static inline void unisu_cfg_derive_key_path(const char *conf_path, const char *
 static inline int unisu_cfg_load_or_create_key(const char *key_path, bool create_if_missing,
                                                uint8_t out_key[UNISU_HMAC_KEY_BYTES])
 {
-    int fd = open(key_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(key_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) {
-        ssize_t r = read(fd, out_key, UNISU_HMAC_KEY_BYTES);
+        struct stat st;
+        ssize_t r;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+            close(fd);
+            return -EPERM;
+        }
+        r = read(fd, out_key, UNISU_HMAC_KEY_BYTES);
         close(fd);
         if (r == (ssize_t)UNISU_HMAC_KEY_BYTES)
             return 0;
+        unisu_memzero_explicit(out_key, UNISU_HMAC_KEY_BYTES);
         return -EIO;
     }
     if (!create_if_missing)
@@ -172,7 +210,7 @@ static inline int unisu_hdc_conf_save(const char *conf_path, const char *explici
     cfg.permanent_enabled = permanent_enabled ? 1U : 0U;
     unisu_hmac_sha256(key, sizeof(key), &cfg, offsetof(struct unisu_persisted_hdc_v2, hmac_sha256),
                       cfg.hmac_sha256);
-    memset(key, 0, sizeof(key));
+    unisu_memzero_explicit(key, sizeof(key));
     return unisu_cfg_write_atomic(conf_path, &cfg, sizeof(cfg), 0600);
 }
 
@@ -208,7 +246,7 @@ static inline int unisu_hdc_conf_load(const char *conf_path, const char *explici
 
     unisu_hmac_sha256(key, sizeof(key), &cfg, offsetof(struct unisu_persisted_hdc_v2, hmac_sha256),
                       expected);
-    memset(key, 0, sizeof(key));
+    unisu_memzero_explicit(key, sizeof(key));
     if (!unisu_ct_memeq(cfg.hmac_sha256, expected, sizeof(expected)))
         return -EBADMSG;
 
@@ -250,7 +288,7 @@ static inline int unisu_profiles_conf_save(const char *conf_path, const char *ex
     if (!mac_buf || !blob) {
         free(mac_buf);
         free(blob);
-        memset(key, 0, sizeof(key));
+        unisu_memzero_explicit(key, sizeof(key));
         return -ENOMEM;
     }
 
@@ -258,7 +296,7 @@ static inline int unisu_profiles_conf_save(const char *conf_path, const char *ex
     if (body_bytes > 0U)
         memcpy(mac_buf + offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256), profs, body_bytes);
     unisu_hmac_sha256(key, sizeof(key), mac_buf, mac_len, hdr.hmac_sha256);
-    memset(key, 0, sizeof(key));
+    unisu_memzero_explicit(key, sizeof(key));
     free(mac_buf);
 
     memcpy(blob, &hdr, sizeof(hdr));
@@ -323,14 +361,14 @@ static inline int unisu_profiles_conf_load(const char *conf_path, const char *ex
     mac_len = offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256) + body_bytes;
     mac_buf = (uint8_t *)malloc(mac_len);
     if (!mac_buf) {
-        memset(key, 0, sizeof(key));
+        unisu_memzero_explicit(key, sizeof(key));
         return -ENOMEM;
     }
     memcpy(mac_buf, &hdr, offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256));
     if (body_bytes > 0U)
         memcpy(mac_buf + offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256), out_profs, body_bytes);
     unisu_hmac_sha256(key, sizeof(key), mac_buf, mac_len, expected);
-    memset(key, 0, sizeof(key));
+    unisu_memzero_explicit(key, sizeof(key));
     free(mac_buf);
 
     if (!unisu_ct_memeq(hdr.hmac_sha256, expected, sizeof(expected)))

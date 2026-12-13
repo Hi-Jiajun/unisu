@@ -4,8 +4,12 @@
  * on_load -> pre_app_specialize -> post_app_specialize and (dev, ino) binding
  * on demo_app_compute_score().
  */
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "spawnisk_api.h"
 
@@ -29,9 +33,20 @@ static void mod_on_load(void *mod_handle, const spawnisk_api_table_t *api)
 
 static void mod_pre_specialize(void *mod_handle, spawnisk_specialize_args_t *args)
 {
-    (void)mod_handle;
+    const char *test_comp = getenv("SPAWNISK_TEST_COMPANION");
+    const char *test_cap = getenv("SPAWNISK_TEST_COMPANION_CAP");
+
     if (args)
         g_seen_pre_uid = args->uid;
+    if (g_api && g_api->get_module_dir)
+        (void)g_api->get_module_dir(mod_handle);
+    if (g_api && g_api->connect_companion && test_comp && strcmp(test_comp, "1") == 0)
+        (void)g_api->connect_companion(mod_handle);
+    if (g_api && g_api->connect_companion && test_cap && strcmp(test_cap, "1") == 0) {
+        /* Exceed 8-slot companion cap intentionally: slots 9..10 must fail-closed with 0 leaked FDs */
+        for (int k = 0; k < 10; k++)
+            (void)g_api->connect_companion(mod_handle);
+    }
 }
 
 static void mod_post_specialize(void *mod_handle, const spawnisk_specialize_args_t *args)

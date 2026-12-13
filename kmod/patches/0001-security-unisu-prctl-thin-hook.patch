@@ -1,0 +1,90 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Subject: [PATCH] security: add optional SRCU-safe thin prctl hook for UniSU
+
+Optional minimal in-tree hook for future kernel image integration (S4 #00.A7).
+When CONFIG_UNISU_PRCTL_HOOK=y, security_task_prctl() delegates unknown
+option UNISU_PRCTL_OPTION directly in sleepable syscall context under
+SRCU read protection (guaranteeing safe module unload via synchronize_srcu
+even while callers sleep in copy_from_user/anon_inode_getfile); otherwise
+unisu_kmod.ko operates cleanly out-of-tree via standard exported
+register_kprobe + task_work_add.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ security/security.c | 50 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/security/security.c b/security/security.c
+--- a/security/security.c
++++ b/security/security.c
+@@ -31,6 +31,10 @@
+ #include <linux/fs.h>
+ #include <net/flow.h>
+ #include <net/sock.h>
++#ifdef CONFIG_UNISU_PRCTL_HOOK
++#include <linux/mutex.h>
++#include <linux/srcu.h>
++#endif
+ 
+ #define SECURITY_HOOK_ACTIVE_KEY(HOOK, IDX) security_hook_active_##HOOK##_##IDX
+ 
+@@ -3763,6 +3767,39 @@
+  * Return: Return -ENOSYS if no-one wanted to handle this op, any other value
+  *         to cause prctl() to return immediately with that value.
+  */
++#ifdef CONFIG_UNISU_PRCTL_HOOK
++typedef int (*unisu_prctl_hook_fn)(int, unsigned long, unsigned long,
++				   unsigned long, unsigned long);
++DEFINE_STATIC_SRCU(g_unisu_prctl_srcu);
++static DEFINE_MUTEX(g_unisu_prctl_lock);
++static unisu_prctl_hook_fn __rcu g_unisu_prctl_hook;
++
++int unisu_register_prctl_hook(unisu_prctl_hook_fn fn)
++{
++	int rc = 0;
++
++	if (!fn)
++		return -EINVAL;
++	mutex_lock(&g_unisu_prctl_lock);
++	if (rcu_access_pointer(g_unisu_prctl_hook))
++		rc = -EBUSY;
++	else
++		rcu_assign_pointer(g_unisu_prctl_hook, fn);
++	mutex_unlock(&g_unisu_prctl_lock);
++	return rc;
++}
++EXPORT_SYMBOL_GPL(unisu_register_prctl_hook);
++
++void unisu_unregister_prctl_hook(void)
++{
++	mutex_lock(&g_unisu_prctl_lock);
++	rcu_assign_pointer(g_unisu_prctl_hook, NULL);
++	mutex_unlock(&g_unisu_prctl_lock);
++	synchronize_srcu(&g_unisu_prctl_srcu);
++}
++EXPORT_SYMBOL_GPL(unisu_unregister_prctl_hook);
++#endif
++
+ int security_task_prctl(int option, unsigned long arg2, unsigned long arg3,
+ 			unsigned long arg4, unsigned long arg5)
+ {
+@@ -3770,6 +3807,19 @@
+ 	int rc = LSM_RET_DEFAULT(task_prctl);
+ 	struct lsm_static_call *scall;
+ 
++#ifdef CONFIG_UNISU_PRCTL_HOOK
++	if (unlikely((u32)option == 0x554E5355U)) {
++		int idx = srcu_read_lock(&g_unisu_prctl_srcu);
++		unisu_prctl_hook_fn fn = srcu_dereference(g_unisu_prctl_hook,
++							  &g_unisu_prctl_srcu);
++		int hook_rc = fn ? fn(option, arg2, arg3, arg4, arg5) : -ENOSYS;
++
++		srcu_read_unlock(&g_unisu_prctl_srcu, idx);
++		if (hook_rc != -ENOSYS)
++			return hook_rc;
++	}
++#endif
++
+ 	lsm_for_each_hook(scall, task_prctl) {
+ 		thisrc = scall->hl->hook.task_prctl(option, arg2, arg3, arg4, arg5);
+ 		if (thisrc != LSM_RET_DEFAULT(task_prctl)) {

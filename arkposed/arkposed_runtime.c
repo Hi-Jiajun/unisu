@@ -84,6 +84,7 @@ int arkposed_runtime_init(void)
     g_next_handle_id = 1ULL;
     g_next_seq = 1ULL;
     pthread_mutex_unlock(&g_ark_lock);
+    arkposed_dual_track_reset();
     return 0;
 }
 
@@ -314,17 +315,27 @@ int64_t arkposed_dispatch_call(uint32_t target_id, void *this_obj,
 }
 
 /* Spawnisk v1 bridge entrypoint so libarkposed_core.z.so loads seamlessly via Spawnisk */
+static const spawnisk_api_table_t *g_spawnisk_api = NULL;
+
+static void arkposed_spawnisk_on_load(void *mod_handle, const spawnisk_api_table_t *api)
+{
+    (void)mod_handle;
+    g_spawnisk_api = api;
+}
+
 static void arkposed_spawnisk_post(void *mod_handle, const spawnisk_specialize_args_t *args)
 {
     (void)mod_handle;
+    (void)g_spawnisk_api;
     if (!args || arkposed_is_protected_process(args->bundle_name, false))
         return;
-    /* Per-app ArkTS .abc patches are initialized here for non-protected bundles */
+    /* Best-effort fail-closed attach to real HarmonyOS libruntime.z.so / libace_napi.z.so if loaded */
+    (void)arkposed_attach_runtime_plt(NULL, ARKPOSED_PLT_FLAG_ALL, NULL);
 }
 
 static const spawnisk_module_abi_t g_arkposed_spawnisk_abi = {
     .abi_version         = SPAWNISK_API_VERSION,
-    .on_load             = NULL,
+    .on_load             = arkposed_spawnisk_on_load,
     .pre_app_specialize  = NULL,
     .post_app_specialize = arkposed_spawnisk_post,
 };
