@@ -44,7 +44,7 @@ static inline void unisu_store_be32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v & 0xFFU);
 }
 
-static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const uint8_t blk[64])
+static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const uint8_t *blk)
 {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,

@@ -243,7 +243,7 @@ static inline bool unisu_hap_ct_is_zero(const void *buf, size_t len)
 /* ==================== FIPS 180-4 SHA-256 (Streaming) ==================== */
 
 static inline void unisu_hap_sha256_transform(struct unisu_hap_sha256_state *ctx,
-                                              const __u8 blk[64])
+                                              const __u8 *blk)
 {
     static const __u32 k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -374,7 +374,7 @@ static inline void unisu_hap_sha256(const void *data, size_t len, __u8 out[32])
 /* ================= FIPS 180-4 SHA-384 / SHA-512 (Streaming) ================= */
 
 static inline void unisu_hap_sha512_transform(struct unisu_hap_sha512_state *ctx,
-                                              const __u8 blk[128])
+                                              const __u8 *blk)
 {
     static const __u64 k[80] = {
         0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
