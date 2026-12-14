@@ -58,14 +58,29 @@ struct spawnisk_plt_patched_slot {
     uintptr_t   slot_addr;
     uintptr_t   dlpi_base;
     void       *orig_val;
+    void       *new_func;
     bool        is_relro;
 };
+
+typedef int (*spw_mprotect_fn_t)(void *addr, size_t len, int prot);
 
 static pthread_mutex_t g_plt_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct spawnisk_plt_req g_plt_reqs[SPAWNISK_MAX_PLT_REQS];
 static size_t g_plt_req_count = 0U;
 static struct spawnisk_plt_patched_slot g_plt_patched[SPAWNISK_MAX_PLT_PATCHED];
 static size_t g_plt_patched_count = 0U;
+static spw_mprotect_fn_t g_plt_mprotect_fn = mprotect;
+
+static int spw_mprotect_call(void *addr, size_t len, int prot)
+{
+    spw_mprotect_fn_t fn = __atomic_load_n(&g_plt_mprotect_fn, __ATOMIC_ACQUIRE);
+    return (fn ? fn : mprotect)(addr, len, prot);
+}
+
+void spawnisk_plt_test_set_mprotect_fn(int (*fn)(void *addr, size_t len, int prot))
+{
+    __atomic_store_n(&g_plt_mprotect_fn, fn ? fn : mprotect, __ATOMIC_RELEASE);
+}
 
 static bool spw_phdr_contains_addr(const struct dl_phdr_info *info, uintptr_t addr)
 {
@@ -181,17 +196,20 @@ static bool resolve_phdr_dev_ino(const struct dl_phdr_info *info, dev_t *out_dev
 }
 
 static bool record_patched_slot_locked(uintptr_t slot_addr, uintptr_t dlpi_base,
-                                       void *orig_val, bool is_relro)
+                                       void *orig_val, void *new_func, bool is_relro)
 {
     for (size_t i = 0U; i < g_plt_patched_count; i++) {
-        if (g_plt_patched[i].slot_addr == slot_addr)
+        if (g_plt_patched[i].slot_addr == slot_addr) {
+            g_plt_patched[i].new_func = new_func;
             return true;
+        }
     }
     if (g_plt_patched_count >= SPAWNISK_MAX_PLT_PATCHED)
         return false;
     g_plt_patched[g_plt_patched_count].slot_addr = slot_addr;
     g_plt_patched[g_plt_patched_count].dlpi_base = dlpi_base;
     g_plt_patched[g_plt_patched_count].orig_val = orig_val;
+    g_plt_patched[g_plt_patched_count].new_func = new_func;
     g_plt_patched[g_plt_patched_count].is_relro = is_relro;
     g_plt_patched_count++;
     return true;
@@ -211,13 +229,13 @@ static int update_got_slot_locked(const struct dl_phdr_info *info,
         page_sz = 4096U;
     page_base = slot_addr & ~(page_sz - 1U);
 
-    if (mprotect((void *)page_base, page_sz, PROT_READ | PROT_WRITE) != 0)
+    if (spw_mprotect_call((void *)page_base, page_sz, PROT_READ | PROT_WRITE) != 0)
         return -errno;
 
     cur_val = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (cur_val == new_fn) {
         if (is_relro)
-            (void)mprotect((void *)page_base, page_sz, PROT_READ);
+            (void)spw_mprotect_call((void *)page_base, page_sz, PROT_READ);
         return 0;
     }
 
@@ -227,15 +245,16 @@ static int update_got_slot_locked(const struct dl_phdr_info *info,
         void *sym_addr = dlsym(RTLD_DEFAULT, symbol);
         if (!sym_addr || sym_addr == new_fn) {
             if (is_relro)
-                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+                (void)spw_mprotect_call((void *)page_base, page_sz, PROT_READ);
             return -ENOENT;
         }
         resolved_orig = sym_addr;
     }
 
-    if (!record_patched_slot_locked(slot_addr, (uintptr_t)info->dlpi_addr, cur_val, is_relro)) {
+    if (!record_patched_slot_locked(slot_addr, (uintptr_t)info->dlpi_addr,
+                                    cur_val, new_fn, is_relro)) {
         if (is_relro)
-            (void)mprotect((void *)page_base, page_sz, PROT_READ);
+            (void)spw_mprotect_call((void *)page_base, page_sz, PROT_READ);
         return -ENOSPC;
     }
     if (old_fn && __atomic_load_n(old_fn, __ATOMIC_ACQUIRE) == NULL)
@@ -243,7 +262,7 @@ static int update_got_slot_locked(const struct dl_phdr_info *info,
     __atomic_store_n(slot, new_fn, __ATOMIC_RELEASE);
     /* Preserve Full RELRO hardening on PT_GNU_RELRO-covered GOT pages */
     if (is_relro)
-        (void)mprotect((void *)page_base, page_sz, PROT_READ);
+        (void)spw_mprotect_call((void *)page_base, page_sz, PROT_READ);
     return 0;
 }
 
@@ -430,6 +449,8 @@ int spawnisk_plt_restore_all(void)
 {
     size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
     int restored = 0;
+    int first_err = 0;
+    size_t keep = 0U;
 
     if (page_sz == 0U)
         page_sz = 4096U;
@@ -443,17 +464,88 @@ int spawnisk_plt_restore_all(void)
         /* Never touch slots belonging to DSOs that have already been dlclose()'d */
         if (!spw_slot_mapping_is_live(addr, g_plt_patched[i].dlpi_base))
             continue;
-        if (mprotect((void *)page_base, page_sz, PROT_READ | PROT_WRITE) == 0) {
+        if (spw_mprotect_call((void *)page_base, page_sz, PROT_READ | PROT_WRITE) == 0) {
             __atomic_store_n((void **)addr, g_plt_patched[i].orig_val, __ATOMIC_RELEASE);
             if (g_plt_patched[i].is_relro)
-                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+                (void)spw_mprotect_call((void *)page_base, page_sz, PROT_READ);
             restored++;
+        } else {
+            int err = (errno != 0) ? -errno : -EACCES;
+            if (first_err == 0)
+                first_err = err;
+            /* Retain unrestored live slot so caller knows target GOT still points to hook */
+            if (keep != i)
+                g_plt_patched[keep] = g_plt_patched[i];
+            keep++;
         }
     }
-    memset(g_plt_patched, 0, sizeof(g_plt_patched));
-    g_plt_patched_count = 0U;
+    if (keep < g_plt_patched_count) {
+        memset(&g_plt_patched[keep], 0,
+               (g_plt_patched_count - keep) * sizeof(g_plt_patched[0]));
+    }
+    g_plt_patched_count = keep;
     pthread_mutex_unlock(&g_plt_lock);
+    if (keep > 0U)
+        return (first_err < 0) ? first_err : -EIO;
     return restored;
+}
+
+size_t spawnisk_plt_retained_count(void)
+{
+    size_t n;
+
+    pthread_mutex_lock(&g_plt_lock);
+    n = g_plt_patched_count;
+    pthread_mutex_unlock(&g_plt_lock);
+    return n;
+}
+
+struct spw_dso_ref_ctx {
+    uintptr_t member_addr;
+    uintptr_t candidate_addrs[SPAWNISK_MAX_PLT_PATCHED];
+    size_t    candidate_count;
+    bool      matched;
+};
+
+static int spw_dso_ref_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct spw_dso_ref_ctx *c = (struct spw_dso_ref_ctx *)data;
+    (void)size;
+    if (!info || !info->dlpi_phdr)
+        return 0;
+    if (!spw_phdr_contains_addr(info, c->member_addr))
+        return 0;
+    for (size_t i = 0U; i < c->candidate_count; i++) {
+        if (c->candidate_addrs[i] != 0U &&
+            spw_phdr_contains_addr(info, c->candidate_addrs[i])) {
+            c->matched = true;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+bool spawnisk_plt_has_live_refs_in_dso(uintptr_t dso_member_addr)
+{
+    struct spw_dso_ref_ctx ctx;
+
+    if (dso_member_addr == 0U)
+        return false;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.member_addr = dso_member_addr;
+
+    pthread_mutex_lock(&g_plt_lock);
+    for (size_t i = 0U; i < g_plt_patched_count && ctx.candidate_count < SPAWNISK_MAX_PLT_PATCHED; i++) {
+        if (g_plt_patched[i].slot_addr != 0U && g_plt_patched[i].new_func != NULL) {
+            ctx.candidate_addrs[ctx.candidate_count++] = (uintptr_t)g_plt_patched[i].new_func;
+        }
+    }
+    pthread_mutex_unlock(&g_plt_lock);
+
+    if (ctx.candidate_count == 0U)
+        return false;
+    (void)dl_iterate_phdr(spw_dso_ref_cb, &ctx);
+    return ctx.matched;
 }
 
 void spawnisk_plt_reset(void)

@@ -8,11 +8,13 @@
 #include <linux/hash.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/rculist.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include "unisu_internal.h"
 
@@ -33,6 +35,8 @@ struct unisu_mount_node {
 static struct hlist_head g_prof_buckets[UNISU_PROFILE_BUCKETS];
 static LIST_HEAD(g_mount_list);
 static DEFINE_SPINLOCK(g_store_lock);
+/* Lock order: g_audit_consumer_lock (mutex) -> g_store_lock (spinlock); never reversed */
+static DEFINE_MUTEX(g_audit_consumer_lock);
 static atomic_t g_prof_count = ATOMIC_INIT(0);
 static atomic_t g_mount_count = ATOMIC_INIT(0);
 static atomic_t g_manager_uid = ATOMIC_INIT(~0U);
@@ -88,6 +92,39 @@ static void free_mount_rcu(struct rcu_head *head)
 	kfree(mn);
 }
 
+static void unisu_store_reset_manager_locked(void)
+{
+	atomic_set(&g_manager_uid, (int)~0U);
+	atomic_set(&g_active_manager_uid, (int)~0U);
+	atomic_set(&g_manager_cert_pinned, 0);
+	atomic_set(&g_manager_cert_verified, 0);
+	memzero_explicit(g_manager_cert_sha256, sizeof(g_manager_cert_sha256));
+}
+
+static int unisu_store_upsert_profile_locked(struct unisu_profile_entry *fresh,
+					     struct unisu_profile_entry **out_old)
+{
+	struct unisu_profile_entry *cur, *old = NULL;
+	u32 bkt = prof_bucket_idx(fresh->prof.app_uid);
+
+	hlist_for_each_entry(cur, &g_prof_buckets[bkt], node) {
+		if (cur->prof.app_uid == fresh->prof.app_uid) {
+			old = cur;
+			break;
+		}
+	}
+	if (old) {
+		hlist_replace_rcu(&old->node, &fresh->node);
+	} else {
+		if ((u32)atomic_read(&g_prof_count) >= UNISU_MAX_PROFILES)
+			return -ENOSPC;
+		hlist_add_head_rcu(&fresh->node, &g_prof_buckets[bkt]);
+		atomic_inc(&g_prof_count);
+	}
+	*out_old = old;
+	return 0;
+}
+
 void unisu_store_cleanup(void)
 {
 	struct unisu_mount_node *mpos, *mtmp;
@@ -110,6 +147,8 @@ void unisu_store_cleanup(void)
 	}
 	atomic_set(&g_prof_count, 0);
 	atomic_set(&g_mount_count, 0);
+	unisu_store_reset_manager_locked();
+	memset(&g_audit_ring, 0, sizeof(g_audit_ring));
 	spin_unlock_irqrestore(&g_store_lock, flags);
 
 	rcu_barrier();
@@ -128,6 +167,7 @@ u32 unisu_store_get_active_manager_uid(void)
 
 int unisu_store_set_manager(const struct unisu_app_profile *prof)
 {
+	struct unisu_profile_entry *fresh, *old = NULL;
 	unsigned long flags;
 	bool pin_cert;
 	int rc = unisu_validate_profile(prof);
@@ -142,11 +182,19 @@ int unisu_store_set_manager(const struct unisu_app_profile *prof)
 	if (pin_cert && unisu_hap_ct_is_zero(prof->cert_sha256, UNISU_SHA256_BYTES))
 		return -EINVAL;
 
-	rc = unisu_store_upsert_profile(prof);
-	if (rc != 0)
-		return rc;
+	/* Preallocate before taking g_store_lock so profile + manager metadata commit atomically */
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return -ENOMEM;
+	fresh->prof = *prof;
 
 	spin_lock_irqsave(&g_store_lock, flags);
+	rc = unisu_store_upsert_profile_locked(fresh, &old);
+	if (rc != 0) {
+		spin_unlock_irqrestore(&g_store_lock, flags);
+		kfree(fresh);
+		return rc;
+	}
 	if (pin_cert) {
 		memcpy(g_manager_cert_sha256, prof->cert_sha256, UNISU_SHA256_BYTES);
 		atomic_set(&g_manager_cert_pinned, 1);
@@ -161,6 +209,9 @@ int unisu_store_set_manager(const struct unisu_app_profile *prof)
 		atomic_set(&g_active_manager_uid, (int)prof->app_uid);
 	}
 	spin_unlock_irqrestore(&g_store_lock, flags);
+
+	if (old)
+		call_rcu(&old->rcu, free_prof_rcu);
 	return 0;
 }
 
@@ -330,9 +381,8 @@ void unisu_store_set_safe_mode(u32 val)
 
 int unisu_store_upsert_profile(const struct unisu_app_profile *prof)
 {
-	struct unisu_profile_entry *fresh, *cur, *old = NULL;
+	struct unisu_profile_entry *fresh, *old = NULL;
 	unsigned long flags;
-	u32 bkt;
 	int rc;
 
 	rc = unisu_validate_profile(prof);
@@ -344,27 +394,27 @@ int unisu_store_upsert_profile(const struct unisu_app_profile *prof)
 		return -ENOMEM;
 	fresh->prof = *prof;
 
-	bkt = prof_bucket_idx(prof->app_uid);
 	spin_lock_irqsave(&g_store_lock, flags);
-	hlist_for_each_entry(cur, &g_prof_buckets[bkt], node) {
-		if (cur->prof.app_uid == prof->app_uid) {
-			old = cur;
-			break;
-		}
-	}
-	if (old) {
-		hlist_replace_rcu(&old->node, &fresh->node);
-	} else {
-		if (atomic_read(&g_prof_count) >= 1024) {
+	/* Keep active manager profile table entry consistent with manager cert-pin metadata */
+	if ((u32)atomic_read(&g_manager_uid) == prof->app_uid) {
+		bool pinned = (atomic_read(&g_manager_cert_pinned) != 0);
+		bool req_pin = (prof->flags & UNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U;
+
+		if (pinned != req_pin ||
+		    (pinned && !unisu_hap_ct_memeq(prof->cert_sha256, g_manager_cert_sha256,
+						   UNISU_SHA256_BYTES))) {
 			spin_unlock_irqrestore(&g_store_lock, flags);
 			kfree(fresh);
-			return -ENOSPC;
+			return -EPERM;
 		}
-		hlist_add_head_rcu(&fresh->node, &g_prof_buckets[bkt]);
-		atomic_inc(&g_prof_count);
 	}
+	rc = unisu_store_upsert_profile_locked(fresh, &old);
 	spin_unlock_irqrestore(&g_store_lock, flags);
 
+	if (rc != 0) {
+		kfree(fresh);
+		return rc;
+	}
 	if (old)
 		call_rcu(&old->rcu, free_prof_rcu);
 	return 0;
@@ -385,13 +435,8 @@ int unisu_store_delete_profile(u32 app_uid)
 			break;
 		}
 	}
-	if (victim && (u32)atomic_read(&g_manager_uid) == app_uid) {
-		atomic_set(&g_manager_uid, (int)~0U);
-		atomic_set(&g_active_manager_uid, (int)~0U);
-		atomic_set(&g_manager_cert_pinned, 0);
-		atomic_set(&g_manager_cert_verified, 0);
-		memzero_explicit(g_manager_cert_sha256, sizeof(g_manager_cert_sha256));
-	}
+	if (victim && (u32)atomic_read(&g_manager_uid) == app_uid)
+		unisu_store_reset_manager_locked();
 	spin_unlock_irqrestore(&g_store_lock, flags);
 
 	if (!victim)
@@ -470,11 +515,10 @@ void unisu_store_fill_info(struct unisu_info_resp *resp, u64 now_ns)
 			   UNISU_KMOD_CAP_UNIKPM | UNISU_KMOD_CAP_PRCTL_ANON_FD |
 			   UNISU_KMOD_CAP_HAP_CMS_VERIFY | UNISU_KMOD_CAP_SEPOLICY_BRIDGE |
 			   UNISU_KMOD_CAP_HAP_CRYPTO_VERIFY;
+	spin_lock_irqsave(&g_store_lock, flags);
 	resp->active_profile_count = (u32)atomic_read(&g_prof_count);
 	resp->manager_uid = (u32)atomic_read(&g_manager_uid);
 	resp->safe_mode_active = (u32)atomic_read(&g_safe_mode);
-
-	spin_lock_irqsave(&g_store_lock, flags);
 	(void)unisu_hdc_query_locked(&g_hdc_state, now_ns,
 				     &resp->hdc_mode,
 				     &resp->hdc_remaining_sessions,
@@ -529,15 +573,40 @@ void unisu_store_record_audit(u64 now_ns, u32 pid, u32 caller_uid,
 	spin_unlock_irqrestore(&g_store_lock, flags);
 }
 
-int unisu_store_pop_audit(struct unisu_audit_record *out)
+int unisu_store_pop_audit_user(struct unisu_audit_record __user *uarg)
 {
+	struct unisu_audit_record rec;
 	unsigned long flags;
+	u64 seq = 0ULL;
 	int rc;
 
+	if (!uarg)
+		return -EFAULT;
+
+	/* Serialize consumers across peek -> copy_to_user (outside spinlock) -> commit */
+	if (mutex_lock_interruptible(&g_audit_consumer_lock) != 0)
+		return -ERESTARTSYS;
+
 	spin_lock_irqsave(&g_store_lock, flags);
-	rc = unisu_audit_pop_locked(&g_audit_ring, out);
+	rc = unisu_audit_peek_locked(&g_audit_ring, &rec, &seq);
 	spin_unlock_irqrestore(&g_store_lock, flags);
-	return rc;
+	if (rc != 0) {
+		mutex_unlock(&g_audit_consumer_lock);
+		return rc;
+	}
+
+	if (copy_to_user(uarg, &rec, sizeof(rec)) != 0UL) {
+		mutex_unlock(&g_audit_consumer_lock);
+		return -EFAULT;
+	}
+
+	/* Commit dequeue only after user copy succeeded; -ESTALE means wraparound already evicted it */
+	spin_lock_irqsave(&g_store_lock, flags);
+	(void)unisu_audit_commit_pop_locked(&g_audit_ring, seq);
+	spin_unlock_irqrestore(&g_store_lock, flags);
+
+	mutex_unlock(&g_audit_consumer_lock);
+	return 0;
 }
 
 int unisu_store_add_mount(const struct unisu_mount_entry_req *req)

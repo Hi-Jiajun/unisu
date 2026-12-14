@@ -2,7 +2,7 @@
 /*
  * unisu_sepolicy.c - KMI-Safe SELinux Domain Resolver (security_secctx_to_secid
  * via one-shot kprobe + __nocfi wrapper) and Fail-Closed RCU Policy Rule Bridge
- * for u:r:unisu_root:s0 on Linux 6.18.32-4k (0-GOT, KCFI & BTI compliant).
+ * for u:r:unisu_root:s0 on Linux 6.18 (0-GOT, KCFI & BTI compliant).
  *
  * Strictly zero hardcoded kernel structure offsets: never mutates opaque
  * selinux_state internals directly; validates live domains round-trip through

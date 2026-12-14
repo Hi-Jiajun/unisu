@@ -21,6 +21,7 @@
 #endif
 
 #define UNISU_AUDIT_RING_CAP      64U
+#define UNISU_MAX_PROFILES        1024U
 #define UNISU_NSEC_PER_SEC        1000000000ULL
 #define UNISU_NSEC_PER_MSEC       1000000ULL
 #define UNISU_HDC_INFINITE_MS     (~0ULL)
@@ -37,6 +38,7 @@ struct unisu_audit_ring {
     struct unisu_audit_record slots[UNISU_AUDIT_RING_CAP];
     __u32 head;
     __u32 count;
+    __u64 head_seq; /* Monotonic sequence number of slots[head] */
 };
 
 static inline bool unisu_str_is_terminated(const char *buf, size_t cap)
@@ -209,7 +211,7 @@ static inline int unisu_build_overlay_lowerdir(char *out, size_t cap,
 /* Shared persisted configuration records (single source of truth for unisu CLI & Manager N-API) */
 #define UNISU_PERSIST_HDC_MAGIC   0x554E535548444332ULL /* "UNSUHDC2" */
 #define UNISU_PERSIST_PROF_MAGIC  0x554E535550524632ULL /* "UNSUPRF2" */
-#define UNISU_MAX_PERSIST_PROFS   128U
+#define UNISU_MAX_PERSIST_PROFS   UNISU_MAX_PROFILES
 
 struct unisu_persisted_hdc_v2 {
     __u64 magic;
@@ -353,20 +355,47 @@ static inline void unisu_audit_push_locked(struct unisu_audit_ring *ring,
     } else {
         ring->slots[ring->head] = *rec;
         ring->head = (ring->head + 1U) % UNISU_AUDIT_RING_CAP;
+        ring->head_seq++;
     }
+}
+
+static inline int unisu_audit_peek_locked(const struct unisu_audit_ring *ring,
+                                          struct unisu_audit_record *out,
+                                          __u64 *out_seq)
+{
+    if (!ring || !out || !out_seq)
+        return -EINVAL;
+    if (ring->count == 0U)
+        return -ENOENT;
+    *out = ring->slots[ring->head];
+    *out_seq = ring->head_seq;
+    return 0;
+}
+
+static inline int unisu_audit_commit_pop_locked(struct unisu_audit_ring *ring,
+                                                __u64 expected_seq)
+{
+    if (!ring)
+        return -EINVAL;
+    if (ring->count == 0U)
+        return -ENOENT;
+    if (ring->head_seq != expected_seq)
+        return -ESTALE;
+    ring->head = (ring->head + 1U) % UNISU_AUDIT_RING_CAP;
+    ring->count--;
+    ring->head_seq++;
+    return 0;
 }
 
 static inline int unisu_audit_pop_locked(struct unisu_audit_ring *ring,
                                          struct unisu_audit_record *out)
 {
-    if (!ring || !out)
-        return -EINVAL;
-    if (ring->count == 0U)
-        return -ENOENT;
-    *out = ring->slots[ring->head];
-    ring->head = (ring->head + 1U) % UNISU_AUDIT_RING_CAP;
-    ring->count--;
-    return 0;
+    __u64 seq = 0ULL;
+    int rc = unisu_audit_peek_locked(ring, out, &seq);
+
+    if (rc != 0)
+        return rc;
+    return unisu_audit_commit_pop_locked(ring, seq);
 }
 
 /* Deterministic 64-bit FNV-1a integrity tag for persisted userspace configs */
@@ -595,6 +624,7 @@ static inline __u32 unisu_ioctl_required_roles(unsigned int cmd)
     case UNISU_IOC_SEPOLICY_OP:
         return UNISU_ROLE_ROOT_CLI | UNISU_ROLE_MANAGER_APP;
 
+    /* Reserved unimplemented ioctl: unauthorized roles still get -EPERM, authorized roles get -EOPNOTSUPP */
     case UNISU_IOC_DETACH_SELF_MOUNTS:
         return UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON;
 

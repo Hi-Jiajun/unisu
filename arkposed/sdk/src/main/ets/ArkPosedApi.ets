@@ -8,6 +8,9 @@ export interface MethodDescriptor {
   readonly abcModule: string;
   readonly recordName: string;
   readonly methodName: string;
+  readonly bundleName?: string;
+  readonly className?: string;
+  readonly signature?: string;
 }
 
 export interface HookOptions {

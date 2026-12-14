@@ -305,6 +305,7 @@ _Static_assert(sizeof(struct unisu_sepol_req) == 256, "unisu_sepol_req size drif
 #define UNISU_IOC_CLEAR_MOUNTS    _IO(UNISU_IOCTL_MAGIC, 0x0C)
 #define UNISU_IOC_GET_MOUNT_AT    _IOWR(UNISU_IOCTL_MAGIC, 0x0D, struct unisu_mount_entry_req)
 #define UNISU_IOC_GET_KPM_INFO       _IOWR(UNISU_IOCTL_MAGIC, 0x0E, struct unisu_kpm_info_req)
+/* Reserved UAPI ioctl: unimplemented in-kernel (returns -EOPNOTSUPP); userspace detaches via GET_MOUNT_AT + umount2 */
 #define UNISU_IOC_DETACH_SELF_MOUNTS  _IO(UNISU_IOCTL_MAGIC, 0x0F)
 #define UNISU_IOC_DEL_MOUNT_PATH      _IOW(UNISU_IOCTL_MAGIC, 0x10, struct unisu_mount_entry_req)
 #define UNISU_IOC_VERIFY_MANAGER_CERT _IOWR(UNISU_IOCTL_MAGIC, 0x11, struct unisu_cert_verify_req)

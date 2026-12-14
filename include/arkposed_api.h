@@ -16,10 +16,17 @@
 extern "C" {
 #endif
 
-#define ARKPOSED_API_VERSION      101U
-#define ARKPOSED_MAX_ARGS         8U
-#define ARKPOSED_MAX_TARGETS      64U
-#define ARKPOSED_MAX_INTERCEPTORS 16U
+#define ARKPOSED_API_VERSION             101U
+#define ARKPOSED_MAX_ARGS                8U
+#define ARKPOSED_MAX_TARGETS             64U
+#define ARKPOSED_MAX_INTERCEPTORS        16U
+#define ARKPOSED_MAX_ABC_MODULE_LEN      128U
+#define ARKPOSED_MAX_RECORD_NAME_LEN     160U
+#define ARKPOSED_MAX_METHOD_NAME_LEN     96U
+#define ARKPOSED_MAX_BUNDLE_NAME_LEN     128U
+#define ARKPOSED_MAX_CLASS_NAME_LEN      128U
+#define ARKPOSED_MAX_SIGNATURE_LEN       128U
+#define ARKPOSED_MAX_NAPI_FUNC_NAME_LEN  96U
 
 typedef struct arkposed_invocation arkposed_invocation_t;
 
@@ -38,11 +45,28 @@ struct arkposed_invocation {
     void    *internal_registry;
 };
 
+/*
+ * ABI compatibility contract for arkposed_method_desc_t (P1-12):
+ *   - Source compatibility: C99/C11 callers using designated initializers or
+ *     zero-initialized structs default the trailing optional qualifiers
+ *     (bundle_name, class_name, signature) to NULL, which is treated identically
+ *     to "" by arkposed_register_target().
+ *   - Binary ABI boundary: arkposed_register_target() reads all 7 pointer fields
+ *     of sizeof(arkposed_method_desc_t). Prebuilt binary callers compiled against
+ *     the legacy 4-field layout (ARKPOSED_METHOD_DESC_LEGACY_SIZE) MUST recompile
+ *     against this header rather than passing a shorter struct by pointer.
+ */
+#define ARKPOSED_METHOD_DESC_LEGACY_SIZE  (4U * sizeof(void *))
+#define ARKPOSED_METHOD_DESC_CURRENT_SIZE (sizeof(arkposed_method_desc_t))
+
 typedef struct {
     const char *abc_module;
     const char *record_name;
     const char *method_name;
     arkposed_base_fn_t base_fn;
+    const char *bundle_name; /* Optional package/bundle qualifier (NULL or "" = default) */
+    const char *class_name;  /* Optional class/namespace qualifier (NULL or "" = record-level) */
+    const char *signature;   /* Optional overload/method signature (NULL or "" = default) */
 } arkposed_method_desc_t;
 
 /* Hard protection guardrail: core system services excluded unless explicit system flag */
@@ -109,9 +133,11 @@ typedef enum {
 #define ARKPOSED_SONAME_ACE_NAPI      "libace_napi.z.so"
 #define ARKPOSED_SONAME_ARK_JSRUNTIME "libark_jsruntime.so"
 
-#define ARKPOSED_SYM_NAPI_DEFINE_PROPERTIES "napi_define_properties"
-#define ARKPOSED_SYM_NAPI_CREATE_FUNCTION   "napi_create_function"
-#define ARKPOSED_SYM_NAPI_CALL_FUNCTION     "napi_call_function"
+#define ARKPOSED_SYM_NAPI_DEFINE_PROPERTIES  "napi_define_properties"
+#define ARKPOSED_SYM_NAPI_CREATE_FUNCTION    "napi_create_function"
+#define ARKPOSED_SYM_NAPI_CALL_FUNCTION      "napi_call_function"
+#define ARKPOSED_SYM_NAPI_GET_CB_INFO        "napi_get_cb_info"
+#define ARKPOSED_SYM_NAPI_GET_NAMED_PROPERTY "napi_get_named_property"
 
 /* libark_jsruntime.so panda::FunctionRef exports imported via PLT by libace_napi.z.so */
 #define ARKPOSED_SYM_PANDA_FNREF_CALL_FOR_NAPI \
@@ -224,6 +250,7 @@ typedef struct {
     uint32_t exec_modbuf_patched;
     uint32_t exec_modbuf_sec_patched;
     uint32_t load_patch_patched;
+    uint32_t napi_get_cb_info_patched;
 } arkposed_plt_attach_report_t;
 
 /* Exported runtime API implemented by libarkposed_core.z.so */
@@ -271,15 +298,69 @@ int arkposed_hook_merge_abc(const char *module_filter, int32_t priority,
 int arkposed_unhook_merge_abc(uint64_t handle_id);
 
 /* S4-A Real ELF PLT injector/detacher for libruntime.z.so / libace_napi.z.so (fail-closed) */
-int arkposed_attach_runtime_plt(const char *target_soname_substr, uint32_t flags,
-                                arkposed_plt_attach_report_t *out_report);
-int arkposed_detach_runtime_plt(void);
+int      arkposed_attach_runtime_plt(const char *target_soname_substr, uint32_t flags,
+                                     arkposed_plt_attach_report_t *out_report);
+int      arkposed_detach_runtime_plt(void);
+size_t   arkposed_plt_retained_count(void);
+uint32_t arkposed_dual_track_inflight_count(void);
 
-/* S4-A Diagnostic/stats query */
+/* S4-A Diagnostic/stats query & fail-closed checked reset */
+int  arkposed_dual_track_reset_checked(void);
 void arkposed_dual_track_reset(void);
-int arkposed_dual_track_invoke_merge_abc(const char *ohm_url, const char *file_name,
-                                         const uint8_t *orig_abc, size_t orig_len,
-                                         uint8_t **out_abc, size_t *out_len);
+int  arkposed_dual_track_invoke_merge_abc(const char *ohm_url, const char *file_name,
+                                          const uint8_t *orig_abc, size_t orig_len,
+                                          uint8_t **out_abc, size_t *out_len);
+
+/* P1-13: Generation-checked JS N-API trampoline handle lifecycle & deferred slot reclamation */
+typedef void (*arkposed_napi_finalize_cb_t)(arkposed_napi_env_t env,
+                                            void *finalize_data,
+                                            void *finalize_hint);
+typedef int (*arkposed_napi_add_finalizer_fn_t)(arkposed_napi_env_t env,
+                                                arkposed_napi_value_t js_object,
+                                                void *native_object,
+                                                arkposed_napi_finalize_cb_t finalize_cb,
+                                                void *finalize_hint,
+                                                void **result);
+typedef int (*arkposed_napi_throw_error_fn_t)(arkposed_napi_env_t env,
+                                              const char *code,
+                                              const char *msg);
+typedef int (*arkposed_napi_get_cb_data_fn_t)(arkposed_napi_env_t env,
+                                              arkposed_napi_cb_info_t cbinfo,
+                                              void **out_data);
+typedef int (*arkposed_napi_get_named_property_fn_t)(arkposed_napi_env_t env,
+                                                     arkposed_napi_value_t object,
+                                                     const char *utf8name,
+                                                     arkposed_napi_value_t *result);
+
+typedef struct {
+    arkposed_napi_add_finalizer_fn_t       add_finalizer_fn;
+    arkposed_napi_throw_error_fn_t         throw_error_fn;
+    arkposed_napi_get_cb_data_fn_t         get_cb_data_fn;
+    arkposed_napi_get_named_property_fn_t  get_named_property_fn;
+} arkposed_napi_runtime_ops_t;
+
+void     arkposed_set_napi_runtime_ops(const arkposed_napi_runtime_ops_t *ops);
+int      arkposed_napi_tramp_acquire(const char *func_name,
+                                     arkposed_napi_callback_t orig_cb,
+                                     void *orig_data,
+                                     arkposed_napi_callback_t *out_tramp,
+                                     uint64_t *out_handle);
+int      arkposed_napi_tramp_retain(uint64_t handle);
+int      arkposed_napi_tramp_release(uint64_t handle);
+int      arkposed_napi_tramp_release_fn(arkposed_napi_callback_t tramp_fn);
+int      arkposed_napi_tramp_token_handle(const void *cb_token, uint64_t *out_handle);
+int      arkposed_napi_tramp_invoke_checked(uint64_t handle,
+                                            arkposed_napi_env_t env,
+                                            arkposed_napi_cb_info_t info,
+                                            arkposed_napi_value_t *out_result);
+uint32_t arkposed_napi_tramp_active_count(void);
+uint32_t arkposed_napi_tramp_retired_count(void);
+uint64_t arkposed_napi_tramp_stale_reject_count(void);
+uint64_t arkposed_napi_tramp_js_error_count(void);
+
+/* Host fault-injection test controls */
+void arkposed_test_set_mprotect_fn(int (*fn)(void *addr, size_t len, int prot));
+void arkposed_test_set_drain_timeout_ms(uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

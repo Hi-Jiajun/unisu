@@ -15,6 +15,7 @@
 #include "../include/unisu_ohos_param.h"
 #include "../include/unisu_elf_aps2.h"
 #include "../include/unisu_stage_erofs.h"
+#include "../userspace/unisu_phase2_ops.h"
 #include "../include/spawnisk_api.h"
 #include "../include/spawnisk_arm64_insn.h"
 #include "../include/arkposed_api.h"
@@ -32,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -287,6 +289,268 @@ static void test_phase2_ohos_param_trie_and_growth(void)
     CHECK(unisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
           strcmp(val, long_val) == 0);
     CHECK(unisu_param_ws_get(ws, sz, "persist.hdc.root", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
+
+    free(ws);
+    g_tests_passed++;
+}
+
+struct param_multi_writer_ctx {
+    void *ws;
+    size_t sz;
+    const char *v_short;
+    const char *v_long1;
+    const char *v_long2;
+    int writer_id;
+};
+
+static void *param_growth_writer_thread(void *arg)
+{
+    struct param_multi_writer_ctx *ctx = (struct param_multi_writer_ctx *)arg;
+    for (int i = 0; i < 80; i++) {
+        const char *v;
+        if ((i + ctx->writer_id) % 3 == 0)
+            v = ctx->v_short;
+        else if ((i + ctx->writer_id) % 3 == 1)
+            v = ctx->v_long1;
+        else
+            v = ctx->v_long2;
+        CHECK(unisu_param_ws_set(ctx->ws, ctx->sz, "const.concurrent.grow", v, false) == 0);
+    }
+    return NULL;
+}
+
+static void *param_growth_reader_thread(void *arg)
+{
+    struct param_multi_writer_ctx *ctx = (struct param_multi_writer_ctx *)arg;
+    char buf[512];
+    for (int i = 0; i < 200; i++) {
+        int rc = unisu_param_ws_get(ctx->ws, ctx->sz, "const.concurrent.grow", buf, sizeof(buf));
+        CHECK(rc == 0);
+        CHECK(strcmp(buf, ctx->v_short) == 0 ||
+              strcmp(buf, ctx->v_long1) == 0 ||
+              strcmp(buf, ctx->v_long2) == 0);
+        CHECK(unisu_param_ws_get(ctx->ws, ctx->sz, "sentinel.concurrent.guard", buf, sizeof(buf)) == 0 &&
+              strcmp(buf, "GUARD_UNCORRUPTED_778899") == 0);
+    }
+    return NULL;
+}
+
+static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
+{
+    uint32_t sz = 65536U;
+    void *ws = calloc(1U, sz);
+    struct unisu_ohos_trie_hdr *hdr;
+    char val[2048];
+    char long1[140];
+    char long2[280];
+    char long3[560];
+    char long4[1200];
+    char shrink_mid[200];
+    char regrow_within[550];
+    char grow_plus_one[562];
+    const struct unisu_ohos_trie_node *tn;
+    uint32_t idx_short, idx_long1, idx_long2, idx_long3, idx_mid, idx_within, idx_plus1, idx_long4;
+
+    CHECK(ws != NULL);
+    CHECK(unisu_param_ws_init(ws, sz) == 0);
+    hdr = (struct unisu_ohos_trie_hdr *)ws;
+
+    memset(long1, 'A', sizeof(long1) - 1U);
+    long1[sizeof(long1) - 1U] = '\0';
+    memset(long2, 'B', sizeof(long2) - 1U);
+    long2[sizeof(long2) - 1U] = '\0';
+    memset(long3, 'C', sizeof(long3) - 1U);
+    long3[sizeof(long3) - 1U] = '\0';
+    memset(long4, 'D', sizeof(long4) - 1U);
+    long4[sizeof(long4) - 1U] = '\0';
+    memset(shrink_mid, 'M', sizeof(shrink_mid) - 1U);
+    shrink_mid[sizeof(shrink_mid) - 1U] = '\0';
+    memset(regrow_within, 'W', sizeof(regrow_within) - 1U);
+    regrow_within[sizeof(regrow_within) - 1U] = '\0';
+    memset(grow_plus_one, 'P', sizeof(grow_plus_one) - 1U);
+    grow_plus_one[sizeof(grow_plus_one) - 1U] = '\0';
+
+    /* 1. Adjacent before/after sentinels interleaved with repeated short -> long1 -> long2 -> long3 -> long4 growth */
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.before", "BEFORE_GUARD_1111111111", true) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", "short_seed", true) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_short", "AFTER_SHORT_GUARD_22222222", true) == 0);
+    tn = unisu_param_find_trie_ro(hdr, "const.grow.target", strlen("const.grow.target"));
+    CHECK(tn != NULL);
+    idx_short = tn->data_index;
+
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long1, false) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long1", "AFTER_LONG1_GUARD_33333333", true) == 0);
+    idx_long1 = tn->data_index;
+    CHECK(idx_long1 > idx_short);
+
+    /* Must NOT overwrite sentinel.after_long1 in place when expanding long1 (139 B) -> long2 (279 B) */
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long2, false) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long2", "AFTER_LONG2_GUARD_44444444", true) == 0);
+    idx_long2 = tn->data_index;
+    CHECK(idx_long2 > idx_long1);
+
+    /* Must NOT overwrite sentinel.after_long2 in place when expanding long2 (279 B) -> long3 (559 B) */
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long3, false) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long3", "AFTER_LONG3_GUARD_55555555", true) == 0);
+    idx_long3 = tn->data_index;
+    CHECK(idx_long3 > idx_long2);
+
+    /* Shrink within proven recorded capacity (559 B) -> stays in-place without losing recorded cap */
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", shrink_mid, false) == 0);
+    idx_mid = tn->data_index;
+    CHECK(idx_mid == idx_long3);
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", regrow_within, false) == 0);
+    idx_within = tn->data_index;
+    CHECK(idx_within == idx_long3);
+
+    /* Expanding by even +2 bytes past recorded capacity (561 > 559) MUST reallocate */
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", grow_plus_one, false) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_plus1", "AFTER_PLUS1_GUARD_66666666", true) == 0);
+    idx_plus1 = tn->data_index;
+    CHECK(idx_plus1 > idx_long3);
+
+    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long4, false) == 0);
+    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long4", "AFTER_LONG4_GUARD_77777777", true) == 0);
+    idx_long4 = tn->data_index;
+    CHECK(idx_long4 > idx_plus1);
+
+    /* Verify target and every single adjacent sentinel remained 100% intact */
+    CHECK(unisu_param_ws_get(ws, sz, "const.grow.target", val, sizeof(val)) == 0 && strcmp(val, long4) == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.before", val, sizeof(val)) == 0 &&
+          strcmp(val, "BEFORE_GUARD_1111111111") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_short", val, sizeof(val)) == 0 &&
+          strcmp(val, "AFTER_SHORT_GUARD_22222222") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long1", val, sizeof(val)) == 0 &&
+          strcmp(val, "AFTER_LONG1_GUARD_33333333") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long2", val, sizeof(val)) == 0 &&
+          strcmp(val, "AFTER_LONG2_GUARD_44444444") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long3", val, sizeof(val)) == 0 &&
+          strcmp(val, "AFTER_LONG3_GUARD_55555555") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_plus1", val, sizeof(val)) == 0 &&
+          strcmp(val, "AFTER_PLUS1_GUARD_66666666") == 0);
+    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long4", val, sizeof(val)) == 0 &&
+          strcmp(val, "AFTER_LONG4_GUARD_77777777") == 0);
+
+    /* 2. External tightly-packed ParamNode (no recorded capacity) MUST reallocate on any growth */
+    {
+        const char *ext_key = "const.ext.tight";
+        const char *ext_val = "XY";
+        size_t eklen = strlen(ext_key);
+        size_t evlen = strlen(ext_val);
+        uint32_t tight_need = UNISU_PARAM_ALIGN(
+            (uint32_t)sizeof(struct unisu_ohos_param_node) + (uint32_t)eklen + 1U + (uint32_t)evlen + 1U);
+        struct unisu_ohos_trie_node *ext_tn = unisu_param_find_or_add_trie(hdr, ext_key, eklen);
+        uint32_t ext_off = 0U;
+        struct unisu_ohos_param_node *epn;
+
+        CHECK(ext_tn != NULL);
+        CHECK(unisu_param_arena_alloc(hdr, tight_need, false, &ext_off));
+        epn = (struct unisu_ohos_param_node *)(void *)(hdr->data + ext_off);
+        memset(epn, 0, tight_need);
+        epn->commit_id = 1U; /* External node: zero recorded capacity */
+        epn->type = UNISU_PARAM_TYPE_STRING;
+        epn->key_length = (uint8_t)eklen;
+        epn->value_length = (uint16_t)evlen;
+        memcpy(epn->data, ext_key, eklen);
+        epn->data[eklen] = '=';
+        memcpy(epn->data + eklen + 1U, ext_val, evlen + 1U);
+        __atomic_store_n(&ext_tn->data_index, ext_off, __ATOMIC_RELEASE);
+
+        /* Immediately allocate adjacent sentinel right after tight external slot */
+        CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_ext", "EXTERNAL_NEIGHBOR_INTACT", true) == 0);
+        /* Updating external 2B node to 20B MUST NOT infer 95B slot and smash sentinel.after_ext */
+        CHECK(unisu_param_ws_set(ws, sz, ext_key, "LONGER_THAN_TWO_BYTES", false) == 0);
+        CHECK(ext_tn->data_index > ext_off);
+        CHECK(unisu_param_ws_get(ws, sz, ext_key, val, sizeof(val)) == 0 &&
+              strcmp(val, "LONGER_THAN_TWO_BYTES") == 0);
+        CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_ext", val, sizeof(val)) == 0 &&
+              strcmp(val, "EXTERNAL_NEIGHBOR_INTACT") == 0);
+    }
+
+    /* 3. Workspace exhaustion fail-closed protection: -ENOSPC preserves existing & adjacent records */
+    {
+        uint32_t small_sz = 1024U;
+        void *small_ws = calloc(1U, small_sz);
+        struct unisu_ohos_trie_hdr *shdr;
+
+        CHECK(small_ws != NULL);
+        CHECK(unisu_param_ws_init(small_ws, small_sz) == 0);
+        shdr = (struct unisu_ohos_trie_hdr *)small_ws;
+
+        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.before", "KEEP_A", true) == 0);
+        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.target", long1, true) == 0);
+        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.after", "KEEP_B", true) == 0);
+
+        /* Expanding s.target beyond remaining arena must fail with -ENOSPC and leave everything intact */
+        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.target", long4, false) == -ENOSPC);
+        CHECK(shdr->curr_offset <= shdr->data_size);
+        CHECK(unisu_param_ws_get(small_ws, small_sz, "s.before", val, sizeof(val)) == 0 &&
+              strcmp(val, "KEEP_A") == 0);
+        CHECK(unisu_param_ws_get(small_ws, small_sz, "s.target", val, sizeof(val)) == 0 &&
+              strcmp(val, long1) == 0);
+        CHECK(unisu_param_ws_get(small_ws, small_sz, "s.after", val, sizeof(val)) == 0 &&
+              strcmp(val, "KEEP_B") == 0);
+
+        /* Exhaust remaining space with new keys until -ENOSPC, verifying no OOB and sentinels intact */
+        {
+            bool saw_enospc = false;
+            for (int k = 0; k < 32; k++) {
+                char kname[32];
+                snprintf(kname, sizeof(kname), "s.fill_%d", k);
+                int r = unisu_param_ws_set(small_ws, small_sz, kname, long2, true);
+                if (r == -ENOSPC) {
+                    saw_enospc = true;
+                    CHECK(unisu_param_ws_get(small_ws, small_sz, kname, val, sizeof(val)) == -ENOENT);
+                    break;
+                }
+                CHECK(r == 0);
+            }
+            CHECK(saw_enospc);
+            CHECK(shdr->curr_offset <= shdr->data_size);
+            CHECK(unisu_param_ws_get(small_ws, small_sz, "s.before", val, sizeof(val)) == 0 &&
+                  strcmp(val, "KEEP_A") == 0);
+            CHECK(unisu_param_ws_get(small_ws, small_sz, "s.target", val, sizeof(val)) == 0 &&
+                  strcmp(val, long1) == 0);
+            CHECK(unisu_param_ws_get(small_ws, small_sz, "s.after", val, sizeof(val)) == 0 &&
+                  strcmp(val, "KEEP_B") == 0);
+        }
+        free(small_ws);
+    }
+
+    /* 4. Multi-writer + multi-reader concurrent growth/seqlock race check (TSan clean) */
+    {
+        uint32_t csz = 262144U;
+        void *cws = calloc(1U, csz);
+        pthread_t writers[2];
+        pthread_t readers[4];
+        struct param_multi_writer_ctx wctx[2];
+
+        CHECK(cws != NULL);
+        CHECK(unisu_param_ws_init(cws, csz) == 0);
+        CHECK(unisu_param_ws_set(cws, csz, "const.concurrent.grow", "short_000", true) == 0);
+        CHECK(unisu_param_ws_set(cws, csz, "sentinel.concurrent.guard", "GUARD_UNCORRUPTED_778899", true) == 0);
+
+        for (int i = 0; i < 2; i++) {
+            wctx[i].ws = cws;
+            wctx[i].sz = csz;
+            wctx[i].v_short = "short_000";
+            wctx[i].v_long1 = long1;
+            wctx[i].v_long2 = long2;
+            wctx[i].writer_id = i;
+        }
+        for (int i = 0; i < 4; i++)
+            CHECK(pthread_create(&readers[i], NULL, param_growth_reader_thread, &wctx[0]) == 0);
+        for (int i = 0; i < 2; i++)
+            CHECK(pthread_create(&writers[i], NULL, param_growth_writer_thread, &wctx[i]) == 0);
+        for (int i = 0; i < 2; i++)
+            CHECK(pthread_join(writers[i], NULL) == 0);
+        for (int i = 0; i < 4; i++)
+            CHECK(pthread_join(readers[i], NULL) == 0);
+
+        CHECK(unisu_param_ws_get(cws, csz, "sentinel.concurrent.guard", val, sizeof(val)) == 0 &&
+              strcmp(val, "GUARD_UNCORRUPTED_778899") == 0);
+        free(cws);
+    }
 
     free(ws);
     g_tests_passed++;
@@ -2979,11 +3243,26 @@ int napi_set_named_property(mock_napi_env env, mock_napi_value obj, const char *
     return 0;
 }
 
+static int (*g_host_napi_get_cb_info_delegate)(arkposed_napi_env_t,
+                                               arkposed_napi_cb_info_t,
+                                               size_t *,
+                                               arkposed_napi_value_t *,
+                                               arkposed_napi_value_t *,
+                                               void **) = NULL;
+
 __attribute__((visibility("default")))
 int napi_get_cb_info(mock_napi_env env, mock_napi_callback_info info, size_t *argc,
                      mock_napi_value *argv, mock_napi_value *this_arg, void **data)
 {
     size_t n;
+    if (g_host_napi_get_cb_info_delegate != NULL && env != NULL) {
+        return g_host_napi_get_cb_info_delegate((arkposed_napi_env_t)env,
+                                                (arkposed_napi_cb_info_t)info,
+                                                argc,
+                                                (arkposed_napi_value_t *)argv,
+                                                (arkposed_napi_value_t *)this_arg,
+                                                data);
+    }
     (void)env;
     (void)this_arg;
     (void)data;
@@ -3354,20 +3633,38 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         (void)unsetenv("SPAWNISK_TARGET_CERT_SHA256");
         spawnisk_unload_all();
 
-        /* 7d: Full Mock N-API JS Glue Verification (all 7 exported JS wrappers + strict fail-closed arg checking) */
+        /* 7d: Full Mock N-API JS Glue Verification (all 9 exported JS wrappers + strict fail-closed arg checking) */
         CHECK(g_host_napi_mod != NULL && strcmp(g_host_napi_mod->nm_modname, "unisu_mgr_napi") == 0);
         g_host_napi_fn_cnt = 0U;
         g_host_napi_ver[0] = '\0';
         (void)g_host_napi_mod->nm_register_func(NULL, NULL);
-        CHECK(strcmp(g_host_napi_ver, "3.0.0") == 0 && g_host_napi_fn_cnt == 7U);
+        CHECK(strcmp(g_host_napi_ver, "3.0.0") == 0 && g_host_napi_fn_cnt == 9U);
         {
+            mock_napi_callback fn_stat = find_host_napi_fn("getStatusJson");
             mock_napi_callback fn_hdc = find_host_napi_fn("setHdcMode");
             mock_napi_callback fn_prof = find_host_napi_fn("upsertProfile");
             mock_napi_callback fn_pcert = find_host_napi_fn("upsertProfileCert");
             mock_napi_callback fn_mod = find_host_napi_fn("setModuleEnabled");
+            mock_napi_callback fn_gscope = find_host_napi_fn("getModuleScope");
+            mock_napi_callback fn_mscope = find_host_napi_fn("mergeModuleScope");
             mock_napi_callback fn_scope = find_host_napi_fn("setModuleScope");
             mock_napi_callback fn_vhap = find_host_napi_fn("verifyHap");
-            CHECK(fn_hdc && fn_prof && fn_pcert && fn_mod && fn_scope && fn_vhap);
+            CHECK(fn_stat && fn_hdc && fn_prof && fn_pcert && fn_mod &&
+                  fn_gscope && fn_mscope && fn_scope && fn_vhap);
+
+            /* Offline getStatusJson MUST return structured error JSON (never bare "{}") */
+            g_host_napi_last_str[0] = '\0';
+            (void)fn_stat(NULL, NULL);
+            CHECK(strstr(g_host_napi_last_str, "\"ok\":false") != NULL &&
+                  strstr(g_host_napi_last_str, "\"status\":\"error\"") != NULL &&
+                  strstr(g_host_napi_last_str, "\"error_stage\":\"open_ctl\"") != NULL);
+
+            /* Path traversal on getModuleScope -> structured ok:false JSON */
+            struct napi_value__ bad_gs[1] = { { .kind = 3, .s = "../bad" } };
+            struct napi_callback_info__ ci_gs = { .argc = 1U, .argv = bad_gs };
+            g_host_napi_last_str[0] = '\0';
+            (void)fn_gscope(NULL, &ci_gs);
+            CHECK(strstr(g_host_napi_last_str, "\"ok\":false") != NULL);
 
             /* Wrong JS type on setHdcMode -> immediate -EINVAL */
             struct napi_value__ bad_hdc[3] = {
@@ -3407,8 +3704,14 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
                   strstr(g_host_napi_last_str, "\"sig_verified\":true") != NULL &&
                   strstr(g_host_napi_last_str, "\"merkle_verified\":true") != NULL);
 
-            /* Wrong JS type on setModuleScope / setModuleEnabled -> immediate -EINVAL */
-            struct napi_value__ bad_sc[2] = { { .kind = 1, .u32 = 7U }, { .kind = 3, .s = "com.a" } };
+            /* Wrong JS type on mergeModuleScope / setModuleScope / setModuleEnabled -> immediate -EINVAL */
+            struct napi_value__ bad_sc[3] = {
+                { .kind = 1, .u32 = 7U }, { .kind = 3, .s = "com.a" }, { .kind = 3, .s = "" }
+            };
+            ci.argc = 3U; ci.argv = bad_sc;
+            g_host_napi_last_i32 = 0;
+            (void)fn_mscope(NULL, &ci);
+            CHECK(g_host_napi_last_i32 == -EINVAL);
             ci.argc = 2U; ci.argv = bad_sc;
             g_host_napi_last_i32 = 0;
             (void)fn_scope(NULL, &ci);
@@ -4519,6 +4822,745 @@ static void test_s4c_spawnisk_plt_cross_arch_restore_and_zero_fd(void)
     g_tests_passed++;
 }
 
+static int w2a_fail_mprotect_eacces(void *addr, size_t len, int prot)
+{
+    (void)addr;
+    (void)len;
+    (void)prot;
+    errno = EACCES;
+    return -1;
+}
+
+static int w2a_fail_bridge_restore_ebusy(void *target_addr, void *tramp_addr, size_t tramp_bytes)
+{
+    (void)target_addr;
+    (void)tramp_addr;
+    (void)tramp_bytes;
+    return -EBUSY;
+}
+
+struct w2a_ark_inflight_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            entered;
+    bool            release;
+    intptr_t        call_result;
+    void           *(*fnref_call)(void *, const void *, void *, void *const *, int32_t);
+    void           *fn_id;
+};
+
+static void w2a_ark_blocking_before_hook(arkposed_native_call_ctx_t *ctx, void *udata)
+{
+    struct w2a_ark_inflight_gate *g = (struct w2a_ark_inflight_gate *)udata;
+    (void)ctx;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release)
+        pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void *w2a_ark_caller_thread(void *arg)
+{
+    struct w2a_ark_inflight_gate *g = (struct w2a_ark_inflight_gate *)arg;
+    void *argv[2] = { (void *)(intptr_t)5, (void *)(intptr_t)7 };
+    g->call_result = (intptr_t)g->fnref_call(g->fn_id, NULL, (void *)(intptr_t)10, argv, 2);
+    return NULL;
+}
+
+static void *w2a_ark_release_delayed_thread(void *arg)
+{
+    struct w2a_ark_inflight_gate *g = (struct w2a_ark_inflight_gate *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 40 * 1000 * 1000L };
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&g->mu);
+    g->release = true;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return NULL;
+}
+
+struct w2a_spw_prod_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            loader_entered;
+    bool            bridge_entered;
+    bool            release_loader;
+    bool            release_bridge;
+    uint32_t        loader_invocations;
+    uint32_t        bridge_invocations;
+    uint32_t        observed_magic;
+    intptr_t        loader_fn_val;
+    intptr_t        bridge_fn_val;
+    int             loader_dispatch_rc;
+    int             bridge_dispatch_rc;
+    void           *bridge_target;
+    void           *(*fnref_call)(void *, const void *, void *, void *const *, int32_t);
+};
+
+static struct w2a_spw_prod_gate *g_w2a_active_spw_gate = NULL;
+
+/* Real Spawnisk module post_app_specialize callback dispatched through spawnisk_on_stage33_post() */
+static void w2a_spw_real_mod_post_cb(void *mod_handle, const spawnisk_specialize_args_t *args)
+{
+    struct w2a_spw_prod_gate *g = __atomic_load_n(&g_w2a_active_spw_gate, __ATOMIC_ACQUIRE);
+
+    (void)mod_handle;
+    (void)args;
+    if (!g)
+        return;
+
+    pthread_mutex_lock(&g->mu);
+    g->loader_invocations++;
+    g->loader_entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release_loader)
+        pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+
+    /* Invoke code inside the loaded DSO while in-flight (must NEVER be dlclose()'d early) */
+    g->loader_fn_val = (intptr_t)g->fnref_call(NULL, NULL, (void *)(intptr_t)5, NULL, 0);
+}
+
+static const spawnisk_module_abi_t g_w2a_blocking_mod_abi = {
+    .abi_version         = SPAWNISK_API_VERSION,
+    .on_load             = NULL,
+    .pre_app_specialize  = NULL,
+    .post_app_specialize = w2a_spw_real_mod_post_cb,
+};
+
+/* Real Spawnisk bridge callback dispatched through spawnisk_bridge_dispatch() */
+static intptr_t w2a_spw_real_bridge_cb(void *tramp_addr, size_t tramp_bytes, void *call_ctx)
+{
+    struct w2a_spw_prod_gate *g = (struct w2a_spw_prod_gate *)call_ctx;
+    uint32_t magic;
+    intptr_t fn_val;
+
+    if (!g || !tramp_addr || tramp_bytes < sizeof(uint32_t))
+        return -EINVAL;
+
+    pthread_mutex_lock(&g->mu);
+    g->bridge_invocations++;
+    g->bridge_entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release_bridge)
+        pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+
+    /* Read trampoline page and invoke loaded DSO code while in-flight (must NEVER munmap/dlclose early) */
+    magic = *(const volatile uint32_t *)tramp_addr;
+    fn_val = (intptr_t)g->fnref_call(NULL, NULL, (void *)(intptr_t)5, NULL, 0);
+    g->observed_magic = magic;
+    g->bridge_fn_val = fn_val;
+    return fn_val;
+}
+
+static void *w2a_spw_loader_prod_worker(void *arg)
+{
+    struct w2a_spw_prod_gate *g = (struct w2a_spw_prod_gate *)arg;
+    /* Production module callback dispatch entrypoint (no manual inflight_enter/exit!) */
+    g->loader_dispatch_rc = spawnisk_on_stage33_post(NULL, NULL);
+    return NULL;
+}
+
+static void *w2a_spw_bridge_prod_worker(void *arg)
+{
+    struct w2a_spw_prod_gate *g = (struct w2a_spw_prod_gate *)arg;
+    intptr_t rv = 0;
+    /* Production bridge callback dispatch entrypoint (no manual inflight_enter/exit!) */
+    g->bridge_dispatch_rc = spawnisk_bridge_dispatch(g->bridge_target, g, &rv);
+    return NULL;
+}
+
+static void *w2a_spw_release_delayed_thread(void *arg)
+{
+    struct w2a_spw_prod_gate *g = (struct w2a_spw_prod_gate *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 40 * 1000 * 1000L };
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&g->mu);
+    g->release_loader = true;
+    g->release_bridge = true;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return NULL;
+}
+
+static void test_wave2a_plugin_cleanup_retention_and_inflight_drain(void)
+{
+    int fd_before = count_open_fds();
+    const char *vm_so_p = getenv("ARKPOSED_DEMO_VM_SO");
+    const char *rt_so_p = getenv("ARKPOSED_DEMO_RT_SO");
+    typedef void *(*fn_rt_fnref_t)(void *, const void *, void *, void *const *, int32_t);
+    void *vm_h;
+    struct stat rst;
+
+    CHECK(vm_so_p != NULL && vm_so_p[0] != '\0' && rt_so_p != NULL && rt_so_p[0] != '\0');
+    vm_h = dlopen(vm_so_p, RTLD_NOW | RTLD_GLOBAL);
+    CHECK(vm_h != NULL && stat(rt_so_p, &rst) == 0);
+
+    /* Case 1: Spawnisk PLT restore failure MUST keep DSO pinned (no dlclose) and preserve PLT records */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        uint64_t dlc_before;
+        int patched;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(spawnisk_loader_test_attach_slot(rt_h, (uintptr_t)(void *)f_fnref, false) == 0);
+
+        s4_spw_orig_fnref = NULL;
+        CHECK(spawnisk_plt_register(rst.st_dev, rst.st_ino,
+                                    ARKPOSED_SYM_PANDA_FNREF_CALL_FOR_NAPI,
+                                    (void *)(uintptr_t)s4_spw_hook_fnref,
+                                    &s4_spw_orig_fnref) == 0);
+        patched = spawnisk_plt_commit();
+        CHECK(patched >= 1);
+        CHECK((intptr_t)f_fnref(NULL, NULL, (void *)(intptr_t)5, NULL, 0) == 1005);
+
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        spawnisk_plt_test_set_mprotect_fn(w2a_fail_mprotect_eacces);
+
+        /* Unload & reload MUST fail closed with -EACCES, retain slot, and NOT dlclose rt_h */
+        CHECK(spawnisk_unload_all_checked() == -EACCES);
+        CHECK(spawnisk_get_last_cleanup_error() == -EACCES);
+        CHECK(spawnisk_plt_retained_count() == (size_t)patched);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        {
+            void *probe = dlopen(rt_so_p, RTLD_NOW | RTLD_NOLOAD);
+            CHECK(probe != NULL);
+            dlclose(probe);
+        }
+        /* Live hooked call still works without UAF */
+        CHECK((intptr_t)f_fnref(NULL, NULL, (void *)(intptr_t)5, NULL, 0) == 1005);
+        CHECK(spawnisk_reload_modules(NULL, NULL) == -EACCES);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+
+        /* Clear fault injection: retry unload restores PLT and safely dlcloses retained DSO */
+        spawnisk_plt_test_set_mprotect_fn(NULL);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(spawnisk_plt_retained_count() == 0U);
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+    }
+
+    /* Case 2: Spawnisk ARM64 bridge restore failure MUST NOT munmap trampoline page or dlclose DSO */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        void *tramp_mem = NULL;
+        volatile uint32_t *tramp_u32;
+        uint64_t dlc_before;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot(rt_h, (uintptr_t)(void *)f_fnref, false) == 0);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)f_fnref,
+                                                          (void *)(uintptr_t)s4_spw_hook_fnref,
+                                                          4096U, &tramp_mem) == 0);
+        CHECK(tramp_mem != NULL);
+        tramp_u32 = (volatile uint32_t *)tramp_mem;
+        *tramp_u32 = 0x554E5355U;
+
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        spawnisk_bridge_test_set_restore_hook(w2a_fail_bridge_restore_ebusy);
+
+        CHECK(spawnisk_unload_all_checked() == -EBUSY);
+        CHECK(spawnisk_bridge_active_count() == 1U);
+        CHECK(spawnisk_bridge_retained_count() == 1U);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        /* Trampoline page & DSO code remain mapped and readable without UAF */
+        CHECK(*tramp_u32 == 0x554E5355U);
+        CHECK((intptr_t)f_fnref(NULL, NULL, (void *)(intptr_t)5, NULL, 0) == 105);
+
+        /* Clear fault injection: retry unmaps trampoline & dlcloses DSO cleanly */
+        spawnisk_bridge_test_set_restore_hook(NULL);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(spawnisk_bridge_active_count() == 0U);
+        CHECK(spawnisk_bridge_retained_count() == 0U);
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+    }
+
+    /* Case 3: Stage-33 opt_dlclose MUST refuse dlclose while module still owns live PLT/bridge refs */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        void *tramp_mem = NULL;
+        uint64_t dlc_before;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot(rt_h, (uintptr_t)(void *)f_fnref, true) == 0);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)0x10000U,
+                                                          (void *)(uintptr_t)f_fnref,
+                                                          4096U, &tramp_mem) == 0);
+
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        CHECK(spawnisk_on_stage33_post(NULL, NULL) == -EBUSY);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        CHECK((intptr_t)f_fnref(NULL, NULL, (void *)(intptr_t)5, NULL, 0) == 105);
+
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+    }
+
+    /* Case 4a: Real production loader + bridge callbacks MUST drain to zero before unmap/dlclose,
+     * and closing state MUST reject concurrent new production dispatch requests (-ESHUTDOWN). */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        void *tramp_mem = NULL;
+        struct w2a_spw_prod_gate gate;
+        pthread_t loader_thr, bridge_thr, rel_thr;
+        uint64_t dlc_before;
+        intptr_t rej_ret = -1;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot_with_abi(rt_h, (uintptr_t)(void *)f_fnref,
+                                                        false, &g_w2a_blocking_mod_abi) == 0);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)f_fnref,
+                                                          (void *)(uintptr_t)w2a_spw_real_bridge_cb,
+                                                          4096U, &tramp_mem) == 0);
+        *(volatile uint32_t *)tramp_mem = 0xCAFEBABEU;
+
+        memset(&gate, 0, sizeof(gate));
+        pthread_mutex_init(&gate.mu, NULL);
+        pthread_cond_init(&gate.cv, NULL);
+        gate.bridge_target = (void *)(uintptr_t)f_fnref;
+        gate.fnref_call = f_fnref;
+        __atomic_store_n(&g_w2a_active_spw_gate, &gate, __ATOMIC_RELEASE);
+
+        CHECK(pthread_create(&loader_thr, NULL, w2a_spw_loader_prod_worker, &gate) == 0);
+        CHECK(pthread_create(&bridge_thr, NULL, w2a_spw_bridge_prod_worker, &gate) == 0);
+        pthread_mutex_lock(&gate.mu);
+        while (!gate.loader_entered || !gate.bridge_entered)
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        pthread_mutex_unlock(&gate.mu);
+
+        /* Both inflight counters MUST be driven solely by production dispatch entrypoints */
+        CHECK(spawnisk_get_inflight_count() == 1U);
+        CHECK(spawnisk_bridge_inflight_count() == 1U);
+
+        /* Short drain timeout while production callbacks are active MUST enter closing state,
+         * keep trampoline & DSO mapped, and reject all new concurrent dispatch requests. */
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        spawnisk_bridge_test_set_drain_timeout_ms(35U);
+        spawnisk_loader_test_set_drain_timeout_ms(35U);
+        CHECK(spawnisk_unload_all_checked() == -EBUSY);
+        CHECK(spawnisk_loader_is_closing());
+        CHECK(spawnisk_bridge_is_closing());
+        CHECK(spawnisk_bridge_retired_count() == 1U);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+
+        /* New concurrent production dispatch & registration requests MUST be rejected while closing */
+        {
+            void *dummy_tramp = NULL;
+            CHECK(spawnisk_on_stage33_post(NULL, NULL) == -ESHUTDOWN);
+            CHECK(spawnisk_bridge_dispatch((void *)(uintptr_t)f_fnref, &gate, &rej_ret) == -ESHUTDOWN);
+            CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)0x20000U,
+                                                              (void *)(uintptr_t)w2a_spw_real_bridge_cb,
+                                                              4096U, &dummy_tramp) == -ESHUTDOWN);
+            CHECK(dummy_tramp == NULL);
+            CHECK(spawnisk_loader_test_attach_slot(rt_h, (uintptr_t)(void *)f_fnref, false) == -ESHUTDOWN);
+            CHECK(rej_ret == -1);
+        }
+        pthread_mutex_lock(&gate.mu);
+        CHECK(gate.loader_invocations == 1U);
+        CHECK(gate.bridge_invocations == 1U);
+        pthread_mutex_unlock(&gate.mu);
+
+        /* Unload with normal timeout MUST wait until both production workers drain, then unmap + dlclose */
+        spawnisk_bridge_test_set_drain_timeout_ms(3000U);
+        spawnisk_loader_test_set_drain_timeout_ms(3000U);
+        CHECK(pthread_create(&rel_thr, NULL, w2a_spw_release_delayed_thread, &gate) == 0);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(pthread_join(rel_thr, NULL) == 0);
+        CHECK(pthread_join(loader_thr, NULL) == 0);
+        CHECK(pthread_join(bridge_thr, NULL) == 0);
+
+        CHECK(gate.loader_dispatch_rc == -ESHUTDOWN);
+        CHECK(gate.bridge_dispatch_rc == 0);
+        CHECK(gate.observed_magic == 0xCAFEBABEU);
+        CHECK(gate.loader_fn_val == 105);
+        CHECK(gate.bridge_fn_val == 105);
+        CHECK(spawnisk_get_inflight_count() == 0U);
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+        CHECK(!spawnisk_loader_is_closing());
+        CHECK(!spawnisk_bridge_is_closing());
+        CHECK(spawnisk_bridge_retained_count() == 0U);
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+
+        __atomic_store_n(&g_w2a_active_spw_gate, NULL, __ATOMIC_RELEASE);
+        spawnisk_bridge_test_set_drain_timeout_ms(5000U);
+        spawnisk_loader_test_set_drain_timeout_ms(5000U);
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+    }
+
+    /* Case 4b: Loader-only production callback timeout MUST retain DSO, block new dispatch, then drain cleanly */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        struct w2a_spw_prod_gate gate;
+        pthread_t loader_thr, rel_thr;
+        uint64_t dlc_before;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot_with_abi(rt_h, (uintptr_t)(void *)f_fnref,
+                                                        false, &g_w2a_blocking_mod_abi) == 0);
+
+        memset(&gate, 0, sizeof(gate));
+        pthread_mutex_init(&gate.mu, NULL);
+        pthread_cond_init(&gate.cv, NULL);
+        gate.fnref_call = f_fnref;
+        __atomic_store_n(&g_w2a_active_spw_gate, &gate, __ATOMIC_RELEASE);
+
+        CHECK(pthread_create(&loader_thr, NULL, w2a_spw_loader_prod_worker, &gate) == 0);
+        pthread_mutex_lock(&gate.mu);
+        while (!gate.loader_entered)
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        pthread_mutex_unlock(&gate.mu);
+
+        CHECK(spawnisk_get_inflight_count() == 1U);
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        spawnisk_loader_test_set_drain_timeout_ms(35U);
+        CHECK(spawnisk_unload_all_checked() == -EBUSY);
+        CHECK(spawnisk_loader_is_closing());
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        CHECK(spawnisk_on_stage33_post(NULL, NULL) == -ESHUTDOWN);
+
+        spawnisk_loader_test_set_drain_timeout_ms(3000U);
+        CHECK(pthread_create(&rel_thr, NULL, w2a_spw_release_delayed_thread, &gate) == 0);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(pthread_join(rel_thr, NULL) == 0);
+        CHECK(pthread_join(loader_thr, NULL) == 0);
+
+        CHECK(gate.loader_fn_val == 105);
+        CHECK(spawnisk_get_inflight_count() == 0U);
+        CHECK(!spawnisk_loader_is_closing());
+        CHECK(!spawnisk_bridge_is_closing());
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+
+        __atomic_store_n(&g_w2a_active_spw_gate, NULL, __ATOMIC_RELEASE);
+        spawnisk_loader_test_set_drain_timeout_ms(5000U);
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+    }
+
+    /* Case 4c (B1-2): Bridge inflight already 0, but Loader production callback times out:
+     * MUST NOT munmap Bridge retired trampoline, MUST keep bridge closing==true, and zero dlclose. */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        void *tramp_mem = NULL;
+        volatile uint32_t *tramp_u32;
+        struct w2a_spw_prod_gate gate;
+        pthread_t loader_thr, rel_thr;
+        uint64_t dlc_before;
+        uint64_t reclaimed_before;
+        intptr_t rej_ret = -1;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot_with_abi(rt_h, (uintptr_t)(void *)f_fnref,
+                                                        false, &g_w2a_blocking_mod_abi) == 0);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)f_fnref,
+                                                          (void *)(uintptr_t)w2a_spw_real_bridge_cb,
+                                                          4096U, &tramp_mem) == 0);
+        CHECK(tramp_mem != NULL);
+        tramp_u32 = (volatile uint32_t *)tramp_mem;
+        *tramp_u32 = 0x5A1E2B3CU;
+
+        memset(&gate, 0, sizeof(gate));
+        pthread_mutex_init(&gate.mu, NULL);
+        pthread_cond_init(&gate.cv, NULL);
+        gate.fnref_call = f_fnref;
+        __atomic_store_n(&g_w2a_active_spw_gate, &gate, __ATOMIC_RELEASE);
+
+        CHECK(pthread_create(&loader_thr, NULL, w2a_spw_loader_prod_worker, &gate) == 0);
+        pthread_mutex_lock(&gate.mu);
+        while (!gate.loader_entered)
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        pthread_mutex_unlock(&gate.mu);
+
+        /* Bridge has ZERO in-flight callbacks, while Loader has 1 in-flight callback */
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+        CHECK(spawnisk_get_inflight_count() == 1U);
+
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        reclaimed_before = spawnisk_bridge_reclaimed_count();
+        spawnisk_bridge_test_set_drain_timeout_ms(35U);
+        spawnisk_loader_test_set_drain_timeout_ms(35U);
+
+        CHECK(spawnisk_unload_all_checked() == -EBUSY);
+        /* Bridge retired mapping MUST remain mapped & readable (zero premature munmap!),
+         * closing state MUST stay true, and DSO MUST remain pinned (zero dlclose). */
+        CHECK(spawnisk_bridge_active_count() == 0U);
+        CHECK(spawnisk_bridge_retired_count() == 1U);
+        CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before);
+        CHECK(spawnisk_bridge_is_closing());
+        CHECK(spawnisk_loader_is_closing());
+        CHECK(*tramp_u32 == 0x5A1E2B3CU);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        CHECK(spawnisk_bridge_dispatch((void *)(uintptr_t)f_fnref, &gate, &rej_ret) == -ESHUTDOWN);
+        CHECK(spawnisk_on_stage33_post(NULL, NULL) == -ESHUTDOWN);
+
+        /* Release Loader callback and retry unload -> now both drain == 0, safe reclaim & reopen */
+        spawnisk_bridge_test_set_drain_timeout_ms(3000U);
+        spawnisk_loader_test_set_drain_timeout_ms(3000U);
+        CHECK(pthread_create(&rel_thr, NULL, w2a_spw_release_delayed_thread, &gate) == 0);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(pthread_join(rel_thr, NULL) == 0);
+        CHECK(pthread_join(loader_thr, NULL) == 0);
+
+        CHECK(gate.loader_fn_val == 105);
+        CHECK(spawnisk_get_inflight_count() == 0U);
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+        CHECK(spawnisk_bridge_retired_count() == 0U);
+        CHECK(spawnisk_bridge_retained_count() == 0U);
+        CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before + 1ULL);
+        CHECK(!spawnisk_bridge_is_closing());
+        CHECK(!spawnisk_loader_is_closing());
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+
+        __atomic_store_n(&g_w2a_active_spw_gate, NULL, __ATOMIC_RELEASE);
+        spawnisk_bridge_test_set_drain_timeout_ms(5000U);
+        spawnisk_loader_test_set_drain_timeout_ms(5000U);
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+    }
+
+    /* Case 4d (B1-2): Bridge restored cleanly & inflight == 0, but PLT restore fails (-EACCES):
+     * MUST NOT munmap Bridge retired trampoline, MUST keep bridge closing==true, and zero dlclose. */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        void *tramp_mem = NULL;
+        volatile uint32_t *tramp_u32;
+        uint64_t dlc_before;
+        uint64_t reclaimed_before;
+        int patched;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot(rt_h, (uintptr_t)(void *)f_fnref, false) == 0);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)f_fnref,
+                                                          (void *)(uintptr_t)w2a_spw_real_bridge_cb,
+                                                          4096U, &tramp_mem) == 0);
+        CHECK(tramp_mem != NULL);
+        tramp_u32 = (volatile uint32_t *)tramp_mem;
+        *tramp_u32 = 0x7E57D4D4U;
+
+        s4_spw_orig_fnref = NULL;
+        CHECK(spawnisk_plt_register(rst.st_dev, rst.st_ino,
+                                    ARKPOSED_SYM_PANDA_FNREF_CALL_FOR_NAPI,
+                                    (void *)(uintptr_t)s4_spw_hook_fnref,
+                                    &s4_spw_orig_fnref) == 0);
+        patched = spawnisk_plt_commit();
+        CHECK(patched >= 1);
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+        CHECK(spawnisk_get_inflight_count() == 0U);
+
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        reclaimed_before = spawnisk_bridge_reclaimed_count();
+        spawnisk_plt_test_set_mprotect_fn(w2a_fail_mprotect_eacces);
+
+        CHECK(spawnisk_unload_all_checked() == -EACCES);
+        CHECK(spawnisk_bridge_active_count() == 0U);
+        CHECK(spawnisk_bridge_retired_count() == 1U);
+        CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before);
+        CHECK(spawnisk_bridge_is_closing());
+        CHECK(spawnisk_loader_is_closing());
+        CHECK(*tramp_u32 == 0x7E57D4D4U);
+        CHECK(spawnisk_plt_retained_count() == (size_t)patched);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        CHECK((intptr_t)f_fnref(NULL, NULL, (void *)(intptr_t)5, NULL, 0) == 1005);
+
+        /* Clear PLT fault: retry unload restores PLT, reclaims Bridge retired page, reopens & dlcloses */
+        spawnisk_plt_test_set_mprotect_fn(NULL);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(spawnisk_plt_retained_count() == 0U);
+        CHECK(spawnisk_bridge_retired_count() == 0U);
+        CHECK(spawnisk_bridge_retained_count() == 0U);
+        CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before + 1ULL);
+        CHECK(!spawnisk_bridge_is_closing());
+        CHECK(!spawnisk_loader_is_closing());
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+    }
+
+    /* Case 4e: Bridge restore failure while production bridge callback is in-flight MUST keep
+     * trampoline & DSO locked, block new concurrent dispatches, and clean up once fault clears. */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        void *tramp_mem = NULL;
+        struct w2a_spw_prod_gate gate;
+        pthread_t bridge_thr, rel_thr;
+        uint64_t dlc_before;
+        intptr_t rej_ret = -1;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        CHECK(spawnisk_loader_test_attach_slot(rt_h, (uintptr_t)(void *)f_fnref, false) == 0);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)(uintptr_t)f_fnref,
+                                                          (void *)(uintptr_t)w2a_spw_real_bridge_cb,
+                                                          4096U, &tramp_mem) == 0);
+        *(volatile uint32_t *)tramp_mem = 0x13572468U;
+
+        memset(&gate, 0, sizeof(gate));
+        pthread_mutex_init(&gate.mu, NULL);
+        pthread_cond_init(&gate.cv, NULL);
+        gate.bridge_target = (void *)(uintptr_t)f_fnref;
+        gate.fnref_call = f_fnref;
+
+        CHECK(pthread_create(&bridge_thr, NULL, w2a_spw_bridge_prod_worker, &gate) == 0);
+        pthread_mutex_lock(&gate.mu);
+        while (!gate.bridge_entered)
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        pthread_mutex_unlock(&gate.mu);
+
+        CHECK(spawnisk_bridge_inflight_count() == 1U);
+        dlc_before = spawnisk_loader_test_get_dlclose_count();
+        spawnisk_bridge_test_set_restore_hook(w2a_fail_bridge_restore_ebusy);
+
+        CHECK(spawnisk_unload_all_checked() == -EBUSY);
+        CHECK(spawnisk_bridge_is_closing());
+        CHECK(spawnisk_loader_is_closing());
+        CHECK(spawnisk_bridge_active_count() == 1U);
+        CHECK(spawnisk_get_retained_mod_count() == 1U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
+        CHECK(spawnisk_bridge_dispatch((void *)(uintptr_t)f_fnref, &gate, &rej_ret) == -ESHUTDOWN);
+        CHECK(rej_ret == -1);
+
+        spawnisk_bridge_test_set_restore_hook(NULL);
+        spawnisk_bridge_test_set_drain_timeout_ms(3000U);
+        spawnisk_loader_test_set_drain_timeout_ms(3000U);
+        CHECK(pthread_create(&rel_thr, NULL, w2a_spw_release_delayed_thread, &gate) == 0);
+        CHECK(spawnisk_unload_all_checked() == 0);
+        CHECK(pthread_join(rel_thr, NULL) == 0);
+        CHECK(pthread_join(bridge_thr, NULL) == 0);
+
+        CHECK(gate.bridge_dispatch_rc == 0);
+        CHECK(gate.observed_magic == 0x13572468U);
+        CHECK(gate.bridge_fn_val == 105);
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+        CHECK(!spawnisk_bridge_is_closing());
+        CHECK(!spawnisk_loader_is_closing());
+        CHECK(spawnisk_bridge_retained_count() == 0U);
+        CHECK(spawnisk_get_retained_mod_count() == 0U);
+        CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before + 1ULL);
+
+        spawnisk_bridge_test_set_drain_timeout_ms(5000U);
+        spawnisk_loader_test_set_drain_timeout_ms(5000U);
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+    }
+
+    /* Case 5 & 6: ArkPosed dual-track PLT restore failure retention + concurrent in-flight drain */
+    {
+        void *rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+        fn_rt_fnref_t f_fnref;
+        arkposed_plt_attach_report_t rep;
+        void *fn_id = (void *)(uintptr_t)0x3333U;
+        void *fr_argv[2] = { (void *)(intptr_t)5, (void *)(intptr_t)7 };
+        uint64_t h_blk = 0ULL;
+
+        CHECK(rt_h != NULL);
+        f_fnref = (fn_rt_fnref_t)dlsym(rt_h, "ark_demo_rt_call_fnref");
+        CHECK(f_fnref != NULL);
+        arkposed_dual_track_reset();
+
+        CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                          ARKPOSED_PLT_FLAG_FNREF_HOOKS, &rep) == 0);
+        CHECK(rep.slots_patched >= 1U);
+
+        /* 5. Restore failure keeps PLT records and g_orig_* intact so live hooked calls never break */
+        arkposed_test_set_mprotect_fn(w2a_fail_mprotect_eacces);
+        CHECK(arkposed_detach_runtime_plt() == -EACCES);
+        CHECK(arkposed_plt_retained_count() == rep.slots_patched);
+        CHECK(arkposed_dual_track_reset_checked() == -EACCES);
+        CHECK((intptr_t)f_fnref(fn_id, NULL, (void *)(intptr_t)10, fr_argv, 2) == 122);
+        arkposed_test_set_mprotect_fn(NULL);
+
+        /* 6. Active in-flight FunctionRef hook MUST block detach/reset cleanup until drained */
+        {
+            struct w2a_ark_inflight_gate agate;
+            pthread_t call_thr, rel_thr;
+
+            memset(&agate, 0, sizeof(agate));
+            pthread_mutex_init(&agate.mu, NULL);
+            pthread_cond_init(&agate.cv, NULL);
+            agate.fnref_call = f_fnref;
+            agate.fn_id = fn_id;
+
+            CHECK(arkposed_hook_function_ref(fn_id, 90, w2a_ark_blocking_before_hook,
+                                             NULL, &agate, &h_blk) == 0);
+            CHECK(pthread_create(&call_thr, NULL, w2a_ark_caller_thread, &agate) == 0);
+
+            pthread_mutex_lock(&agate.mu);
+            while (!agate.entered)
+                pthread_cond_wait(&agate.cv, &agate.mu);
+            pthread_mutex_unlock(&agate.mu);
+
+            CHECK(arkposed_dual_track_inflight_count() == 1U);
+
+            /* Short timeout fails with -EBUSY and preserves g_orig_fnref_call_napi_addr for in-flight caller */
+            arkposed_test_set_drain_timeout_ms(35U);
+            CHECK(arkposed_detach_runtime_plt() == -EBUSY);
+            CHECK(arkposed_dual_track_reset_checked() == -EBUSY);
+
+            /* Normal timeout waits for in-flight caller to finish calling orig_fn cleanly, then resets */
+            arkposed_test_set_drain_timeout_ms(3000U);
+            CHECK(pthread_create(&rel_thr, NULL, w2a_ark_release_delayed_thread, &agate) == 0);
+            CHECK(arkposed_dual_track_reset_checked() == 0);
+            CHECK(pthread_join(rel_thr, NULL) == 0);
+            CHECK(pthread_join(call_thr, NULL) == 0);
+
+            /* Caller completed original function invocation cleanly without NULL orig_fn */
+            CHECK(agate.call_result == 122);
+            CHECK(arkposed_dual_track_inflight_count() == 0U);
+            CHECK(arkposed_plt_retained_count() == 0U);
+
+            arkposed_test_set_drain_timeout_ms(5000U);
+            pthread_cond_destroy(&agate.cv);
+            pthread_mutex_destroy(&agate.mu);
+        }
+
+        dlclose(rt_h);
+    }
+
+    dlclose(vm_h);
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
 static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
 {
     int fd_before = count_open_fds();
@@ -4717,6 +5759,5895 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
     g_tests_passed++;
 }
 
+static uint64_t read_u64_from_words(const uint32_t *words, size_t idx)
+{
+    return (uint64_t)words[idx] | ((uint64_t)words[idx + 1U] << 32);
+}
+
+static void test_wave2a2_arm64_guarded_entry_thunk_and_detour_routing(void)
+{
+    int fd_before = count_open_fds();
+    uint32_t thunk[SPAWNISK_A64_MAX_GUARDED_THUNK_INSNS];
+    size_t thunk_n = 0U;
+    uint64_t thunk_pc      = 0x0000007F91000100ULL;
+    uint64_t orig_tramp_pc = 0x0000007F91000000ULL;
+    uint64_t slot_token    = 0x0000000700000003ULL;
+    uint64_t enter_fn_pc   = 0x0000007F80012340ULL;
+    uint64_t new_func_pc   = 0x0000007F80056780ULL;
+    uint64_t exit_tramp_pc = 0x0000007F80012400ULL;
+    uint64_t target_lit_pc = 0ULL;
+
+    /* 1. Fail-closed parameter & alignment checks */
+    CHECK(spawnisk_a64_build_guarded_entry_thunk(thunk_pc, slot_token, enter_fn_pc, new_func_pc,
+                                                 exit_tramp_pc, orig_tramp_pc, NULL, 96U, &thunk_n) == -EINVAL);
+    CHECK(spawnisk_a64_build_guarded_entry_thunk(thunk_pc + 4ULL, slot_token, enter_fn_pc, new_func_pc,
+                                                 exit_tramp_pc, orig_tramp_pc, thunk, 96U, &thunk_n) == -EINVAL);
+    CHECK(spawnisk_a64_build_guarded_entry_thunk(thunk_pc, slot_token, 0ULL, new_func_pc,
+                                                 exit_tramp_pc, orig_tramp_pc, thunk, 96U, &thunk_n) == -EINVAL);
+    CHECK(spawnisk_a64_build_guarded_entry_thunk(thunk_pc, slot_token, enter_fn_pc, new_func_pc + 2ULL,
+                                                 exit_tramp_pc, orig_tramp_pc, thunk, 96U, &thunk_n) == -EINVAL);
+    CHECK(spawnisk_a64_build_guarded_entry_thunk(thunk_pc, slot_token, enter_fn_pc, new_func_pc,
+                                                 exit_tramp_pc, orig_tramp_pc, thunk,
+                                                 SPAWNISK_A64_GUARDED_THUNK_INSNS - 1U, &thunk_n) == -ENOSPC);
+
+    /* 2. Full word-by-word decode of zero-SP-offset Shadow-LR guarded_entry_thunk (46 words) */
+    memset(thunk, 0, sizeof(thunk));
+    CHECK(spawnisk_a64_build_guarded_entry_thunk(thunk_pc, slot_token, enter_fn_pc, new_func_pc,
+                                                 exit_tramp_pc, orig_tramp_pc,
+                                                 thunk, SPAWNISK_A64_MAX_GUARDED_THUNK_INSNS,
+                                                 &thunk_n) == 0);
+    CHECK(thunk_n == SPAWNISK_A64_GUARDED_THUNK_INSNS);
+    CHECK(thunk_n == 46U);
+
+    /* [0..12] Entry: BTI jc + SUB SP, SP, #0xE0 + save FP/LR + x0..x8 + q0..q7 */
+    CHECK(thunk[0] == A64_INSN_BTI_JC);
+    CHECK(thunk[1] == 0xD10383FFU); /* SUB SP, SP, #0xE0 (224B temporary frame) */
+    CHECK(thunk[2] == 0xA9007BFDU); /* STP X29, X30, [SP, #0x00] */
+    CHECK(thunk[3] == 0x910003FDU); /* ADD X29, SP, #0x00 */
+    CHECK(thunk[4] == spawnisk_a64_encode_stp_x_sp(0U, 1U, 0x10U));
+    CHECK(thunk[5] == spawnisk_a64_encode_stp_x_sp(2U, 3U, 0x20U));
+    CHECK(thunk[6] == spawnisk_a64_encode_stp_x_sp(4U, 5U, 0x30U));
+    CHECK(thunk[7] == spawnisk_a64_encode_stp_x_sp(6U, 7U, 0x40U));
+    CHECK(thunk[8] == spawnisk_a64_encode_str_x_sp(8U, 0x50U));
+    CHECK(thunk[9] == spawnisk_a64_encode_stp_q_sp(0U, 1U, 0x60U));
+    CHECK(thunk[10] == spawnisk_a64_encode_stp_q_sp(2U, 3U, 0x80U));
+    CHECK(thunk[11] == spawnisk_a64_encode_stp_q_sp(4U, 5U, 0xA0U));
+    CHECK(thunk[12] == spawnisk_a64_encode_stp_q_sp(6U, 7U, 0xC0U));
+
+    /* [13..17] MOV X1, X30; LDR X0, slot_token; LDR X16, enter_fn; BLR X16; MOV W17, W0 */
+    CHECK(thunk[13] == A64_INSN_MOV_X1_X30);
+    CHECK((thunk[14] & 0xFF00001FU) == 0x58000000U); /* LDR X0, lit */
+    CHECK(spawnisk_a64_decode_pc_rel_target(thunk[14], thunk_pc + 14ULL * 4ULL, &target_lit_pc));
+    CHECK(target_lit_pc == thunk_pc + (uint64_t)SPAWNISK_A64_GUARDED_POOL_WORD_INDEX * 4ULL);
+    CHECK(read_u64_from_words(thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX) == slot_token);
+
+    CHECK((thunk[15] & 0xFF00001FU) == 0x58000010U); /* LDR X16, lit */
+    CHECK(spawnisk_a64_decode_pc_rel_target(thunk[15], thunk_pc + 15ULL * 4ULL, &target_lit_pc));
+    CHECK(target_lit_pc == thunk_pc + ((uint64_t)SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 2ULL) * 4ULL);
+    CHECK(read_u64_from_words(thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 2U) == enter_fn_pc);
+    CHECK(thunk[16] == A64_INSN_BLR_X16);
+    CHECK(thunk[17] == A64_INSN_MOV_W17_W0);
+
+    /* [18..28] Unconditionally restore ALL caller regs (q0..q7, x8, x0..x7, x29, orig_x30)
+     * and pop entire temporary frame (ADD SP, SP, #0xE0) BEFORE branching to new_func or orig_tramp! */
+    CHECK(thunk[18] == spawnisk_a64_encode_ldp_q_sp(6U, 7U, 0xC0U));
+    CHECK(thunk[19] == spawnisk_a64_encode_ldp_q_sp(4U, 5U, 0xA0U));
+    CHECK(thunk[20] == spawnisk_a64_encode_ldp_q_sp(2U, 3U, 0x80U));
+    CHECK(thunk[21] == spawnisk_a64_encode_ldp_q_sp(0U, 1U, 0x60U));
+    CHECK(thunk[22] == spawnisk_a64_encode_ldr_x_sp(8U, 0x50U));
+    CHECK(thunk[23] == spawnisk_a64_encode_ldp_x_sp(6U, 7U, 0x40U));
+    CHECK(thunk[24] == spawnisk_a64_encode_ldp_x_sp(4U, 5U, 0x30U));
+    CHECK(thunk[25] == spawnisk_a64_encode_ldp_x_sp(2U, 3U, 0x20U));
+    CHECK(thunk[26] == spawnisk_a64_encode_ldp_x_sp(0U, 1U, 0x10U));
+    CHECK(thunk[27] == spawnisk_a64_encode_ldp_x_sp(29U, 30U, 0x00U));
+    CHECK(thunk[28] == 0x910383FFU); /* ADD SP, SP, #0xE0 -> exact caller SP (zero SP offset) */
+
+    /* [29] CBNZ W17, .L_fallback (index 33) */
+    CHECK((thunk[29] & 0xFF00001FU) == 0x35000011U);
+    CHECK(spawnisk_a64_decode_pc_rel_target(thunk[29], thunk_pc + 29ULL * 4ULL, &target_lit_pc));
+    CHECK(target_lit_pc == thunk_pc + (uint64_t)SPAWNISK_A64_GUARDED_FALLBACK_INDEX * 4ULL);
+
+    /* [30..32] Active path: LDR X30, exit_tramp (permanent .text); LDR X16, new_func; BR X16 (tail-jump!) */
+    CHECK((thunk[30] & 0xFF00001FU) == 0x5800001EU); /* LDR X30, lit */
+    CHECK(spawnisk_a64_decode_pc_rel_target(thunk[30], thunk_pc + 30ULL * 4ULL, &target_lit_pc));
+    CHECK(target_lit_pc == thunk_pc + ((uint64_t)SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 6ULL) * 4ULL);
+    CHECK(read_u64_from_words(thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 6U) == exit_tramp_pc);
+
+    CHECK((thunk[31] & 0xFF00001FU) == 0x58000010U); /* LDR X16, lit */
+    CHECK(spawnisk_a64_decode_pc_rel_target(thunk[31], thunk_pc + 31ULL * 4ULL, &target_lit_pc));
+    CHECK(target_lit_pc == thunk_pc + ((uint64_t)SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 4ULL) * 4ULL);
+    CHECK(read_u64_from_words(thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 4U) == new_func_pc);
+    CHECK(thunk[32] == A64_INSN_BR_X16); /* Tail-jump with SP == SP_orig (NOT BLR!) */
+
+    /* [33..34] .L_fallback: x30 already restored to orig_x30 & SP == SP_orig -> LDR X16, orig_tramp; BR X16 */
+    CHECK((thunk[33] & 0xFF00001FU) == 0x58000010U); /* LDR X16, lit */
+    CHECK(spawnisk_a64_decode_pc_rel_target(thunk[33], thunk_pc + 33ULL * 4ULL, &target_lit_pc));
+    CHECK(target_lit_pc == thunk_pc + ((uint64_t)SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 8ULL) * 4ULL);
+    CHECK(read_u64_from_words(thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 8U) == orig_tramp_pc);
+    CHECK(thunk[34] == A64_INSN_BR_X16);
+    CHECK(thunk[35] == A64_INSN_NOP); /* 8-byte literal pool alignment pad */
+
+    /* Structural invariant: zero fixed-window stack-arg copies and zero BLR after enter() */
+    for (size_t k = 17U; k < SPAWNISK_A64_GUARDED_POOL_WORD_INDEX; k++) {
+        CHECK(thunk[k] != A64_INSN_BLR_X16);
+        CHECK(thunk[k] != A64_INSN_RET);
+    }
+
+    /* 3. Verify spawnisk_a64_plan_guarded_hook (used directly by spawnisk_bridge_register) NEVER
+     * routes target_addr directly to new_func across atomic-near, 2-insn STW near, and 5-insn STW far */
+    {
+        struct spawnisk_a64_guarded_hook_plan plan;
+        uint64_t decoded = 0ULL;
+
+        /* 3a: 1-insn atomic near (BTI c + NOP) with far new_func -> branches to guarded_entry_pc */
+        uint32_t cmodx_prol[5] = { A64_INSN_BTI_C, A64_INSN_NOP, 0x11004C00U, A64_INSN_NOP, A64_INSN_RET };
+        uint64_t t_pc = 0x0000005500010000ULL;
+        uint64_t near_slot = 0x0000005500100000ULL;
+        uint64_t far_new = 0x0000007F90001000ULL;
+
+        CHECK(spawnisk_a64_plan_guarded_hook(t_pc, cmodx_prol, true, near_slot, 4096U,
+                                             slot_token, enter_fn_pc, far_new, exit_tramp_pc,
+                                             &plan) == 0);
+        CHECK(plan.use_atomic_near && plan.patch_off_insns == 1U && plan.patch_insns == 2U);
+        CHECK(plan.guarded_entry_pc == near_slot + SPAWNISK_A64_GUARDED_THUNK_OFFSET);
+        CHECK(spawnisk_a64_decode_pc_rel_target(plan.atomic_b_insn, t_pc + 4ULL, &decoded));
+        CHECK(decoded == plan.guarded_entry_pc && decoded != far_new);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 4U) == far_new);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 6U) == exit_tramp_pc);
+
+        /* 3b: 2-insn STW near (PACIBSP + STP) -> detour[1] branches to guarded_entry_pc, NOT new_func */
+        uint32_t stw_near_prol[5] = { A64_INSN_PACIBSP, 0xA9BE7BFDU, 0x910003FDU, 0x11004C00U, A64_INSN_RET };
+        uint64_t near_new = 0x0000005500020000ULL;
+
+        CHECK(spawnisk_a64_plan_guarded_hook(t_pc, stw_near_prol, true, near_slot, 4096U,
+                                             slot_token, enter_fn_pc, near_new, exit_tramp_pc,
+                                             &plan) == 0);
+        CHECK(!plan.use_atomic_near && plan.patch_insns == SPAWNISK_A64_NEAR_DETOUR_INSNS);
+        CHECK(plan.detour[0] == A64_INSN_BTI_C);
+        CHECK(spawnisk_a64_decode_pc_rel_target(plan.detour[1], t_pc + 4ULL, &decoded));
+        CHECK(decoded == plan.guarded_entry_pc && decoded != near_new);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 4U) == near_new);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 6U) == exit_tramp_pc);
+
+        /* 3c: 5-insn STW far (BTI jc + ADRP + LDRlit + CBZ + ADD, >128MiB slot) -> literal == guarded_entry_pc */
+        uint32_t stw_far_prol[5] = {
+            A64_INSN_BTI_JC,
+            0x90000028U, /* ADRP X8, +4 pages */
+            0x58000401U, /* LDR X1, +0x80 */
+            0xB4000200U, /* CBZ X0, +0x40 */
+            0x11004C00U, /* ADD W0, W0, #19 */
+        };
+        uint64_t far_slot = 0x0000007F91000000ULL;
+
+        CHECK(spawnisk_a64_plan_guarded_hook(t_pc, stw_far_prol, true, far_slot, 4096U,
+                                             slot_token, enter_fn_pc, far_new, exit_tramp_pc,
+                                             &plan) == 0);
+        CHECK(!plan.use_atomic_near && plan.patch_insns == SPAWNISK_A64_FAR_DETOUR_INSNS);
+        CHECK(plan.detour[0] == A64_INSN_BTI_JC);
+        CHECK(plan.detour[1] == A64_INSN_LDR_X16_8 && plan.detour[2] == A64_INSN_BR_X16);
+        decoded = read_u64_from_words(plan.detour, 3U);
+        CHECK(decoded == plan.guarded_entry_pc && decoded != far_new);
+        CHECK(plan.orig_tramp[0] == A64_INSN_BTI_JC);
+        CHECK(plan.guarded_thunk[0] == A64_INSN_BTI_JC);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 4U) == far_new);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 6U) == exit_tramp_pc);
+        CHECK(read_u64_from_words(plan.guarded_thunk, SPAWNISK_A64_GUARDED_POOL_WORD_INDEX + 8U) == far_slot);
+    }
+
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+static intptr_t shadow_lr_mixed_dispatch_cb(void *tramp_addr, size_t tramp_bytes, void *call_ctx)
+{
+    uint32_t *obs = (uint32_t *)call_ctx;
+    (void)tramp_addr;
+    (void)tramp_bytes;
+    if (obs)
+        *obs = spawnisk_bridge_inflight_count();
+    return 0x5A5A;
+}
+
+static int shadow_lr_fail_restore_ebusy_cb(void *target_addr, void *tramp_addr, size_t tramp_bytes)
+{
+    (void)target_addr;
+    (void)tramp_addr;
+    (void)tramp_bytes;
+    return -EBUSY;
+}
+
+struct shadow_lr_mt_arg {
+    uint64_t slot_token;
+    uint32_t tid_tag;
+    uint32_t mismatches;
+};
+
+static void *shadow_lr_mt_worker(void *arg)
+{
+    struct shadow_lr_mt_arg *a = (struct shadow_lr_mt_arg *)arg;
+    const uint32_t depth = 16U;
+
+    for (uint32_t round = 0U; round < 32U; round++) {
+        for (uint32_t d = 0U; d < depth; d++) {
+            uintptr_t lr = (uintptr_t)(0x0000007F00000000ULL |
+                                       ((uint64_t)a->tid_tag << 20) |
+                                       ((uint64_t)round << 10) |
+                                       ((uint64_t)(d + 1U) << 2));
+            if (spawnisk_bridge_trampoline_enter(a->slot_token, lr) != 0)
+                a->mismatches++;
+        }
+        for (uint32_t d = depth; d > 0U; d--) {
+            uintptr_t want = (uintptr_t)(0x0000007F00000000ULL |
+                                         ((uint64_t)a->tid_tag << 20) |
+                                         ((uint64_t)round << 10) |
+                                         ((uint64_t)d << 2));
+            uintptr_t got = spawnisk_bridge_trampoline_exit_pop_lr();
+            if (got != want)
+                a->mismatches++;
+        }
+    }
+    return NULL;
+}
+
+static void test_wave2a3_shadow_lr_lifo_nest_overflow_and_mixed_dispatch(void)
+{
+    int fd_before = count_open_fds();
+    uint64_t synth_target = 0x12345678ULL;
+    void *synth_tramp = NULL;
+    uint64_t slot_token = 0ULL;
+    intptr_t dispatch_ret = 0;
+    uint32_t observed_during_dispatch = 0U;
+
+    CHECK(spawnisk_bridge_inflight_count() == 0U);
+    CHECK(!spawnisk_bridge_is_closing());
+
+    /* 1. Invalid token & zero-LR fail-closed validation */
+    CHECK(spawnisk_bridge_trampoline_enter(0ULL, (uintptr_t)0x7F80001000ULL) == -EINVAL);
+    CHECK(spawnisk_bridge_trampoline_enter((1ULL << 32) | 99ULL, (uintptr_t)0x7F80001000ULL) == -EINVAL);
+    CHECK(spawnisk_bridge_trampoline_enter((1ULL << 32) | 0ULL, 0U) == -EINVAL);
+    CHECK(spawnisk_bridge_trampoline_enter((999ULL << 32) | 0ULL, (uintptr_t)0x7F80001000ULL) == -ENOENT);
+    CHECK(spawnisk_bridge_trampoline_exit_pop_lr() == 0U);
+    CHECK(spawnisk_bridge_inflight_count() == 0U);
+
+    /* 2. Install synthetic slot & retrieve live generation-tagged token */
+    CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)&synth_target,
+                                                      (void *)(uintptr_t)shadow_lr_mixed_dispatch_cb,
+                                                      4096U, &synth_tramp) == 0);
+    CHECK(synth_tramp != NULL);
+    CHECK(spawnisk_bridge_test_get_slot_token((void *)&synth_target, &slot_token) == 0);
+    CHECK(slot_token != 0ULL);
+
+    /* 3. Nested push up to SPAWNISK_BRIDGE_MAX_NEST_DEPTH (64), overflow on 65th (-EOVERFLOW),
+     * mixed spawnisk_bridge_dispatch while full, and exact reverse LIFO pop */
+    for (uint32_t d = 0U; d < SPAWNISK_BRIDGE_MAX_NEST_DEPTH; d++) {
+        uintptr_t lr = (uintptr_t)(0x0000007F91000000ULL + ((uint64_t)(d + 1U) << 8));
+        CHECK(spawnisk_bridge_trampoline_enter(slot_token, lr) == 0);
+        CHECK(spawnisk_bridge_inflight_count() == d + 1U);
+    }
+    /* 65th nested push MUST fail closed with -EOVERFLOW without altering inflight count or stack */
+    CHECK(spawnisk_bridge_trampoline_enter(slot_token, (uintptr_t)0x0000007F99999990ULL) == -EOVERFLOW);
+    CHECK(spawnisk_bridge_inflight_count() == SPAWNISK_BRIDGE_MAX_NEST_DEPTH);
+
+    /* Interleaved production dispatch on the same thread must not corrupt Shadow-LR stack */
+    CHECK(spawnisk_bridge_dispatch((void *)&synth_target, &observed_during_dispatch, &dispatch_ret) == 0);
+    CHECK(dispatch_ret == 0x5A5A);
+    CHECK(observed_during_dispatch == SPAWNISK_BRIDGE_MAX_NEST_DEPTH + 1U);
+    CHECK(spawnisk_bridge_inflight_count() == SPAWNISK_BRIDGE_MAX_NEST_DEPTH);
+
+    /* Self-drain deadlock check while Shadow-LR entries are live */
+    CHECK(spawnisk_bridge_wait_inflight_drain(10U) == -EDEADLK);
+
+    /* Exact LIFO unwind 64 -> 0 */
+    for (uint32_t d = SPAWNISK_BRIDGE_MAX_NEST_DEPTH; d > 0U; d--) {
+        uintptr_t want = (uintptr_t)(0x0000007F91000000ULL + ((uint64_t)d << 8));
+        uintptr_t got = spawnisk_bridge_trampoline_exit_pop_lr();
+        CHECK(got == want);
+        CHECK(spawnisk_bridge_inflight_count() == d - 1U);
+    }
+    /* Extra pop on empty stack returns 0U cleanly */
+    CHECK(spawnisk_bridge_trampoline_exit_pop_lr() == 0U);
+    CHECK(spawnisk_bridge_inflight_count() == 0U);
+
+    /* 4. Multi-threaded Shadow-LR isolation stress (4 threads x 32 rounds x depth 16, TSan clean) */
+    {
+        pthread_t thrs[4];
+        struct shadow_lr_mt_arg args[4];
+        for (uint32_t t = 0U; t < 4U; t++) {
+            args[t].slot_token = slot_token;
+            args[t].tid_tag = t + 1U;
+            args[t].mismatches = 0U;
+            CHECK(pthread_create(&thrs[t], NULL, shadow_lr_mt_worker, &args[t]) == 0);
+        }
+        for (uint32_t t = 0U; t < 4U; t++) {
+            CHECK(pthread_join(thrs[t], NULL) == 0);
+            CHECK(args[t].mismatches == 0U);
+        }
+        CHECK(spawnisk_bridge_inflight_count() == 0U);
+    }
+
+    /* 5. Closing-state rejection (-ESHUTDOWN) and post-unhook stale token rejection (-ENOENT) */
+    spawnisk_bridge_test_set_restore_hook(shadow_lr_fail_restore_ebusy_cb);
+    CHECK(spawnisk_bridge_unhook_prepare_all_checked() == -EBUSY);
+    CHECK(spawnisk_bridge_is_closing());
+    CHECK(spawnisk_bridge_trampoline_enter(slot_token, (uintptr_t)0x0000007F80002000ULL) == -ESHUTDOWN);
+    CHECK(spawnisk_bridge_inflight_count() == 0U);
+
+    spawnisk_bridge_test_set_restore_hook(NULL);
+    CHECK(spawnisk_bridge_unhook_all_checked() == 0);
+    CHECK(!spawnisk_bridge_is_closing());
+    CHECK(spawnisk_bridge_active_count() == 0U);
+    CHECK(spawnisk_bridge_trampoline_enter(slot_token, (uintptr_t)0x0000007F80002000ULL) == -ENOENT);
+    CHECK(spawnisk_bridge_inflight_count() == 0U);
+
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+struct w3c_audit_cons_ctx {
+    pthread_mutex_t consumer_mu;
+    pthread_mutex_t ring_mu;
+    struct unisu_audit_ring ring;
+    uint32_t delivered_counts[48];
+    uint32_t fault_injected;
+    uint32_t total_delivered;
+    uint32_t duplicate_errors;
+    uint32_t unexpected_errors;
+};
+
+static int w3c_audit_pop_confirm(struct w3c_audit_cons_ctx *ctx,
+                                 struct unisu_audit_record *out,
+                                 bool fail_copy)
+{
+    struct unisu_audit_record rec;
+    __u64 seq = 0ULL;
+    int rc;
+
+    pthread_mutex_lock(&ctx->consumer_mu);
+    pthread_mutex_lock(&ctx->ring_mu);
+    rc = unisu_audit_peek_locked(&ctx->ring, &rec, &seq);
+    pthread_mutex_unlock(&ctx->ring_mu);
+    if (rc != 0) {
+        pthread_mutex_unlock(&ctx->consumer_mu);
+        return rc;
+    }
+
+    /* Simulated lock-free copy_to_user outside ring_mu */
+    if (fail_copy) {
+        pthread_mutex_unlock(&ctx->consumer_mu);
+        return -EFAULT;
+    }
+    *out = rec;
+
+    pthread_mutex_lock(&ctx->ring_mu);
+    (void)unisu_audit_commit_pop_locked(&ctx->ring, seq);
+    pthread_mutex_unlock(&ctx->ring_mu);
+    pthread_mutex_unlock(&ctx->consumer_mu);
+    return 0;
+}
+
+static void *w3c_audit_consumer_worker(void *arg)
+{
+    struct w3c_audit_cons_ctx *ctx = (struct w3c_audit_cons_ctx *)arg;
+    struct unisu_audit_record rec;
+
+    for (unsigned step = 0U; step < 64U; step++) {
+        bool inject_fault = ((step % 5U) == 0U);
+        int rc = w3c_audit_pop_confirm(ctx, &rec, inject_fault);
+        if (rc == -EFAULT) {
+            __atomic_fetch_add(&ctx->fault_injected, 1U, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (rc == -ENOENT)
+            break;
+        if (rc != 0 || rec.caller_pid < 5000U || rec.caller_pid >= 5048U) {
+            __atomic_fetch_add(&ctx->unexpected_errors, 1U, __ATOMIC_RELAXED);
+            continue;
+        }
+        {
+            uint32_t idx = rec.caller_pid - 5000U;
+            uint32_t prev = __atomic_fetch_add(&ctx->delivered_counts[idx], 1U, __ATOMIC_ACQ_REL);
+            if (prev != 0U)
+                __atomic_fetch_add(&ctx->duplicate_errors, 1U, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&ctx->total_delivered, 1U, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static void test_wave3c_p1_01_02_03_audit_confirm_and_uapi_contracts(void)
+{
+    int fd_before = count_open_fds();
+    struct unisu_audit_ring ring;
+    struct unisu_audit_record rec, out;
+    __u64 seq1 = 0ULL, seq2 = 0ULL;
+
+    /* P1-01/03 static contract checks */
+    CHECK(UNISU_MAX_PROFILES == 1024U);
+    CHECK(unisu_ioctl_required_roles(UNISU_IOC_DETACH_SELF_MOUNTS) ==
+          (UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON));
+
+    /* P1-02a: Peek -> simulated copy_to_user -EFAULT preserves entry with zero loss */
+    memset(&ring, 0, sizeof(ring));
+    CHECK(unisu_audit_peek_locked(&ring, &out, &seq1) == -ENOENT);
+    CHECK(unisu_audit_commit_pop_locked(&ring, 0ULL) == -ENOENT);
+    CHECK(unisu_audit_peek_locked(NULL, &out, &seq1) == -EINVAL);
+    CHECK(unisu_audit_commit_pop_locked(NULL, 0ULL) == -EINVAL);
+
+    for (__u32 i = 0U; i < 3U; i++) {
+        memset(&rec, 0, sizeof(rec));
+        rec.caller_pid = 2000U + i;
+        rec.boottime_ns = (__u64)(i + 1U) * 100ULL;
+        unisu_audit_push_locked(&ring, &rec);
+    }
+    CHECK(ring.count == 3U);
+
+    /* Peek without commit (models copy_to_user -EFAULT): entry 2000 MUST remain at head */
+    CHECK(unisu_audit_peek_locked(&ring, &out, &seq1) == 0);
+    CHECK(out.caller_pid == 2000U && seq1 == 0ULL && ring.count == 3U);
+    CHECK(unisu_audit_peek_locked(&ring, &out, &seq2) == 0);
+    CHECK(out.caller_pid == 2000U && seq2 == seq1 && ring.count == 3U);
+
+    /* Commit succeeds and advances head_seq; duplicate commit with stale seq fails -ESTALE without dropping 2001 */
+    CHECK(unisu_audit_commit_pop_locked(&ring, seq1) == 0);
+    CHECK(ring.count == 2U && ring.head_seq == 1ULL);
+    CHECK(unisu_audit_commit_pop_locked(&ring, seq1) == -ESTALE);
+    CHECK(ring.count == 2U);
+
+    /* P1-02b: Wraparound during lock-free copy_to_user evicts peeked entry -> commit returns -ESTALE without dropping newer head */
+    CHECK(unisu_audit_peek_locked(&ring, &out, &seq2) == 0 && out.caller_pid == 2001U && seq2 == 1ULL);
+    for (__u32 i = 0U; i < UNISU_AUDIT_RING_CAP + 4U; i++) {
+        memset(&rec, 0, sizeof(rec));
+        rec.caller_pid = 9000U + i;
+        unisu_audit_push_locked(&ring, &rec);
+    }
+    CHECK(ring.count == UNISU_AUDIT_RING_CAP);
+    CHECK(unisu_audit_commit_pop_locked(&ring, seq2) == -ESTALE);
+    CHECK(ring.count == UNISU_AUDIT_RING_CAP);
+    CHECK(unisu_audit_pop_locked(&ring, &out) == 0);
+    CHECK(out.caller_pid == 9004U);
+
+    /* P1-02c: 4 concurrent serialized consumers with injected -EFAULT deliver all 48 records exactly once */
+    {
+        struct w3c_audit_cons_ctx ctx;
+        pthread_t thrs[4];
+
+        memset(&ctx, 0, sizeof(ctx));
+        CHECK(pthread_mutex_init(&ctx.consumer_mu, NULL) == 0);
+        CHECK(pthread_mutex_init(&ctx.ring_mu, NULL) == 0);
+        for (__u32 i = 0U; i < 48U; i++) {
+            memset(&rec, 0, sizeof(rec));
+            rec.caller_pid = 5000U + i;
+            unisu_audit_push_locked(&ctx.ring, &rec);
+        }
+        for (int t = 0; t < 4; t++)
+            CHECK(pthread_create(&thrs[t], NULL, w3c_audit_consumer_worker, &ctx) == 0);
+        for (int t = 0; t < 4; t++)
+            CHECK(pthread_join(thrs[t], NULL) == 0);
+
+        CHECK(ctx.fault_injected > 0U);
+        CHECK(ctx.duplicate_errors == 0U);
+        CHECK(ctx.unexpected_errors == 0U);
+        CHECK(ctx.total_delivered == 48U);
+        CHECK(ctx.ring.count == 0U);
+        for (uint32_t i = 0U; i < 48U; i++)
+            CHECK(ctx.delivered_counts[i] == 1U);
+        pthread_mutex_destroy(&ctx.ring_mu);
+        pthread_mutex_destroy(&ctx.consumer_mu);
+    }
+
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+struct w3c_param_mw_arg {
+    void *ws;
+    size_t sz;
+    uint32_t tid;
+    uint32_t iters;
+    uint32_t errors;
+};
+
+static void *w3c_param_multi_writer_fn(void *arg)
+{
+    struct w3c_param_mw_arg *a = (struct w3c_param_mw_arg *)arg;
+    char key[64];
+    char val[256];
+
+    for (uint32_t i = 0U; i < a->iters; i++) {
+        snprintf(key, sizeof(key), "w3c.t%u.k%u", a->tid, i % 8U);
+        if ((i & 1U) == 0U) {
+            snprintf(val, sizeof(val), "short_%u_%u", a->tid, i);
+        } else {
+            memset(val, 'A' + (int)(a->tid % 26U), 140U);
+            snprintf(val + 140U, sizeof(val) - 140U, "_%u_%u", a->tid, i);
+        }
+        if (unisu_param_ws_set(a->ws, a->sz, key, val, true) != 0)
+            __atomic_fetch_add(&a->errors, 1U, __ATOMIC_RELAXED);
+        if (unisu_param_ws_set(a->ws, a->sz, "w3c.shared.hot", val, true) != 0)
+            __atomic_fetch_add(&a->errors, 1U, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
+struct w3c_key_race_arg {
+    const char *key_path;
+    uint8_t key[UNISU_HMAC_KEY_BYTES];
+    int rc;
+};
+
+static void *w3c_key_race_worker(void *arg)
+{
+    struct w3c_key_race_arg *a = (struct w3c_key_race_arg *)arg;
+    a->rc = unisu_cfg_load_or_create_key(a->key_path, true, a->key);
+    return NULL;
+}
+
+struct w3c_prof_rmw_arg {
+    const char *prof_path;
+    const char *key_path;
+    uint32_t base_uid;
+    uint32_t count;
+    int err;
+};
+
+static void *w3c_prof_rmw_worker(void *arg)
+{
+    struct w3c_prof_rmw_arg *a = (struct w3c_prof_rmw_arg *)arg;
+    for (uint32_t i = 0U; i < a->count; i++) {
+        struct unisu_app_profile p;
+        memset(&p, 0, sizeof(p));
+        p.version = UNISU_ABI_VERSION;
+        p.app_uid = a->base_uid + i;
+        p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+        p.capabilities = UNISU_CAP_FULL_SET;
+        snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.p%u", p.app_uid);
+        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        int rc = unisu_profiles_conf_upsert_atomic(a->prof_path, a->key_path, &p);
+        if (rc != 0 && a->err == 0)
+            a->err = rc;
+    }
+    return NULL;
+}
+
+static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
+{
+    int fd_before = count_open_fds();
+    const char *env_tmp = getenv("TMPDIR");
+    char cwd_buf[256];
+    const char *base_d = (env_tmp && env_tmp[0] == '/') ? env_tmp : getcwd(cwd_buf, sizeof(cwd_buf));
+    char dir_p[300];
+    char ws_p[340];
+    char key_p[340];
+    char key_corrupt_p[340];
+    char key_sym_p[340];
+    char key_noacc_p[340];
+    char prof_p[340];
+    char prof_lock_p[360];
+
+    CHECK(base_d != NULL);
+    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/unisu_w3c_p0406_%d", base_d, (int)getpid()) < (int)sizeof(dir_p));
+    CHECK(mkdir(dir_p, 0700) == 0 || errno == EEXIST);
+    CHECK(snprintf(ws_p, sizeof(ws_p), "%s/param_shared.ws", dir_p) < (int)sizeof(ws_p));
+    CHECK(snprintf(key_p, sizeof(key_p), "%s/race.key", dir_p) < (int)sizeof(key_p));
+    CHECK(snprintf(key_corrupt_p, sizeof(key_corrupt_p), "%s/corrupt.key", dir_p) < (int)sizeof(key_corrupt_p));
+    CHECK(snprintf(key_sym_p, sizeof(key_sym_p), "%s/sym.key", dir_p) < (int)sizeof(key_sym_p));
+    CHECK(snprintf(key_noacc_p, sizeof(key_noacc_p), "%s/noacc.key", dir_p) < (int)sizeof(key_noacc_p));
+    CHECK(snprintf(prof_p, sizeof(prof_p), "%s/profiles.conf", dir_p) < (int)sizeof(prof_p));
+    CHECK(snprintf(prof_lock_p, sizeof(prof_lock_p), "%s.lock", prof_p) < (int)sizeof(prof_lock_p));
+
+    /* P1-04a: Multi-thread region-locked param mutations produce exact commit_id with zero lost updates */
+    {
+        uint32_t sz = 524288U;
+        void *ws = calloc(1U, sz);
+        struct unisu_ohos_trie_hdr *hdr;
+        pthread_t thrs[4];
+        struct w3c_param_mw_arg args[4];
+        char vbuf[256];
+
+        CHECK(ws != NULL);
+        CHECK(unisu_param_ws_init(ws, sz) == 0);
+        hdr = (struct unisu_ohos_trie_hdr *)ws;
+        for (uint32_t t = 0U; t < 4U; t++) {
+            args[t].ws = ws;
+            args[t].sz = sz;
+            args[t].tid = t;
+            args[t].iters = 20U;
+            args[t].errors = 0U;
+            CHECK(pthread_create(&thrs[t], NULL, w3c_param_multi_writer_fn, &args[t]) == 0);
+        }
+        for (uint32_t t = 0U; t < 4U; t++) {
+            CHECK(pthread_join(thrs[t], NULL) == 0);
+            CHECK(args[t].errors == 0U);
+        }
+        /* 4 threads * 20 iters * 2 sets = 160 commits; lock bit must be clear */
+        CHECK((((uint64_t)hdr->commit_id) & UNISU_PARAM_HDR_WRITER_LOCK) == 0ULL);
+        CHECK(unisu_param_ws_commit_id(ws) == 160ULL);
+        CHECK(unisu_param_ws_get(ws, sz, "w3c.shared.hot", vbuf, sizeof(vbuf)) == 0);
+        free(ws);
+    }
+
+    /* P1-04b: Cross-process MAP_SHARED param mutation serialized via region atomic lock */
+    {
+        uint32_t sz = 131072U;
+        int fd = open(ws_p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        void *mem;
+        pid_t pid;
+        int st = 0;
+
+        CHECK(fd >= 0);
+        CHECK(ftruncate(fd, (off_t)sz) == 0);
+        mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        CHECK(mem != MAP_FAILED);
+        CHECK(unisu_param_ws_init(mem, sz) == 0);
+
+        pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            for (int i = 0; i < 40; i++) {
+                char k[32], v[160];
+                snprintf(k, sizeof(k), "proc.child.k%d", i % 4);
+                memset(v, 'C', 110U);
+                snprintf(v + 110U, sizeof(v) - 110U, "_%d", i);
+                if (unisu_param_ws_set(mem, sz, k, v, true) != 0)
+                    _exit(2);
+            }
+            _exit(0);
+        }
+        for (int i = 0; i < 40; i++) {
+            char k[32], v[160];
+            snprintf(k, sizeof(k), "proc.parent.k%d", i % 4);
+            memset(v, 'P', 110U);
+            snprintf(v + 110U, sizeof(v) - 110U, "_%d", i);
+            CHECK(unisu_param_ws_set(mem, sz, k, v, true) == 0);
+        }
+        CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(unisu_param_ws_commit_id(mem) == 80ULL);
+        (void)munmap(mem, sz);
+        (void)unlink(ws_p);
+    }
+
+    /* P1-05a: Concurrent first-time key creation via RENAME_NOREPLACE / EEXIST converges on 1 identical key */
+    {
+        pthread_t thrs[8];
+        struct w3c_key_race_arg args[8];
+
+        (void)unlink(key_p);
+        for (int t = 0; t < 8; t++) {
+            args[t].key_path = key_p;
+            memset(args[t].key, 0, sizeof(args[t].key));
+            args[t].rc = -999;
+            CHECK(pthread_create(&thrs[t], NULL, w3c_key_race_worker, &args[t]) == 0);
+        }
+        for (int t = 0; t < 8; t++) {
+            CHECK(pthread_join(thrs[t], NULL) == 0);
+            CHECK(args[t].rc == 0);
+            CHECK(memcmp(args[t].key, args[0].key, UNISU_HMAC_KEY_BYTES) == 0);
+        }
+    }
+
+    /* P1-05b: Existing corrupt/symlink/unreadable key MUST NOT be overwritten when create_if_missing=true */
+    {
+        uint8_t kbuf[UNISU_HMAC_KEY_BYTES];
+        struct stat st;
+        int cfd = open(key_corrupt_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        CHECK(cfd >= 0);
+        CHECK(write(cfd, "SHORT_BAD", 9U) == 9);
+        close(cfd);
+
+        CHECK(unisu_cfg_load_or_create_key(key_corrupt_p, true, kbuf) == -EIO);
+        CHECK(lstat(key_corrupt_p, &st) == 0 && st.st_size == 9);
+
+        (void)unlink(key_sym_p);
+        CHECK(symlink(key_p, key_sym_p) == 0);
+        CHECK(unisu_cfg_load_or_create_key(key_sym_p, true, kbuf) == -ELOOP);
+        CHECK(lstat(key_sym_p, &st) == 0 && S_ISLNK(st.st_mode));
+
+        if (geteuid() != 0) {
+            int nfd = open(key_noacc_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            CHECK(nfd >= 0);
+            CHECK(write(nfd, "0123456789abcdef0123456789abcdef", 32U) == 32);
+            close(nfd);
+            CHECK(chmod(key_noacc_p, 0000) == 0);
+            CHECK(unisu_cfg_load_or_create_key(key_noacc_p, true, kbuf) == -EACCES);
+            CHECK(lstat(key_noacc_p, &st) == 0 && (st.st_mode & 0777) == 0000);
+            CHECK(chmod(key_noacc_p, 0600) == 0);
+        }
+    }
+
+    /* P1-06a: Capacity parity (1024 == UNISU_MAX_PROFILES) + >128 profile roundtrip */
+    CHECK(UNISU_MAX_PERSIST_PROFS == UNISU_MAX_PROFILES && UNISU_MAX_PERSIST_PROFS == 1024U);
+    {
+        struct unisu_app_profile *big = calloc(200U, sizeof(*big));
+        struct unisu_app_profile *got = calloc(200U, sizeof(*got));
+        uint32_t out_n = 0U;
+
+        CHECK(big != NULL && got != NULL);
+        for (uint32_t i = 0U; i < 200U; i++) {
+            big[i].version = UNISU_ABI_VERSION;
+            big[i].app_uid = 30000U + i;
+            big[i].flags = UNISU_PROF_FLAG_ALLOW_SU;
+            big[i].capabilities = UNISU_CAP_FULL_SET;
+            snprintf(big[i].bundle_name, sizeof(big[i].bundle_name), "com.uniohos.cap%u", i);
+            snprintf(big[i].selinux_domain, sizeof(big[i].selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        }
+        CHECK(unisu_profiles_conf_save(prof_p, key_p, big, 200U) == 0);
+        CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 200U, &out_n) == 0);
+        CHECK(out_n == 200U && got[199].app_uid == 30199U);
+        free(big);
+        free(got);
+    }
+
+    /* P1-06b: Corrupt/tampered profiles.conf MUST fail closed on upsert & delete (never wipe/overwrite) */
+    {
+        struct unisu_app_profile p;
+        struct stat st_before, st_after;
+        int pfd;
+        uint8_t b = 0U;
+
+        memset(&p, 0, sizeof(p));
+        p.version = UNISU_ABI_VERSION;
+        p.app_uid = 40001U;
+        p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+        snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.intact");
+        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+
+        (void)unlink(prof_p);
+        CHECK(unisu_profiles_conf_upsert_atomic(prof_p, key_p, &p) == 0);
+
+        /* Flip 1 byte in profiles.conf to simulate tampering/corruption */
+        pfd = open(prof_p, O_RDWR | O_CLOEXEC);
+        CHECK(pfd >= 0 && pread(pfd, &b, 1U, 52) == 1);
+        b ^= 0x40U;
+        CHECK(pwrite(pfd, &b, 1U, 52) == 1);
+        close(pfd);
+        CHECK(lstat(prof_p, &st_before) == 0);
+
+        p.app_uid = 40002U;
+        CHECK(unisu_profiles_conf_upsert_atomic(prof_p, key_p, &p) == -EBADMSG);
+        CHECK(unisu_profiles_conf_delete_atomic(prof_p, key_p, 40001U) == -EBADMSG);
+        CHECK(lstat(prof_p, &st_after) == 0 && st_after.st_ino == st_before.st_ino &&
+              st_after.st_size == st_before.st_size);
+    }
+
+    /* P1-06c: Concurrent serialized RMW transactions lose zero profiles across 4 threads x 10 profiles */
+    {
+        pthread_t thrs[4];
+        struct w3c_prof_rmw_arg args[4];
+        struct unisu_app_profile *got = calloc(64U, sizeof(*got));
+        uint32_t out_n = 0U;
+
+        CHECK(got != NULL);
+        (void)unlink(prof_p);
+        for (uint32_t t = 0U; t < 4U; t++) {
+            args[t].prof_path = prof_p;
+            args[t].key_path = key_p;
+            args[t].base_uid = 50000U + t * 100U;
+            args[t].count = 10U;
+            args[t].err = 0;
+            CHECK(pthread_create(&thrs[t], NULL, w3c_prof_rmw_worker, &args[t]) == 0);
+        }
+        for (uint32_t t = 0U; t < 4U; t++) {
+            CHECK(pthread_join(thrs[t], NULL) == 0);
+            CHECK(args[t].err == 0);
+        }
+        CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 64U, &out_n) == 0);
+        CHECK(out_n == 40U);
+        CHECK(unisu_profiles_conf_delete_atomic(prof_p, key_p, 50000U) == 0);
+        CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 64U, &out_n) == 0);
+        CHECK(out_n == 39U);
+        free(got);
+    }
+
+    (void)unlink(prof_lock_p);
+    (void)unlink(prof_p);
+    (void)unlink(key_noacc_p);
+    (void)unlink(key_sym_p);
+    (void)unlink(key_corrupt_p);
+    (void)unlink(key_p);
+    (void)rmdir(dir_p);
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+static int w3c_send_raw_with_fds(int sock_fd, const void *buf, size_t len,
+                                 const int *fds, size_t nfds)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    union {
+        struct cmsghdr align;
+        char buf[CMSG_SPACE(sizeof(int) * 8)];
+    } cmsg_u;
+    ssize_t n;
+
+    memset(&msg, 0, sizeof(msg));
+    memset(&cmsg_u, 0, sizeof(cmsg_u));
+    iov.iov_base = (void *)buf;
+    iov.iov_len = len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (nfds > 0U) {
+        struct cmsghdr *cmsg;
+        msg.msg_control = cmsg_u.buf;
+        msg.msg_controllen = CMSG_SPACE(sizeof(int) * nfds);
+        cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
+        memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * nfds);
+    }
+    n = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
+    return (n == (ssize_t)len) ? 0 : -EIO;
+}
+
+static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
+{
+    int fd_before = count_open_fds();
+
+    /* P1-07a: unisu_copy_cstr_exact rejects oversized strings with -ENAMETOOLONG (no silent truncation) */
+    {
+        char small[8];
+        CHECK(unisu_copy_cstr_exact(small, sizeof(small), "1234567") == 0);
+        CHECK(strcmp(small, "1234567") == 0);
+        CHECK(unisu_copy_cstr_exact(small, sizeof(small), "12345678") == -ENAMETOOLONG);
+        CHECK(unisu_copy_cstr_exact(small, sizeof(small), "1234567890") == -ENAMETOOLONG);
+    }
+
+    /* P1-07b: Fragmented stream delivery + 3 SCM_RIGHTS FDs roundtrips cleanly with zero FD leaks */
+    {
+        int sp[2] = { -1, -1 };
+        int p1[2] = { -1, -1 }, p2[2] = { -1, -1 };
+        int send_fds[3];
+        int rx_fds[3] = { -1, -1, -1 };
+        struct unisu_wire_req tx, rx;
+        const uint8_t *raw;
+        size_t off;
+        char probe = 0;
+
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+        CHECK(pipe2(p1, O_CLOEXEC) == 0);
+        CHECK(pipe2(p2, O_CLOEXEC) == 0);
+        send_fds[0] = p1[0];
+        send_fds[1] = p2[1];
+        send_fds[2] = p2[1];
+
+        memset(&tx, 0, sizeof(tx));
+        tx.magic = UNISU_WIRE_MAGIC;
+        tx.is_hdc_daemon = 0U;
+        tx.has_cmd = 1U;
+        CHECK(unisu_copy_cstr_exact(tx.cwd, sizeof(tx.cwd), "/data/local/tmp") == 0);
+        CHECK(unisu_copy_cstr_exact(tx.cmd, sizeof(tx.cmd), "id && echo ok") == 0);
+
+        raw = (const uint8_t *)&tx;
+        CHECK(w3c_send_raw_with_fds(sp[0], raw, 13U, send_fds, 3U) == 0);
+        off = 13U;
+        while (off < sizeof(tx)) {
+            size_t chunk = (sizeof(tx) - off > 17U) ? 17U : (sizeof(tx) - off);
+            CHECK(unisu_wire_send_all(sp[0], raw + off, chunk) == 0);
+            off += chunk;
+        }
+        CHECK(unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds) == 0);
+        CHECK(rx.magic == UNISU_WIRE_MAGIC && rx.has_cmd == 1U);
+        CHECK(strcmp(rx.cwd, "/data/local/tmp") == 0);
+        CHECK(strcmp(rx.cmd, "id && echo ok") == 0);
+        CHECK(write(rx_fds[1], "Z", 1U) == 1 && read(p2[0], &probe, 1U) == 1 && probe == 'Z');
+
+        /* Full helper roundtrip on response frame + short-EOF failure check */
+        {
+            struct unisu_wire_resp resp_tx = { UNISU_WIRE_MAGIC, 0, 42 };
+            struct unisu_wire_resp resp_rx;
+            CHECK(unisu_wire_send_all(sp[1], &resp_tx, 5U) == 0);
+            CHECK(unisu_wire_send_all(sp[1], (const uint8_t *)&resp_tx + 5U, sizeof(resp_tx) - 5U) == 0);
+            CHECK(unisu_wire_recv_all(sp[0], &resp_rx, sizeof(resp_rx)) == 0);
+            CHECK(resp_rx.magic == UNISU_WIRE_MAGIC && resp_rx.exit_code == 42);
+        }
+
+        close(rx_fds[0]);
+        close(rx_fds[1]);
+        close(rx_fds[2]);
+        close(p1[0]);
+        close(p1[1]);
+        close(p2[0]);
+        close(p2[1]);
+        close(sp[0]);
+        close(sp[1]);
+        CHECK(count_open_fds() == fd_before);
+    }
+
+    /* P1-07c/d: Short EOF, bad magic, non-NUL strings, relative cwd, extra/missing FDs all fail closed & close FDs */
+    {
+        int cases;
+        for (cases = 0; cases < 6; cases++) {
+            int sp[2] = { -1, -1 };
+            int p[2] = { -1, -1 };
+            int fds4[4];
+            int rx_fds[3] = { -1, -1, -1 };
+            struct unisu_wire_req tx, rx;
+            int rc;
+
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+            CHECK(pipe2(p, O_CLOEXEC) == 0);
+            fds4[0] = p[0];
+            fds4[1] = p[1];
+            fds4[2] = p[1];
+            fds4[3] = p[0];
+
+            memset(&tx, 0, sizeof(tx));
+            tx.magic = UNISU_WIRE_MAGIC;
+            strcpy(tx.cwd, "/");
+            strcpy(tx.cmd, "id");
+
+            if (cases == 0) {
+                /* Short/EOF frame with 3 attached FDs */
+                CHECK(w3c_send_raw_with_fds(sp[0], &tx, 24U, fds4, 3U) == 0);
+                shutdown(sp[0], SHUT_WR);
+                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                CHECK(rc == -EIO);
+            } else if (cases == 1) {
+                /* Bad magic */
+                tx.magic = 0xDEADBEEFCAFEBABEULL;
+                CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 3U) == 0);
+                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                CHECK(rc == -EBADMSG);
+            } else if (cases == 2) {
+                /* Non-NUL terminated cmd */
+                memset(tx.cmd, 'A', sizeof(tx.cmd));
+                CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 3U) == 0);
+                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                CHECK(rc == -EINVAL);
+            } else if (cases == 3) {
+                /* Relative cwd rejected */
+                strcpy(tx.cwd, "relative/dir");
+                CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 3U) == 0);
+                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                CHECK(rc == -EINVAL);
+            } else if (cases == 4) {
+                /* Extra (4) SCM_RIGHTS FDs rejected and all closed */
+                CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 4U) == 0);
+                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                CHECK(rc == -EINVAL);
+            } else {
+                /* Missing FDs (only 2) rejected and closed */
+                CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 2U) == 0);
+                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                CHECK(rc == -EINVAL);
+            }
+            CHECK(rx_fds[0] == -1 && rx_fds[1] == -1 && rx_fds[2] == -1);
+            close(p[0]);
+            close(p[1]);
+            close(sp[0]);
+            close(sp[1]);
+            CHECK(count_open_fds() == fd_before);
+        }
+    }
+
+    /* P1-08: Self-pipe SIGCHLD reaper wakes idle poll() loop & reaps workers with zero lingering zombies */
+    {
+        struct unisu_sig_reaper reaper;
+        int srv_fd;
+        struct sockaddr_un addr;
+        socklen_t addr_len;
+        pid_t kids[4];
+        size_t total_reaped = 0U;
+        int rounds = 0;
+
+        srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        CHECK(srv_fd >= 0);
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        addr.sun_path[0] = '\0';
+        {
+            int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1U,
+                             "unisu_w3c_p108_%d", (int)getpid());
+            CHECK(n > 0);
+            addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + (size_t)n);
+        }
+        CHECK(bind(srv_fd, (struct sockaddr *)&addr, addr_len) == 0);
+        CHECK(listen(srv_fd, 8) == 0);
+        CHECK(unisu_reaper_init(&reaper) == 0);
+
+        for (int k = 0; k < 4; k++) {
+            pid_t pid = fork();
+            CHECK(pid >= 0);
+            if (pid == 0) {
+                unisu_reaper_after_fork_child(&reaper);
+                close(srv_fd);
+                if (k > 0)
+                    usleep((useconds_t)(k * 3000));
+                _exit(0);
+            }
+            kids[k] = pid;
+        }
+
+        /* Idle poll() with NO incoming client connections MUST wake via SIGCHLD self-pipe and reap all 4 */
+        while (total_reaped < 4U && rounds < 40) {
+            struct pollfd pfds[2];
+            int pr;
+
+            total_reaped += unisu_reaper_drain_and_reap(&reaper);
+            if (total_reaped >= 4U)
+                break;
+            pfds[0].fd = reaper.pipe_fds[0];
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = srv_fd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            pr = poll(pfds, 2, 1000);
+            if (pr < 0 && errno == EINTR) {
+                rounds++;
+                continue;
+            }
+            CHECK(pr > 0);
+            CHECK((pfds[0].revents & POLLIN) != 0);
+            total_reaped += unisu_reaper_drain_and_reap(&reaper);
+            rounds++;
+        }
+        CHECK(total_reaped == 4U);
+        for (int k = 0; k < 4; k++)
+            CHECK(kill(kids[k], 0) != 0 && errno == ESRCH);
+
+        /* SIGTERM wakes poll() immediately and flips stop flag */
+        CHECK(g_unisu_reaper_stop == 0);
+        CHECK(raise(SIGTERM) == 0);
+        {
+            struct pollfd pfd = { .fd = reaper.pipe_fds[0], .events = POLLIN, .revents = 0 };
+            CHECK(poll(&pfd, 1, 500) == 1 && (pfd.revents & POLLIN) != 0);
+            CHECK(g_unisu_reaper_stop == 1);
+        }
+
+        unisu_reaper_destroy(&reaper);
+        close(srv_fd);
+        g_unisu_reaper_stop = 0;
+    }
+
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+struct w3c_p2_mock_state {
+    int mount_calls;
+    int remount_calls;
+    int umount_calls;
+    int reg_add_calls;
+    int reg_del_calls;
+    int fail_on_reg_add_seq;
+    int fail_on_remount_seq;
+    char umount_log[16][512];
+    char reg_del_log[16][256];
+};
+
+static int w3c_p2_mock_mount(const char *src, const char *target, const char *fstype,
+                             unsigned long flags, const void *data, void *udata)
+{
+    struct w3c_p2_mock_state *st = (struct w3c_p2_mock_state *)udata;
+    (void)src;
+    (void)target;
+    (void)fstype;
+    (void)data;
+    if ((flags & MS_REMOUNT) != 0UL) {
+        st->remount_calls++;
+        if (st->fail_on_remount_seq > 0 && st->remount_calls == st->fail_on_remount_seq)
+            return -EROFS;
+        return 0;
+    }
+    st->mount_calls++;
+    return 0;
+}
+
+static int w3c_p2_mock_umount2(const char *target, int flags, void *udata)
+{
+    struct w3c_p2_mock_state *st = (struct w3c_p2_mock_state *)udata;
+    (void)flags;
+    if (st->umount_calls < 16)
+        snprintf(st->umount_log[st->umount_calls], sizeof(st->umount_log[0]), "%s", target);
+    st->umount_calls++;
+    return 0;
+}
+
+static int w3c_p2_mock_reg_mount(int ctl_fd, const char *logical_path, uint32_t kind,
+                                 bool add, void *udata)
+{
+    struct w3c_p2_mock_state *st = (struct w3c_p2_mock_state *)udata;
+    (void)ctl_fd;
+    (void)kind;
+    if (add) {
+        st->reg_add_calls++;
+        if (st->fail_on_reg_add_seq > 0 && st->reg_add_calls == st->fail_on_reg_add_seq)
+            return -EIO;
+        return 0;
+    }
+    if (st->reg_del_calls < 16)
+        snprintf(st->reg_del_log[st->reg_del_calls], sizeof(st->reg_del_log[0]), "%s", logical_path);
+    st->reg_del_calls++;
+    return 0;
+}
+
+struct w3c_stage_mock_state {
+    bool lock_held;
+    bool lock_held_during_ctl_reg;
+    bool umount_while_locked;
+    int flock_calls;
+    int flock_eintr_once;
+    int flock_fail_errno;
+    int mount_calls;
+    int umount_calls;
+    int umount0_errno;
+    int umount_detach_errno;
+    int ctl_reg_calls;
+    int ctl_reg_rc;
+    int count_mounts_calls;
+    int count_mounts_seq[4];
+    int count_mounts_len;
+    bool count_ro_erofs;
+    char count_dev[64];
+    char count_dev_seq[4][64];
+};
+
+static struct w3c_stage_mock_state g_w3c_stage_st;
+
+static int w3c_stage_mock_flock(int fd, int op)
+{
+    (void)fd;
+    if (op == LOCK_EX) {
+        g_w3c_stage_st.flock_calls++;
+        if (g_w3c_stage_st.flock_eintr_once > 0) {
+            g_w3c_stage_st.flock_eintr_once--;
+            errno = EINTR;
+            return -1;
+        }
+        if (g_w3c_stage_st.flock_fail_errno != 0) {
+            errno = g_w3c_stage_st.flock_fail_errno;
+            return -1;
+        }
+        g_w3c_stage_st.lock_held = true;
+        return 0;
+    }
+    if (op == LOCK_UN)
+        g_w3c_stage_st.lock_held = false;
+    return 0;
+}
+
+static int w3c_stage_mock_setup_loop(int img_fd, uint64_t image_size,
+                                     char out_loop_dev[64], int *out_loop_fd)
+{
+    (void)img_fd;
+    (void)image_size;
+    snprintf(out_loop_dev, 64U, "/dev/loop99");
+    *out_loop_fd = -1;
+    return 0;
+}
+
+static int w3c_stage_mock_mount(const char *src, const char *target, const char *fstype,
+                                unsigned long flags, const void *data)
+{
+    (void)src;
+    (void)target;
+    (void)fstype;
+    (void)flags;
+    (void)data;
+    g_w3c_stage_st.mount_calls++;
+    return 0;
+}
+
+static int w3c_stage_mock_umount2(const char *target, int flags)
+{
+    (void)target;
+    g_w3c_stage_st.umount_calls++;
+    if (g_w3c_stage_st.lock_held)
+        g_w3c_stage_st.umount_while_locked = true;
+    if (flags == 0 && g_w3c_stage_st.umount0_errno != 0) {
+        errno = g_w3c_stage_st.umount0_errno;
+        return -1;
+    }
+    if ((flags & MNT_DETACH) != 0 && g_w3c_stage_st.umount_detach_errno != 0) {
+        errno = g_w3c_stage_st.umount_detach_errno;
+        return -1;
+    }
+    return 0;
+}
+
+static int w3c_stage_mock_count_mounts(const char *mountpoint, char *out_dev,
+                                       size_t dev_cap, bool *out_is_ro_erofs)
+{
+    int idx = g_w3c_stage_st.count_mounts_calls++;
+    int val;
+    (void)mountpoint;
+    if (idx < g_w3c_stage_st.count_mounts_len)
+        val = g_w3c_stage_st.count_mounts_seq[idx];
+    else if (g_w3c_stage_st.count_mounts_len > 0)
+        val = g_w3c_stage_st.count_mounts_seq[g_w3c_stage_st.count_mounts_len - 1];
+    else
+        val = 0;
+    if (out_dev && dev_cap > 0U) {
+        const char *dev_s = g_w3c_stage_st.count_dev;
+        if (idx < 4 && g_w3c_stage_st.count_dev_seq[idx][0] != '\0')
+            dev_s = g_w3c_stage_st.count_dev_seq[idx];
+        snprintf(out_dev, dev_cap, "%s", dev_s);
+    }
+    if (out_is_ro_erofs)
+        *out_is_ro_erofs = g_w3c_stage_st.count_ro_erofs;
+    /* Intentionally clobber errno to 0 (simulating open/fclose on mountinfo) to catch P1-10 errno bug */
+    errno = 0;
+    return val;
+}
+
+static int w3c_stage_mock_ctl_reg(const char *ctl_path, const char *mountpoint, bool add)
+{
+    (void)ctl_path;
+    (void)mountpoint;
+    g_w3c_stage_st.ctl_reg_calls++;
+    if (add)
+        g_w3c_stage_st.lock_held_during_ctl_reg = g_w3c_stage_st.lock_held;
+    return g_w3c_stage_st.ctl_reg_rc;
+}
+
+static void w3c_write_file_or_die(const char *path, const char *content, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    size_t len = strlen(content);
+    CHECK(fd >= 0);
+    CHECK(write(fd, content, len) == (ssize_t)len);
+    close(fd);
+}
+
+static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
+{
+    const char *env_tmp = getenv("TMPDIR");
+    char cwd_buf[256];
+    const char *safe_base = NULL;
+    char root_dir[220];
+    int fd_before = count_open_fds();
+
+    if (env_tmp && env_tmp[0] == '/' && !unisu_stage_path_is_forbidden_tmp(env_tmp)) {
+        safe_base = env_tmp;
+    } else {
+        CHECK(getcwd(cwd_buf, sizeof(cwd_buf)) != NULL);
+        safe_base = cwd_buf;
+    }
+    CHECK(snprintf(root_dir, sizeof(root_dir), "%s/.w3c_p0910_%d", safe_base, (int)getpid()) < (int)sizeof(root_dir));
+    (void)p2_remove_tree_safe_checked(root_dir);
+    CHECK(p2_mkdir_p_checked(root_dir, 0700) == 0);
+
+    /* P1-09a: Checked copy propagates missing source, unsupported FIFO, and unreadable file errors */
+    {
+        char src_bad[280], dst_bad[280], fifo_p[320], noacc_p[320];
+        char src_ok[280], dst_ok[280], p_tmp[320];
+        struct stat st;
+
+        snprintf(src_bad, sizeof(src_bad), "%s/cp_src_bad", root_dir);
+        snprintf(dst_bad, sizeof(dst_bad), "%s/cp_dst_bad", root_dir);
+        CHECK(p2_copy_entry_no_replace_checked(src_bad, dst_bad) == -ENOENT);
+
+        CHECK(p2_mkdir_p_checked(src_bad, 0755) == 0);
+        snprintf(fifo_p, sizeof(fifo_p), "%s/bad_fifo", src_bad);
+        CHECK(mkfifo(fifo_p, 0600) == 0);
+        CHECK(p2_copy_entry_no_replace_checked(src_bad, dst_bad) == -EINVAL);
+        (void)unlink(fifo_p);
+        (void)p2_remove_tree_safe_checked(dst_bad);
+
+        if (geteuid() != 0) {
+            snprintf(noacc_p, sizeof(noacc_p), "%s/noacc.txt", src_bad);
+            w3c_write_file_or_die(noacc_p, "secret", 0600);
+            CHECK(chmod(noacc_p, 0000) == 0);
+            CHECK(p2_copy_entry_no_replace_checked(src_bad, dst_bad) == -EACCES);
+            CHECK(chmod(noacc_p, 0600) == 0);
+            (void)unlink(noacc_p);
+            (void)p2_remove_tree_safe_checked(dst_bad);
+        }
+
+        snprintf(src_ok, sizeof(src_ok), "%s/cp_src_ok", root_dir);
+        snprintf(dst_ok, sizeof(dst_ok), "%s/cp_dst_ok", root_dir);
+        CHECK(p2_mkdir_p_checked(src_ok, 0755) == 0);
+        snprintf(p_tmp, sizeof(p_tmp), "%s/.replace", src_ok);
+        w3c_write_file_or_die(p_tmp, "", 0644);
+        snprintf(p_tmp, sizeof(p_tmp), "%s/keep.txt", src_ok);
+        w3c_write_file_or_die(p_tmp, "hello", 0644);
+        snprintf(p_tmp, sizeof(p_tmp), "%s/link.txt", src_ok);
+        CHECK(symlink("keep.txt", p_tmp) == 0);
+        CHECK(p2_copy_entry_no_replace_checked(src_ok, dst_ok) == 0);
+        snprintf(p_tmp, sizeof(p_tmp), "%s/.replace", dst_ok);
+        CHECK(lstat(p_tmp, &st) != 0 && errno == ENOENT);
+        snprintf(p_tmp, sizeof(p_tmp), "%s/keep.txt", dst_ok);
+        CHECK(lstat(p_tmp, &st) == 0 && S_ISREG(st.st_mode));
+        snprintf(p_tmp, sizeof(p_tmp), "%s/link.txt", dst_ok);
+        CHECK(lstat(p_tmp, &st) == 0 && S_ISLNK(st.st_mode));
+    }
+
+    /* P1-09b: Phase2 subtree mount propagates errors and rolls back applied mounts in strict LIFO order */
+    {
+        char sys_root[260], mod_dir[260], stage_root[260], path_buf[360];
+        struct p2_mod_ctx *ctx = calloc(1U, sizeof(*ctx));
+        struct w3c_p2_mock_state mst;
+        struct p2_ops ops;
+        struct stat st;
+
+        CHECK(ctx != NULL);
+        snprintf(sys_root, sizeof(sys_root), "%s/sys", root_dir);
+        snprintf(mod_dir, sizeof(mod_dir), "%s/mod01", root_dir);
+        snprintf(stage_root, sizeof(stage_root), "%s/stg", root_dir);
+
+        /* Prepare sys_root/system/etc/{a.conf, sub_ovl/, sub_rep/} and forbidden /system/lib64 */
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_ovl", sys_root);
+        CHECK(p2_mkdir_p_checked(path_buf, 0755) == 0);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_rep", sys_root);
+        CHECK(p2_mkdir_p_checked(path_buf, 0755) == 0);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/lib64", sys_root);
+        CHECK(p2_mkdir_p_checked(path_buf, 0755) == 0);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/a.conf", sys_root);
+        w3c_write_file_or_die(path_buf, "orig", 0644);
+
+        /* Prepare mod01/system/etc/{a.conf (bind), sub_ovl/new.txt (ovl), sub_rep/{.replace,only.txt}} */
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_ovl", mod_dir);
+        CHECK(p2_mkdir_p_checked(path_buf, 0755) == 0);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_rep", mod_dir);
+        CHECK(p2_mkdir_p_checked(path_buf, 0755) == 0);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/lib64", mod_dir);
+        CHECK(p2_mkdir_p_checked(path_buf, 0755) == 0);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/a.conf", mod_dir);
+        w3c_write_file_or_die(path_buf, "mod", 0644);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_ovl/new.txt", mod_dir);
+        w3c_write_file_or_die(path_buf, "ovl", 0644);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_rep/.replace", mod_dir);
+        w3c_write_file_or_die(path_buf, "", 0644);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/etc/sub_rep/only.txt", mod_dir);
+        w3c_write_file_or_die(path_buf, "rep", 0644);
+        snprintf(path_buf, sizeof(path_buf), "%s/system/lib64/evil_new.so", mod_dir);
+        w3c_write_file_or_die(path_buf, "forbid", 0644);
+
+        memset(&ops, 0, sizeof(ops));
+        ops.mount_fn = w3c_p2_mock_mount;
+        ops.umount2_fn = w3c_p2_mock_umount2;
+        ops.reg_mount_fn = w3c_p2_mock_reg_mount;
+        ops.udata = &mst;
+
+        /* Case 1: Fail on 3rd registration -> error propagated, failed mount unmounted, LIFO rollback of first 2 */
+        memset(ctx, 0, sizeof(*ctx));
+        memset(&mst, 0, sizeof(mst));
+        mst.fail_on_reg_add_seq = 3;
+        ctx->mod_count = 1U;
+        CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+        CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+        CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+        ctx->ctl_fd = -1;
+        ctx->ops = &ops;
+
+        CHECK(p2_mount_subtree_checked(ctx, "system") == -EIO);
+        CHECK(ctx->applied_count == 2U);
+        CHECK(mst.umount_calls == 1); /* Failed 3rd mount was immediately unmounted */
+        {
+            char exp_t0[512], exp_t1[512], exp_l0[256], exp_l1[256];
+            char stg_saved[384] = { 0 };
+            strcpy(exp_t0, ctx->applied[0].real_target);
+            strcpy(exp_t1, ctx->applied[1].real_target);
+            strcpy(exp_l0, ctx->applied[0].logical_path);
+            strcpy(exp_l1, ctx->applied[1].logical_path);
+            if (ctx->stage_dir_count > 0U)
+                strcpy(stg_saved, ctx->stage_dirs[0]);
+
+            p2_rollback_applied_mounts(ctx);
+            CHECK(ctx->applied_count == 0U && ctx->stage_dir_count == 0U);
+            CHECK(ctx->bind_count == 0U && ctx->ovl_count == 0U);
+            CHECK(mst.umount_calls == 3);
+            CHECK(strcmp(mst.umount_log[1], exp_t1) == 0);
+            CHECK(strcmp(mst.umount_log[2], exp_t0) == 0);
+            CHECK(mst.reg_del_calls == 2);
+            CHECK(strcmp(mst.reg_del_log[0], exp_l1) == 0);
+            CHECK(strcmp(mst.reg_del_log[1], exp_l0) == 0);
+            if (stg_saved[0] != '\0')
+                CHECK(lstat(stg_saved, &st) != 0 && errno == ENOENT);
+        }
+
+        /* Case 2: Fail on MS_REMOUNT|MS_RDONLY -> immediate unmount + propagate -EROFS */
+        memset(ctx, 0, sizeof(*ctx));
+        memset(&mst, 0, sizeof(mst));
+        mst.fail_on_remount_seq = 1;
+        ctx->mod_count = 1U;
+        CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+        CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+        CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+        ctx->ctl_fd = -1;
+        ctx->ops = &ops;
+        CHECK(p2_mount_subtree_checked(ctx, "system") == -EROFS);
+        CHECK(mst.umount_calls >= 1);
+        p2_rollback_applied_mounts(ctx);
+
+        /* Case 3: Full success skips forbidden /system/lib64 and mounts all 3 valid targets */
+        memset(ctx, 0, sizeof(*ctx));
+        memset(&mst, 0, sizeof(mst));
+        ctx->mod_count = 1U;
+        CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+        CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+        CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+        ctx->ctl_fd = -1;
+        ctx->ops = &ops;
+        CHECK(p2_mount_subtree_checked(ctx, "system") == 0);
+        CHECK(ctx->bind_count == 1U && ctx->ovl_count == 2U && ctx->applied_count == 3U);
+        p2_rollback_applied_mounts(ctx);
+        free(ctx);
+    }
+
+    /* P1-10: stage_erofs explicit lock error, post-mount verify rollback, unified lock+reg tx, umount errno */
+    {
+        char img_p[250], man_p[250], mnt_p[250];
+        uint8_t img_bytes[8192];
+        struct unisu_stage_manifest_v1 man;
+        struct unisu_stage_test_ops tops;
+
+        snprintf(img_p, sizeof(img_p), "%s/st.erofs", root_dir);
+        snprintf(man_p, sizeof(man_p), "%s/st.man", root_dir);
+        snprintf(mnt_p, sizeof(mnt_p), "%s/st_mnt", root_dir);
+        CHECK(p2_mkdir_p_checked(mnt_p, 0755) == 0);
+
+        memset(img_bytes, 0, sizeof(img_bytes));
+        img_bytes[1024] = 0xE2U;
+        img_bytes[1025] = 0xE1U;
+        img_bytes[1026] = 0xF5U;
+        img_bytes[1027] = 0xE0U;
+        img_bytes[1024 + 12] = 12U;
+        {
+            int fd = open(img_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            CHECK(fd >= 0);
+            CHECK(write(fd, img_bytes, sizeof(img_bytes)) == (ssize_t)sizeof(img_bytes));
+            close(fd);
+            CHECK(chmod(img_p, 0444) == 0);
+        }
+        memset(&man, 0, sizeof(man));
+        man.magic = UNISU_STAGE_MANIFEST_MAGIC;
+        man.version = UNISU_STAGE_MANIFEST_VERSION;
+        man.flags = UNISU_STAGE_FLAG_STRICT_RO;
+        man.image_size = sizeof(img_bytes);
+        man.file_count = 1U;
+        unisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
+        CHECK(unisu_stage_manifest_save(man_p, NULL, &man) == 0);
+
+        memset(&tops, 0, sizeof(tops));
+        tops.flock_fn = w3c_stage_mock_flock;
+        tops.setup_loop_fn = w3c_stage_mock_setup_loop;
+        tops.mount_fn = w3c_stage_mock_mount;
+        tops.umount2_fn = w3c_stage_mock_umount2;
+        tops.count_mounts_fn = w3c_stage_mock_count_mounts;
+        tops.ctl_reg_fn = w3c_stage_mock_ctl_reg;
+        unisu_stage_test_set_ops(&tops);
+
+        /* 10a: flock EINTR retry succeeds AND lock remains held across ctl registration */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.flock_eintr_once = 1;
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == 0);
+        CHECK(g_w3c_stage_st.flock_calls == 2 && g_w3c_stage_st.lock_held_during_ctl_reg);
+        CHECK(!g_w3c_stage_st.lock_held && g_w3c_stage_st.ctl_reg_calls == 1);
+
+        /* 10b: Non-EINTR flock failure aborts before mounting */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.flock_fail_errno = EACCES;
+        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EACCES);
+        CHECK(g_w3c_stage_st.mount_calls == 0 && g_w3c_stage_st.ctl_reg_calls == 0);
+
+        /* 10c: Post-mount mountinfo failure (-EIO) rolls back under lock and propagates -EIO */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = -EIO;
+        g_w3c_stage_st.count_mounts_len = 2;
+        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EIO);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
+        CHECK(!g_w3c_stage_st.lock_held && g_w3c_stage_st.ctl_reg_calls == 0);
+
+        /* 10d: Stacked overmount (mcnt == 2) rolls back top mount and returns -EBUSY */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 2;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EBUSY);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
+
+        /* 10e: Non-RO-EROFS post-mount state rolls back and returns -EPERM */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = false;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EPERM);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
+
+        /* 10f: Kernel mount registration failure rolls back mount BEFORE releasing lock */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -ENOSPC);
+        CHECK(g_w3c_stage_st.lock_held_during_ctl_reg);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
+        CHECK(!g_w3c_stage_st.lock_held);
+
+        /* 10g: umount MNT_DETACH EINVAL while still mounted preserves -EINVAL (no errno clobber) */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 1;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.umount0_errno = EBUSY;
+        g_w3c_stage_st.umount_detach_errno = EINVAL;
+        CHECK(unisu_stage_erofs_umount_ctl(mnt_p, NULL, true) == -EINVAL);
+        CHECK(g_w3c_stage_st.ctl_reg_calls == 0);
+
+        /* 10h: umount propagates kernel deregistration error instead of ignoring it */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 1;
+        g_w3c_stage_st.count_mounts_seq[1] = 0;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -EACCES;
+        CHECK(unisu_stage_erofs_umount_ctl(mnt_p, NULL, false) == -EACCES);
+
+        /* 10i: Clean umount + deregistration returns 0 */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 1;
+        g_w3c_stage_st.count_mounts_seq[1] = 0;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        CHECK(unisu_stage_erofs_umount_ctl(mnt_p, NULL, false) == 0);
+
+        unisu_stage_test_set_ops(NULL);
+        (void)chmod(img_p, 0644);
+        (void)chmod(man_p, 0644);
+    }
+
+    CHECK(p2_remove_tree_safe_checked(root_dir) == 0);
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+static int g_w3c_p11_munmap_fail_rc = 0;
+static int g_w3c_p11_munmap_fail_budget = 0;
+static int g_w3c_p11_munmap_calls = 0;
+
+static int w3c_p11_munmap_hook(void *addr, size_t bytes)
+{
+    g_w3c_p11_munmap_calls++;
+    if (g_w3c_p11_munmap_fail_rc != 0) {
+        if (g_w3c_p11_munmap_fail_budget < 0)
+            return g_w3c_p11_munmap_fail_rc;
+        if (g_w3c_p11_munmap_fail_budget > 0) {
+            g_w3c_p11_munmap_fail_budget--;
+            return g_w3c_p11_munmap_fail_rc;
+        }
+    }
+    return (munmap(addr, bytes) == 0) ? 0 : -errno;
+}
+
+static intptr_t w3c_p11_dummy_hook_cb(void *tramp_addr, size_t tramp_bytes, void *call_ctx)
+{
+    (void)tramp_addr;
+    (void)tramp_bytes;
+    (void)call_ctx;
+    return 0;
+}
+
+static void test_wave3c_p1_11_spawnisk_retired_queue_ownership_and_backpressure(void)
+{
+    int fd_before = count_open_fds();
+    uint64_t reclaimed_before;
+    void *tramp = NULL;
+
+    /* Ensure clean baseline before saturating retired queue */
+    spawnisk_bridge_test_set_munmap_hook(NULL);
+    spawnisk_bridge_test_set_restore_hook(NULL);
+    CHECK(spawnisk_bridge_unhook_all_checked() == 0);
+    CHECK(spawnisk_bridge_active_count() == 0U);
+    CHECK(spawnisk_bridge_retired_count() == 0U);
+    CHECK(!spawnisk_bridge_is_closing());
+
+    /* 1. Saturate retired queue to 255 retired + 1 active (= 256 total capacity) */
+    for (uintptr_t i = 0U; i < 255U; i++) {
+        void *target = (void *)(0x100000U + i * 0x100U);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot(target, (void *)w3c_p11_dummy_hook_cb,
+                                                          4096U, &tramp) == 0);
+        CHECK(tramp != NULL);
+        CHECK(spawnisk_bridge_unregister(target) == 0);
+    }
+    CHECK(spawnisk_bridge_retired_count() == 255U);
+    CHECK(spawnisk_bridge_active_count() == 0U);
+
+    /* Install the 256th (active) slot: 255 retired + 1 active == 256 allowed */
+    CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)0x200000U, (void *)w3c_p11_dummy_hook_cb,
+                                                      4096U, &tramp) == 0);
+    CHECK(spawnisk_bridge_active_count() == 1U);
+
+    /* 2. Inject persistent munmap failure (-EACCES): admitting another slot MUST fail with -ENOSPC */
+    reclaimed_before = spawnisk_bridge_reclaimed_count();
+    g_w3c_p11_munmap_fail_rc = -EACCES;
+    g_w3c_p11_munmap_fail_budget = -1;
+    g_w3c_p11_munmap_calls = 0;
+    spawnisk_bridge_test_set_munmap_hook(w3c_p11_munmap_hook);
+
+    CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)0x200100U, (void *)w3c_p11_dummy_hook_cb,
+                                                      4096U, &tramp) == -ENOSPC);
+    CHECK(g_w3c_p11_munmap_calls == 255);
+    CHECK(spawnisk_bridge_retired_count() == 255U);
+    CHECK(spawnisk_bridge_active_count() == 1U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before);
+
+    /* Unregistering the 1 active slot moves it into the 256th reserved retired spot cleanly */
+    CHECK(spawnisk_bridge_unregister((void *)0x200000U) == 0);
+    CHECK(spawnisk_bridge_active_count() == 0U);
+    CHECK(spawnisk_bridge_retired_count() == 256U);
+
+    /* With 256 retired and munmap failing, new registration rejected with -ENOSPC and zero mappings dropped */
+    CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)0x200200U, (void *)w3c_p11_dummy_hook_cb,
+                                                      4096U, &tramp) == -ENOSPC);
+    CHECK(spawnisk_bridge_retired_count() == 256U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before);
+
+    /* 3. Two-phase teardown propagates actual -EACCES from munmap and retains all 256 mappings + closing=true */
+    CHECK(spawnisk_bridge_unhook_prepare_all_checked() == 0);
+    CHECK(spawnisk_bridge_is_closing());
+    CHECK(spawnisk_bridge_reclaim_retired_and_reopen() == -EACCES);
+    CHECK(spawnisk_bridge_retired_count() == 256U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before);
+    CHECK(spawnisk_bridge_is_closing());
+
+    /* 4. Partial failure (first 5 munmaps fail with -ENOMEM, remaining 251 succeed): preserves exact 5 entries */
+    g_w3c_p11_munmap_fail_rc = -ENOMEM;
+    g_w3c_p11_munmap_fail_budget = 5;
+    CHECK(spawnisk_bridge_reclaim_retired_and_reopen() == -ENOMEM);
+    CHECK(spawnisk_bridge_retired_count() == 5U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before + 251ULL);
+    CHECK(spawnisk_bridge_is_closing());
+
+    /* 5. Fault clears -> retry reclaims final 5 mappings and reopens bridge */
+    g_w3c_p11_munmap_fail_rc = 0;
+    g_w3c_p11_munmap_fail_budget = 0;
+    CHECK(spawnisk_bridge_reclaim_retired_and_reopen() == 0);
+    CHECK(spawnisk_bridge_retired_count() == 0U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before + 256ULL);
+    CHECK(!spawnisk_bridge_is_closing());
+
+    /* 6. In-flight backpressure at 256 retired: rejects with -EBUSY without unmapping; auto-reclaims once drained */
+    spawnisk_bridge_test_set_munmap_hook(NULL);
+    for (uintptr_t i = 0U; i < 256U; i++) {
+        void *target = (void *)(0x300000U + i * 0x100U);
+        CHECK(spawnisk_bridge_test_install_synthetic_slot(target, (void *)w3c_p11_dummy_hook_cb,
+                                                          4096U, &tramp) == 0);
+        CHECK(spawnisk_bridge_unregister(target) == 0);
+    }
+    CHECK(spawnisk_bridge_retired_count() == 256U);
+    reclaimed_before = spawnisk_bridge_reclaimed_count();
+
+    CHECK(spawnisk_bridge_inflight_enter() == 0);
+    CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)0x400000U, (void *)w3c_p11_dummy_hook_cb,
+                                                      4096U, &tramp) == -EBUSY);
+    CHECK(spawnisk_bridge_retired_count() == 256U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before);
+    spawnisk_bridge_inflight_exit();
+
+    /* Once inflight == 0, admitting a new slot reclaims 1 oldest retired slot and succeeds */
+    CHECK(spawnisk_bridge_test_install_synthetic_slot((void *)0x400000U, (void *)w3c_p11_dummy_hook_cb,
+                                                      4096U, &tramp) == 0);
+    CHECK(spawnisk_bridge_active_count() == 1U);
+    CHECK(spawnisk_bridge_retired_count() == 255U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before + 1ULL);
+
+    /* Final clean teardown returns all mappings to OS */
+    CHECK(spawnisk_bridge_unhook_all_checked() == 0);
+    CHECK(spawnisk_bridge_active_count() == 0U);
+    CHECK(spawnisk_bridge_retired_count() == 0U);
+    CHECK(spawnisk_bridge_reclaimed_count() == reclaimed_before + 257ULL);
+    CHECK(!spawnisk_bridge_is_closing());
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+/* ---------------- baseline.1: Final 4 Userspace P1 Closure Suites (P1-06/08/09/10) ---------------- */
+
+struct w3c1_kstore_mock {
+    pthread_mutex_t mu;
+    bool has_entry;
+    struct unisu_app_profile entry;
+    uint32_t manager_uid;
+    int upsert_calls;
+    int delete_calls;
+    int get_calls;
+    int inject_save_rc;
+    int inject_upsert_rc;
+    int inject_upsert_fail_after;
+    int inject_delete_rc;
+    size_t kseq_len;
+    uint64_t kseq[256];
+    size_t dseq_len;
+    uint64_t dseq[256];
+};
+
+static int w3c1_kmock_get(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
+{
+    struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
+    int rc = -ENOENT;
+
+    pthread_mutex_lock(&m->mu);
+    m->get_calls++;
+    if (m->has_entry && m->entry.app_uid == app_uid) {
+        if (out_prof)
+            *out_prof = m->entry;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&m->mu);
+    return rc;
+}
+
+static int w3c1_kmock_get_mgr(uint32_t *out_mgr_uid, void *udata)
+{
+    struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
+
+    pthread_mutex_lock(&m->mu);
+    if (out_mgr_uid)
+        *out_mgr_uid = m->manager_uid;
+    pthread_mutex_unlock(&m->mu);
+    return 0;
+}
+
+static int w3c1_kmock_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+{
+    struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
+
+    pthread_mutex_lock(&m->mu);
+    m->upsert_calls++;
+    if (m->inject_upsert_rc != 0 && m->upsert_calls > m->inject_upsert_fail_after) {
+        int err = m->inject_upsert_rc;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    m->has_entry = true;
+    m->entry = *prof;
+    if (is_manager)
+        m->manager_uid = prof->app_uid;
+    if (m->kseq_len < 256U)
+        m->kseq[m->kseq_len++] = prof->capabilities;
+    pthread_mutex_unlock(&m->mu);
+    /* Amplify potential inversion window if caller did not hold flock across ioctl + persist */
+    usleep(50);
+    return 0;
+}
+
+static int w3c1_kmock_delete(uint32_t app_uid, void *udata)
+{
+    struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
+
+    pthread_mutex_lock(&m->mu);
+    m->delete_calls++;
+    if (m->inject_delete_rc != 0) {
+        int err = m->inject_delete_rc;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    if (!m->has_entry || m->entry.app_uid != app_uid) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOENT;
+    }
+    m->has_entry = false;
+    memset(&m->entry, 0, sizeof(m->entry));
+    if (m->manager_uid == app_uid)
+        m->manager_uid = ~0U;
+    pthread_mutex_unlock(&m->mu);
+    return 0;
+}
+
+static int w3c1_kmock_save(const char *conf_path, const char *explicit_key_path,
+                           const struct unisu_app_profile *profs, uint32_t count, void *udata)
+{
+    struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
+    int rc;
+
+    pthread_mutex_lock(&m->mu);
+    if (m->inject_save_rc != 0) {
+        int err = m->inject_save_rc;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    pthread_mutex_unlock(&m->mu);
+
+    rc = unisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
+    if (rc == 0) {
+        pthread_mutex_lock(&m->mu);
+        for (uint32_t i = 0U; i < count; i++) {
+            if (profs[i].app_uid == 61001U && m->dseq_len < 256U)
+                m->dseq[m->dseq_len++] = profs[i].capabilities;
+        }
+        pthread_mutex_unlock(&m->mu);
+    }
+    return rc;
+}
+
+struct w3c1_same_uid_thr_arg {
+    const char *prof_path;
+    const char *key_path;
+    struct w3c1_kstore_mock *mock;
+    uint32_t tid;
+    uint32_t iters;
+    int err;
+};
+
+static void *w3c1_same_uid_tx_worker(void *arg)
+{
+    struct w3c1_same_uid_thr_arg *a = (struct w3c1_same_uid_thr_arg *)arg;
+    struct unisu_profile_tx_ops ops;
+
+    memset(&ops, 0, sizeof(ops));
+    ops.get_kernel_fn = w3c1_kmock_get;
+    ops.get_manager_uid_fn = w3c1_kmock_get_mgr;
+    ops.upsert_kernel_fn = w3c1_kmock_upsert;
+    ops.delete_kernel_fn = w3c1_kmock_delete;
+    ops.save_conf_fn = w3c1_kmock_save;
+    ops.udata = a->mock;
+
+    for (uint32_t i = 0U; i < a->iters; i++) {
+        struct unisu_app_profile p;
+        struct unisu_profile_tx_result tr;
+        uint64_t tag = (((uint64_t)(a->tid + 1U)) << 16) | (uint64_t)(i + 1U);
+        int rc;
+
+        memset(&p, 0, sizeof(p));
+        p.version = UNISU_ABI_VERSION;
+        p.app_uid = 61001U;
+        p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+        p.capabilities = tag;
+        snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.t%u.i%u", a->tid, i);
+        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+
+        rc = unisu_profile_tx_set(a->prof_path, a->key_path, &p, false, &ops, &tr);
+        if ((rc != 0 || tr.sync_state != UNISU_PROF_TX_SYNCED) && a->err == 0)
+            a->err = (rc != 0) ? rc : -EIO;
+    }
+    return NULL;
+}
+
+struct w3c1_mp_shm {
+    uint32_t has_entry;
+    struct unisu_app_profile entry;
+    uint32_t kseq_len;
+    uint64_t kseq[64];
+    uint32_t dseq_len;
+    uint64_t dseq[64];
+};
+
+static int w3c1_mp_get(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
+{
+    struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
+    if (s->has_entry && s->entry.app_uid == app_uid) {
+        if (out_prof)
+            *out_prof = s->entry;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int w3c1_mp_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+{
+    struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
+    (void)is_manager;
+    s->has_entry = 1U;
+    s->entry = *prof;
+    if (s->kseq_len < 64U)
+        s->kseq[s->kseq_len++] = prof->capabilities;
+    usleep(80);
+    return 0;
+}
+
+static int w3c1_mp_delete(uint32_t app_uid, void *udata)
+{
+    struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
+    if (!s->has_entry || s->entry.app_uid != app_uid)
+        return -ENOENT;
+    s->has_entry = 0U;
+    memset(&s->entry, 0, sizeof(s->entry));
+    return 0;
+}
+
+static int w3c1_mp_save(const char *conf_path, const char *explicit_key_path,
+                        const struct unisu_app_profile *profs, uint32_t count, void *udata)
+{
+    struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
+    int rc = unisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
+    if (rc == 0) {
+        for (uint32_t i = 0U; i < count; i++) {
+            if (profs[i].app_uid == 61002U && s->dseq_len < 64U)
+                s->dseq[s->dseq_len++] = profs[i].capabilities;
+        }
+    }
+    return rc;
+}
+
+struct w3c2_restore_race_mock {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint32_t target_uid;
+    bool has_entry;
+    struct unisu_app_profile entry;
+    bool disk_committed_has_entry;
+    uint64_t disk_committed_caps;
+    uint64_t seq;
+    uint64_t set_kernel_seq;
+    uint64_t set_save_seq;
+    uint64_t del_kernel_seq;
+    uint64_t del_save_seq;
+    uint64_t restore_replay_seq;
+    uint64_t restore_seen_caps;
+    int restore_upsert_calls;
+    int stale_restore_overwrites;
+    int mode; /* 0=none, 1=pause_set, 2=pause_restore, 3=pause_delete */
+    int stress_delay_us;
+    bool phase1_reached;
+    bool peer_launching;
+    int inject_restore_fail_at;
+    int inject_restore_rc;
+};
+
+static int w3c2_rmock_get(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
+{
+    struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
+    int rc = -ENOENT;
+
+    pthread_mutex_lock(&m->mu);
+    if (m->has_entry && m->entry.app_uid == app_uid) {
+        if (out_prof)
+            *out_prof = m->entry;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&m->mu);
+    return rc;
+}
+
+static int w3c2_rmock_set_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+{
+    struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
+    bool should_pause = false;
+    int delay_us = 0;
+
+    (void)is_manager;
+    pthread_mutex_lock(&m->mu);
+    m->has_entry = true;
+    m->entry = *prof;
+    m->set_kernel_seq = ++m->seq;
+    delay_us = m->stress_delay_us;
+    if (m->mode == 1) {
+        m->phase1_reached = true;
+        pthread_cond_broadcast(&m->cv);
+        while (!m->peer_launching)
+            pthread_cond_wait(&m->cv, &m->mu);
+        should_pause = true;
+    }
+    pthread_mutex_unlock(&m->mu);
+    if (should_pause)
+        usleep(20000);
+    else if (delay_us > 0)
+        usleep((useconds_t)delay_us);
+    return 0;
+}
+
+static int w3c2_rmock_delete(uint32_t app_uid, void *udata)
+{
+    struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
+    bool should_pause = false;
+    int delay_us = 0;
+
+    pthread_mutex_lock(&m->mu);
+    if (!m->has_entry || m->entry.app_uid != app_uid) {
+        pthread_mutex_unlock(&m->mu);
+        return -ENOENT;
+    }
+    m->has_entry = false;
+    memset(&m->entry, 0, sizeof(m->entry));
+    m->del_kernel_seq = ++m->seq;
+    delay_us = m->stress_delay_us;
+    if (m->mode == 3) {
+        m->phase1_reached = true;
+        pthread_cond_broadcast(&m->cv);
+        while (!m->peer_launching)
+            pthread_cond_wait(&m->cv, &m->mu);
+        should_pause = true;
+    }
+    pthread_mutex_unlock(&m->mu);
+    if (should_pause)
+        usleep(20000);
+    else if (delay_us > 0)
+        usleep((useconds_t)delay_us);
+    return 0;
+}
+
+static int w3c2_rmock_save(const char *conf_path, const char *explicit_key_path,
+                           const struct unisu_app_profile *profs, uint32_t count, void *udata)
+{
+    struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
+    int rc = unisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
+
+    if (rc == 0) {
+        bool found = false;
+        uint64_t found_caps = 0ULL;
+        pthread_mutex_lock(&m->mu);
+        for (uint32_t i = 0U; i < count; i++) {
+            if (profs[i].app_uid == m->target_uid) {
+                found = true;
+                found_caps = profs[i].capabilities;
+                break;
+            }
+        }
+        m->disk_committed_has_entry = found;
+        m->disk_committed_caps = found_caps;
+        if (found)
+            m->set_save_seq = ++m->seq;
+        else
+            m->del_save_seq = ++m->seq;
+        pthread_mutex_unlock(&m->mu);
+    }
+    return rc;
+}
+
+static int w3c2_rmock_restore_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+{
+    struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
+    bool should_pause = false;
+    int delay_us = 0;
+
+    (void)is_manager;
+    pthread_mutex_lock(&m->mu);
+    m->restore_upsert_calls++;
+    if (m->inject_restore_rc != 0 && m->restore_upsert_calls == m->inject_restore_fail_at) {
+        int err = m->inject_restore_rc;
+        pthread_mutex_unlock(&m->mu);
+        return err;
+    }
+    if (prof->app_uid == m->target_uid) {
+        if (!m->disk_committed_has_entry || prof->capabilities != m->disk_committed_caps)
+            m->stale_restore_overwrites++;
+        m->has_entry = true;
+        m->entry = *prof;
+        m->restore_replay_seq = ++m->seq;
+        m->restore_seen_caps = prof->capabilities;
+    }
+    delay_us = m->stress_delay_us;
+    if (m->mode == 2) {
+        m->phase1_reached = true;
+        pthread_cond_broadcast(&m->cv);
+        while (!m->peer_launching)
+            pthread_cond_wait(&m->cv, &m->mu);
+        should_pause = true;
+    }
+    pthread_mutex_unlock(&m->mu);
+    if (should_pause)
+        usleep(20000);
+    else if (delay_us > 0)
+        usleep((useconds_t)delay_us);
+    return 0;
+}
+
+struct w3c2_restore_thr_arg {
+    const char *prof_path;
+    const char *key_path;
+    struct w3c2_restore_race_mock *mock;
+    int action; /* 0=restore, 1=set, 2=delete */
+    bool wait_phase1;
+    uint32_t iters;
+    struct unisu_app_profile prof;
+    struct unisu_profile_tx_result tx_res;
+    struct unisu_profile_restore_result restore_res;
+    int rc;
+};
+
+static void *w3c2_restore_interleave_worker(void *arg)
+{
+    struct w3c2_restore_thr_arg *a = (struct w3c2_restore_thr_arg *)arg;
+    struct unisu_profile_tx_ops set_ops;
+    struct unisu_profile_tx_ops rst_ops;
+
+    memset(&set_ops, 0, sizeof(set_ops));
+    set_ops.get_kernel_fn = w3c2_rmock_get;
+    set_ops.upsert_kernel_fn = w3c2_rmock_set_upsert;
+    set_ops.delete_kernel_fn = w3c2_rmock_delete;
+    set_ops.save_conf_fn = w3c2_rmock_save;
+    set_ops.udata = a->mock;
+
+    memset(&rst_ops, 0, sizeof(rst_ops));
+    rst_ops.upsert_kernel_fn = w3c2_rmock_restore_upsert;
+    rst_ops.udata = a->mock;
+
+    if (a->wait_phase1) {
+        pthread_mutex_lock(&a->mock->mu);
+        while (!a->mock->phase1_reached)
+            pthread_cond_wait(&a->mock->cv, &a->mock->mu);
+        a->mock->peer_launching = true;
+        pthread_cond_broadcast(&a->mock->cv);
+        pthread_mutex_unlock(&a->mock->mu);
+    }
+
+    for (uint32_t i = 0U; i < a->iters; i++) {
+        int rc = 0;
+        if (a->action == 0) {
+            rc = unisu_profile_tx_restore(a->prof_path, a->key_path, &rst_ops, &a->restore_res);
+        } else if (a->action == 1) {
+            struct unisu_app_profile p = a->prof;
+            if (a->iters > 1U) {
+                p.capabilities = 0x67000ULL | (uint64_t)(i + 1U);
+                snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.w3c2.s%u", i);
+            }
+            rc = unisu_profile_tx_set(a->prof_path, a->key_path, &p, false, &set_ops, &a->tx_res);
+        } else {
+            rc = unisu_profile_tx_delete(a->prof_path, a->key_path, a->prof.app_uid, &set_ops, &a->tx_res);
+        }
+        if (rc != 0 && a->rc == 0)
+            a->rc = rc;
+    }
+    return NULL;
+}
+
+struct w3c1_daemon_flood_ctx {
+    int srv_fd;
+    size_t stop_at_accepted;
+    size_t accepted;
+    size_t spawned;
+    pid_t worker_pids[96];
+};
+
+static int w3c1_flood_on_client(int cfd, struct unisu_sig_reaper *reaper, void *udata)
+{
+    struct w3c1_daemon_flood_ctx *fctx = (struct w3c1_daemon_flood_ctx *)udata;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        char ok = 'K';
+        ssize_t ig;
+        unisu_reaper_after_fork_child(reaper);
+        close(fctx->srv_fd);
+        ig = write(cfd, &ok, 1U);
+        (void)ig;
+        close(cfd);
+        _exit(0);
+    }
+    close(cfd);
+    if (pid < 0)
+        return -errno;
+    if (fctx->spawned < 96U)
+        fctx->worker_pids[fctx->spawned++] = pid;
+    fctx->accepted++;
+    /* Brief yield so earlier workers exit mid-flood and prove non-starving reaping */
+    usleep(1000);
+    if (fctx->stop_at_accepted > 0U && fctx->accepted == fctx->stop_at_accepted)
+        (void)raise(SIGTERM);
+    return 0;
+}
+
+static int w3c1_dummy_on_client_close(int cfd, struct unisu_sig_reaper *reaper, void *udata)
+{
+    size_t *cnt = (size_t *)udata;
+    (void)reaper;
+    close(cfd);
+    if (cnt)
+        (*cnt)++;
+    return 0;
+}
+
+struct w3c1_ctl_open_mock {
+    int ret_val;
+};
+
+static int w3c1_ctl_open_cb(const char *ctl_path, uint32_t role, void *udata)
+{
+    const struct w3c1_ctl_open_mock *m = (const struct w3c1_ctl_open_mock *)udata;
+    (void)ctl_path;
+    (void)role;
+    return m->ret_val;
+}
+
+struct w3c1_p2_fault_state {
+    const char *stat_fail_substr;
+    int stat_fail_rc;
+    const char *access_fail_substr;
+    int access_fail_rc;
+    const char *umount_fail_substr;
+    int umount_fail_rc;
+    const char *dereg_fail_substr;
+    int dereg_fail_rc;
+    int remount_fail_rc;
+    int remove_tree_fail_rc;
+    int mount_calls;
+    int umount_calls;
+    int dereg_calls;
+    int remove_tree_calls;
+};
+
+static int w3c1_p2_f_mount(const char *src, const char *target, const char *fstype,
+                           unsigned long flags, const void *data, void *udata)
+{
+    struct w3c1_p2_fault_state *s = (struct w3c1_p2_fault_state *)udata;
+    (void)src;
+    (void)target;
+    (void)fstype;
+    (void)data;
+    s->mount_calls++;
+    if ((flags & MS_REMOUNT) != 0UL && s->remount_fail_rc != 0)
+        return s->remount_fail_rc;
+    return 0;
+}
+
+static int w3c1_p2_f_umount2(const char *target, int flags, void *udata)
+{
+    struct w3c1_p2_fault_state *s = (struct w3c1_p2_fault_state *)udata;
+    (void)flags;
+    s->umount_calls++;
+    if (s->umount_fail_rc != 0 && s->umount_fail_substr && strstr(target, s->umount_fail_substr) != NULL)
+        return s->umount_fail_rc;
+    return 0;
+}
+
+static int w3c1_p2_f_reg_mount(int ctl_fd, const char *logical_path, uint32_t kind,
+                               bool add, void *udata)
+{
+    struct w3c1_p2_fault_state *s = (struct w3c1_p2_fault_state *)udata;
+    (void)ctl_fd;
+    (void)kind;
+    if (add)
+        return 0;
+    s->dereg_calls++;
+    if (s->dereg_fail_rc != 0 && s->dereg_fail_substr && strstr(logical_path, s->dereg_fail_substr) != NULL)
+        return s->dereg_fail_rc;
+    return 0;
+}
+
+static int w3c1_p2_f_stat(const char *path, struct stat *st, void *udata)
+{
+    struct w3c1_p2_fault_state *s = (struct w3c1_p2_fault_state *)udata;
+    if (s->stat_fail_rc != 0 && s->stat_fail_substr && strstr(path, s->stat_fail_substr) != NULL)
+        return s->stat_fail_rc;
+    return (stat(path, st) == 0) ? 0 : -errno;
+}
+
+static int w3c1_p2_f_access(const char *path, int mode, void *udata)
+{
+    struct w3c1_p2_fault_state *s = (struct w3c1_p2_fault_state *)udata;
+    if (s->access_fail_rc != 0 && s->access_fail_substr && strstr(path, s->access_fail_substr) != NULL)
+        return s->access_fail_rc;
+    return (access(path, mode) == 0) ? 0 : -errno;
+}
+
+static int w3c1_p2_f_remove_tree(const char *dir_path, void *udata)
+{
+    struct w3c1_p2_fault_state *s = (struct w3c1_p2_fault_state *)udata;
+    s->remove_tree_calls++;
+    if (s->remove_tree_fail_rc != 0)
+        return s->remove_tree_fail_rc;
+    return p2_remove_tree_safe_checked(dir_path);
+}
+
+static void test_wave3c1_4p1_userspace_closure(void)
+{
+    const char *env_tmp = getenv("TMPDIR");
+    char cwd_buf[256];
+    const char *safe_base = NULL;
+    char root_dir[220];
+    int fd_before = count_open_fds();
+
+    if (env_tmp && env_tmp[0] == '/' && !unisu_stage_path_is_forbidden_tmp(env_tmp)) {
+        safe_base = env_tmp;
+    } else {
+        CHECK(getcwd(cwd_buf, sizeof(cwd_buf)) != NULL);
+        safe_base = cwd_buf;
+    }
+    CHECK(snprintf(root_dir, sizeof(root_dir), "%s/.w3c1_4p1_%d", safe_base, (int)getpid()) < (int)sizeof(root_dir));
+    (void)p2_remove_tree_safe_checked(root_dir);
+    CHECK(p2_mkdir_p_checked(root_dir, 0700) == 0);
+
+    /* ==================== P1-06: Unified flock(ioctl + persist) + Compensation + Delete Retry ==================== */
+    {
+        char prof_p[280], key_p[280], lock_p[300];
+        struct w3c1_kstore_mock mock;
+        struct unisu_profile_tx_ops ops;
+        struct unisu_app_profile got[16];
+        uint32_t out_n = 0U;
+
+        snprintf(prof_p, sizeof(prof_p), "%s/p06_mt.conf", root_dir);
+        snprintf(key_p, sizeof(key_p), "%s/p06_mt.key", root_dir);
+        snprintf(lock_p, sizeof(lock_p), "%s.lock", prof_p);
+
+        /* 6.1: Multi-threaded same-UID concurrent updates keep kernel and disk commit order 100% identical */
+        memset(&mock, 0, sizeof(mock));
+        pthread_mutex_init(&mock.mu, NULL);
+        mock.manager_uid = ~0U;
+        {
+            pthread_t thrs[4];
+            struct w3c1_same_uid_thr_arg args[4];
+            for (uint32_t t = 0U; t < 4U; t++) {
+                args[t].prof_path = prof_p;
+                args[t].key_path = key_p;
+                args[t].mock = &mock;
+                args[t].tid = t;
+                args[t].iters = 20U;
+                args[t].err = 0;
+                CHECK(pthread_create(&thrs[t], NULL, w3c1_same_uid_tx_worker, &args[t]) == 0);
+            }
+            for (uint32_t t = 0U; t < 4U; t++) {
+                CHECK(pthread_join(thrs[t], NULL) == 0);
+                CHECK(args[t].err == 0);
+            }
+            CHECK(mock.kseq_len == 80U && mock.dseq_len == 80U);
+            for (size_t k = 0U; k < 80U; k++)
+                CHECK(mock.kseq[k] == mock.dseq[k]);
+            CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0);
+            CHECK(out_n == 1U);
+            CHECK(mock.has_entry);
+            CHECK(memcmp(&mock.entry, &got[0], sizeof(struct unisu_app_profile)) == 0);
+        }
+
+        /* 6.2: Set failure compensation (new UID rollback, existing UID restore, DESYNCED, corrupt fail-closed) */
+        memset(&ops, 0, sizeof(ops));
+        ops.get_kernel_fn = w3c1_kmock_get;
+        ops.get_manager_uid_fn = w3c1_kmock_get_mgr;
+        ops.upsert_kernel_fn = w3c1_kmock_upsert;
+        ops.delete_kernel_fn = w3c1_kmock_delete;
+        ops.save_conf_fn = w3c1_kmock_save;
+        ops.udata = &mock;
+        {
+            struct unisu_app_profile p1, p2;
+            struct unisu_profile_tx_result tr;
+
+            (void)unlink(prof_p);
+            (void)unlink(lock_p);
+            mock.has_entry = false;
+            memset(&mock.entry, 0, sizeof(mock.entry));
+            mock.upsert_calls = 0;
+            mock.delete_calls = 0;
+            mock.inject_save_rc = -EIO;
+            mock.inject_upsert_rc = 0;
+            mock.inject_delete_rc = 0;
+
+            memset(&p1, 0, sizeof(p1));
+            p1.version = UNISU_ABI_VERSION;
+            p1.app_uid = 61003U;
+            p1.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            p1.capabilities = 0x1111ULL;
+            strcpy(p1.bundle_name, "com.uniohos.v1");
+            strcpy(p1.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+
+            /* New UID persist fail -> kernel compensated back via delete */
+            CHECK(unisu_profile_tx_set(prof_p, key_p, &p1, false, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0);
+            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && !mock.has_entry);
+
+            /* Normal v1 commit succeeds */
+            mock.inject_save_rc = 0;
+            CHECK(unisu_profile_tx_set(prof_p, key_p, &p1, false, &ops, &tr) == 0);
+            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED && mock.has_entry && mock.entry.capabilities == 0x1111ULL);
+
+            /* Update v1->v2 persist fail -> kernel compensated back to v1 */
+            p2 = p1;
+            p2.capabilities = 0x2222ULL;
+            strcpy(p2.bundle_name, "com.uniohos.v2");
+            mock.inject_save_rc = -EIO;
+            CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0 && tr.sync_state == UNISU_PROF_TX_ROLLED_BACK);
+            CHECK(mock.has_entry && mock.entry.capabilities == 0x1111ULL &&
+                  strcmp(mock.entry.bundle_name, "com.uniohos.v1") == 0);
+
+            /* Promote existing non-manager UID to first manager, fail persist -> reset manager_uid & restore v1 */
+            CHECK(mock.manager_uid == ~0U);
+            CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, true, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0 && tr.sync_state == UNISU_PROF_TX_ROLLED_BACK);
+            CHECK(mock.manager_uid == ~0U && mock.has_entry && mock.entry.capabilities == 0x1111ULL);
+
+            /* Persist fail AND compensation fail -> honest DESYNCED */
+            mock.upsert_calls = 0;
+            mock.inject_upsert_fail_after = 1;
+            mock.inject_upsert_rc = -EACCES;
+            CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == -EACCES && tr.sync_state == UNISU_PROF_TX_DESYNCED);
+            mock.inject_upsert_rc = 0;
+            mock.inject_upsert_fail_after = 0;
+            mock.inject_save_rc = 0;
+
+            /* Corrupt profiles.conf MUST fail closed BEFORE mutating kernel */
+            {
+                int pfd = open(prof_p, O_RDWR | O_CLOEXEC);
+                uint8_t byte0 = 0U;
+                int before_up = mock.upsert_calls;
+                CHECK(pfd >= 0 && pread(pfd, &byte0, 1U, 50) == 1);
+                byte0 ^= 0x55U;
+                CHECK(pwrite(pfd, &byte0, 1U, 50) == 1);
+                close(pfd);
+                CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EBADMSG);
+                CHECK(mock.upsert_calls == before_up);
+            }
+        }
+
+        /* 6.3: Delete persist failure compensation + kernel -ENOENT idempotent disk cleanup retry */
+        {
+            struct unisu_app_profile p;
+            struct unisu_profile_tx_result tr;
+
+            (void)unlink(prof_p);
+            (void)unlink(lock_p);
+            mock.has_entry = false;
+            memset(&mock.entry, 0, sizeof(mock.entry));
+            mock.inject_save_rc = 0;
+            mock.inject_upsert_rc = 0;
+            mock.inject_upsert_fail_after = 0;
+            mock.inject_delete_rc = 0;
+
+            memset(&p, 0, sizeof(p));
+            p.version = UNISU_ABI_VERSION;
+            p.app_uid = 61004U;
+            p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            p.capabilities = 0x4444ULL;
+            strcpy(p.bundle_name, "com.uniohos.del");
+            strcpy(p.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+            CHECK(unisu_profile_tx_set(prof_p, key_p, &p, false, &ops, &tr) == 0);
+
+            /* 6.3a: Delete persist fail with working kernel compensation -> ROLLED_BACK */
+            mock.inject_save_rc = -EIO;
+            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
+            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 && mock.has_entry);
+
+            /* 6.3b: Kernel delete succeeds, persist fails AND compensation fails -> DESYNCED (stale on disk!) */
+            mock.inject_upsert_rc = -EACCES;
+            mock.inject_upsert_fail_after = 0;
+            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
+            CHECK(tr.kernel_updated && !mock.has_entry);
+            CHECK(tr.sync_state == UNISU_PROF_TX_DESYNCED && tr.rollback_rc == -EACCES);
+            CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0 && out_n == 1U);
+
+            /* 6.3c: Retry delete while disk still fails: kernel returns -ENOENT, MUST NOT exit early */
+            mock.inject_upsert_rc = 0;
+            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
+            CHECK(tr.kernel_already_absent && tr.disk_had_entry && !tr.disk_updated);
+            CHECK(tr.sync_state == UNISU_PROF_TX_DESYNCED);
+
+            /* 6.3d: Disk recovers -> retry delete gets kernel -ENOENT, cleans stale disk entry, returns 0! */
+            mock.inject_save_rc = 0;
+            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == 0);
+            CHECK(tr.kernel_already_absent && tr.disk_had_entry && tr.disk_updated);
+            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED);
+            CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0 && out_n == 0U);
+
+            /* 6.3e: Both kernel and disk now confirm absence -> idempotent return 0 */
+            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == 0);
+            CHECK(tr.kernel_already_absent && !tr.disk_had_entry && !tr.disk_updated);
+            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED);
+        }
+        pthread_mutex_destroy(&mock.mu);
+
+        /* 6.4: Multi-process (fork) same-UID concurrent updates serialized via cross-process flock */
+        {
+            char mp_prof[280], mp_key[280];
+            struct w3c1_mp_shm *shm;
+            struct unisu_profile_tx_ops mops;
+            pid_t cpid;
+            int wst = 0;
+
+            snprintf(mp_prof, sizeof(mp_prof), "%s/p06_mp.conf", root_dir);
+            snprintf(mp_key, sizeof(mp_key), "%s/p06_mp.key", root_dir);
+            shm = (struct w3c1_mp_shm *)mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE,
+                                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            CHECK(shm != MAP_FAILED);
+            memset(shm, 0, sizeof(*shm));
+            memset(&mops, 0, sizeof(mops));
+            mops.get_kernel_fn = w3c1_mp_get;
+            mops.upsert_kernel_fn = w3c1_mp_upsert;
+            mops.delete_kernel_fn = w3c1_mp_delete;
+            mops.save_conf_fn = w3c1_mp_save;
+            mops.udata = shm;
+
+            cpid = fork();
+            CHECK(cpid >= 0);
+            if (cpid == 0) {
+                for (uint32_t i = 0U; i < 20U; i++) {
+                    struct unisu_app_profile p;
+                    struct unisu_profile_tx_result tr;
+                    memset(&p, 0, sizeof(p));
+                    p.version = UNISU_ABI_VERSION;
+                    p.app_uid = 61002U;
+                    p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+                    p.capabilities = 0x20000ULL | (uint64_t)(i + 1U);
+                    snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.child.%u", i);
+                    snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+                    if (unisu_profile_tx_set(mp_prof, mp_key, &p, false, &mops, &tr) != 0)
+                        _exit(2);
+                }
+                _exit(0);
+            }
+            for (uint32_t i = 0U; i < 20U; i++) {
+                struct unisu_app_profile p;
+                struct unisu_profile_tx_result tr;
+                memset(&p, 0, sizeof(p));
+                p.version = UNISU_ABI_VERSION;
+                p.app_uid = 61002U;
+                p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+                p.capabilities = 0x10000ULL | (uint64_t)(i + 1U);
+                snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.parent.%u", i);
+                snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+                CHECK(unisu_profile_tx_set(mp_prof, mp_key, &p, false, &mops, &tr) == 0);
+            }
+            CHECK(waitpid(cpid, &wst, 0) == cpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+            CHECK(shm->kseq_len == 40U && shm->dseq_len == 40U);
+            for (uint32_t k = 0U; k < 40U; k++)
+                CHECK(shm->kseq[k] == shm->dseq[k]);
+            CHECK(unisu_profiles_conf_load(mp_prof, mp_key, got, 16U, &out_n) == 0 && out_n == 1U);
+            CHECK(shm->has_entry == 1U && memcmp(&shm->entry, &got[0], sizeof(got[0])) == 0);
+            (void)munmap(shm, sizeof(*shm));
+        }
+
+        /* 6.5 - 6.8: P1-06 Restore serialized under same flock vs concurrent Set/Delete + fail-closed lock error */
+        {
+            char r_prof[280], r_key[280], r_lock[300];
+            struct w3c2_restore_race_mock rmock;
+            struct unisu_profile_tx_ops sops, rops;
+            struct unisu_app_profile p1, p2;
+            struct unisu_profile_tx_result tr;
+            struct unisu_profile_restore_result rr;
+
+            snprintf(r_prof, sizeof(r_prof), "%s/p06_rst.conf", root_dir);
+            snprintf(r_key, sizeof(r_key), "%s/p06_rst.key", root_dir);
+            snprintf(r_lock, sizeof(r_lock), "%s.lock", r_prof);
+
+            memset(&rmock, 0, sizeof(rmock));
+            pthread_mutex_init(&rmock.mu, NULL);
+            pthread_cond_init(&rmock.cv, NULL);
+            rmock.target_uid = 61005U;
+
+            memset(&sops, 0, sizeof(sops));
+            sops.get_kernel_fn = w3c2_rmock_get;
+            sops.upsert_kernel_fn = w3c2_rmock_set_upsert;
+            sops.delete_kernel_fn = w3c2_rmock_delete;
+            sops.save_conf_fn = w3c2_rmock_save;
+            sops.udata = &rmock;
+
+            memset(&rops, 0, sizeof(rops));
+            rops.upsert_kernel_fn = w3c2_rmock_restore_upsert;
+            rops.udata = &rmock;
+
+            memset(&p1, 0, sizeof(p1));
+            p1.version = UNISU_ABI_VERSION;
+            p1.app_uid = 61005U;
+            p1.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            p1.capabilities = 0x1111ULL;
+            strcpy(p1.bundle_name, "com.uniohos.rst.v1");
+            strcpy(p1.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+
+            p2 = p1;
+            p2.capabilities = 0x2222ULL;
+            strcpy(p2.bundle_name, "com.uniohos.rst.v2");
+
+            /* 6.5a: Deterministic Set (v1->v2) holds flock before disk commit while Restore launches -> Restore waits and sees v2 */
+            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            rmock.mode = 1;
+            rmock.phase1_reached = false;
+            rmock.peer_launching = false;
+            rmock.seq = 0ULL;
+            rmock.set_kernel_seq = 0ULL;
+            rmock.set_save_seq = 0ULL;
+            rmock.restore_replay_seq = 0ULL;
+            rmock.restore_seen_caps = 0ULL;
+            rmock.restore_upsert_calls = 0;
+            rmock.stale_restore_overwrites = 0;
+            {
+                pthread_t t_set, t_rst;
+                struct w3c2_restore_thr_arg a_set, a_rst;
+                memset(&a_set, 0, sizeof(a_set));
+                memset(&a_rst, 0, sizeof(a_rst));
+                a_set.prof_path = r_prof;
+                a_set.key_path = r_key;
+                a_set.mock = &rmock;
+                a_set.action = 1;
+                a_set.wait_phase1 = false;
+                a_set.iters = 1U;
+                a_set.prof = p2;
+
+                a_rst.prof_path = r_prof;
+                a_rst.key_path = r_key;
+                a_rst.mock = &rmock;
+                a_rst.action = 0;
+                a_rst.wait_phase1 = true;
+                a_rst.iters = 1U;
+                a_rst.prof = p2;
+
+                CHECK(pthread_create(&t_set, NULL, w3c2_restore_interleave_worker, &a_set) == 0);
+                CHECK(pthread_create(&t_rst, NULL, w3c2_restore_interleave_worker, &a_rst) == 0);
+                CHECK(pthread_join(t_set, NULL) == 0);
+                CHECK(pthread_join(t_rst, NULL) == 0);
+                CHECK(a_set.rc == 0 && a_rst.rc == 0);
+                CHECK(a_rst.restore_res.lock_acquired && a_rst.restore_res.loaded_count == 1U &&
+                      a_rst.restore_res.applied_count == 1U);
+                CHECK(rmock.restore_upsert_calls == 1 && rmock.stale_restore_overwrites == 0);
+                CHECK(rmock.restore_seen_caps == 0x2222ULL);
+                CHECK(rmock.set_kernel_seq > 0ULL && rmock.set_kernel_seq < rmock.set_save_seq &&
+                      rmock.set_save_seq < rmock.restore_replay_seq);
+                CHECK(rmock.has_entry && rmock.entry.capabilities == 0x2222ULL);
+                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 &&
+                      out_n == 1U && got[0].capabilities == 0x2222ULL);
+            }
+
+            /* 6.5b: Deterministic Restore holds flock mid-replay (v1) while Set (v1->v2) launches -> Set waits, kernel ends at v2 */
+            rmock.mode = 0;
+            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            rmock.mode = 2;
+            rmock.phase1_reached = false;
+            rmock.peer_launching = false;
+            rmock.seq = 0ULL;
+            rmock.set_kernel_seq = 0ULL;
+            rmock.set_save_seq = 0ULL;
+            rmock.restore_replay_seq = 0ULL;
+            rmock.restore_seen_caps = 0ULL;
+            rmock.restore_upsert_calls = 0;
+            rmock.stale_restore_overwrites = 0;
+            {
+                pthread_t t_rst, t_set;
+                struct w3c2_restore_thr_arg a_rst, a_set;
+                memset(&a_rst, 0, sizeof(a_rst));
+                memset(&a_set, 0, sizeof(a_set));
+                a_rst.prof_path = r_prof;
+                a_rst.key_path = r_key;
+                a_rst.mock = &rmock;
+                a_rst.action = 0;
+                a_rst.wait_phase1 = false;
+                a_rst.iters = 1U;
+                a_rst.prof = p1;
+
+                a_set.prof_path = r_prof;
+                a_set.key_path = r_key;
+                a_set.mock = &rmock;
+                a_set.action = 1;
+                a_set.wait_phase1 = true;
+                a_set.iters = 1U;
+                a_set.prof = p2;
+
+                CHECK(pthread_create(&t_rst, NULL, w3c2_restore_interleave_worker, &a_rst) == 0);
+                CHECK(pthread_create(&t_set, NULL, w3c2_restore_interleave_worker, &a_set) == 0);
+                CHECK(pthread_join(t_rst, NULL) == 0);
+                CHECK(pthread_join(t_set, NULL) == 0);
+                CHECK(a_rst.rc == 0 && a_set.rc == 0);
+                CHECK(rmock.stale_restore_overwrites == 0);
+                CHECK(rmock.restore_replay_seq > 0ULL && rmock.restore_replay_seq < rmock.set_kernel_seq &&
+                      rmock.set_kernel_seq < rmock.set_save_seq);
+                CHECK(rmock.has_entry && rmock.entry.capabilities == 0x2222ULL);
+                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 &&
+                      out_n == 1U && got[0].capabilities == 0x2222ULL);
+            }
+
+            /* 6.6a: Deterministic Delete holds flock after kernel delete & before disk save while Restore launches -> 0 stale resurrection */
+            rmock.mode = 0;
+            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            rmock.mode = 3;
+            rmock.phase1_reached = false;
+            rmock.peer_launching = false;
+            rmock.seq = 0ULL;
+            rmock.del_kernel_seq = 0ULL;
+            rmock.del_save_seq = 0ULL;
+            rmock.restore_replay_seq = 0ULL;
+            rmock.restore_upsert_calls = 0;
+            rmock.stale_restore_overwrites = 0;
+            {
+                pthread_t t_del, t_rst;
+                struct w3c2_restore_thr_arg a_del, a_rst;
+                memset(&a_del, 0, sizeof(a_del));
+                memset(&a_rst, 0, sizeof(a_rst));
+                a_del.prof_path = r_prof;
+                a_del.key_path = r_key;
+                a_del.mock = &rmock;
+                a_del.action = 2;
+                a_del.wait_phase1 = false;
+                a_del.iters = 1U;
+                a_del.prof = p1;
+
+                a_rst.prof_path = r_prof;
+                a_rst.key_path = r_key;
+                a_rst.mock = &rmock;
+                a_rst.action = 0;
+                a_rst.wait_phase1 = true;
+                a_rst.iters = 1U;
+                a_rst.prof = p1;
+
+                CHECK(pthread_create(&t_del, NULL, w3c2_restore_interleave_worker, &a_del) == 0);
+                CHECK(pthread_create(&t_rst, NULL, w3c2_restore_interleave_worker, &a_rst) == 0);
+                CHECK(pthread_join(t_del, NULL) == 0);
+                CHECK(pthread_join(t_rst, NULL) == 0);
+                CHECK(a_del.rc == 0 && a_rst.rc == 0);
+                CHECK(a_rst.restore_res.lock_acquired && a_rst.restore_res.loaded_count == 0U &&
+                      a_rst.restore_res.applied_count == 0U);
+                CHECK(rmock.restore_upsert_calls == 0 && rmock.stale_restore_overwrites == 0);
+                CHECK(rmock.del_kernel_seq > 0ULL && rmock.del_kernel_seq < rmock.del_save_seq);
+                CHECK(!rmock.has_entry);
+                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 && out_n == 0U);
+            }
+
+            /* 6.6b: Deterministic Restore holds flock mid-replay while Delete launches -> Delete runs strictly after Restore */
+            rmock.mode = 0;
+            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            rmock.mode = 2;
+            rmock.phase1_reached = false;
+            rmock.peer_launching = false;
+            rmock.seq = 0ULL;
+            rmock.del_kernel_seq = 0ULL;
+            rmock.del_save_seq = 0ULL;
+            rmock.restore_replay_seq = 0ULL;
+            rmock.restore_upsert_calls = 0;
+            rmock.stale_restore_overwrites = 0;
+            {
+                pthread_t t_rst, t_del;
+                struct w3c2_restore_thr_arg a_rst, a_del;
+                memset(&a_rst, 0, sizeof(a_rst));
+                memset(&a_del, 0, sizeof(a_del));
+                a_rst.prof_path = r_prof;
+                a_rst.key_path = r_key;
+                a_rst.mock = &rmock;
+                a_rst.action = 0;
+                a_rst.wait_phase1 = false;
+                a_rst.iters = 1U;
+                a_rst.prof = p1;
+
+                a_del.prof_path = r_prof;
+                a_del.key_path = r_key;
+                a_del.mock = &rmock;
+                a_del.action = 2;
+                a_del.wait_phase1 = true;
+                a_del.iters = 1U;
+                a_del.prof = p1;
+
+                CHECK(pthread_create(&t_rst, NULL, w3c2_restore_interleave_worker, &a_rst) == 0);
+                CHECK(pthread_create(&t_del, NULL, w3c2_restore_interleave_worker, &a_del) == 0);
+                CHECK(pthread_join(t_rst, NULL) == 0);
+                CHECK(pthread_join(t_del, NULL) == 0);
+                CHECK(a_rst.rc == 0 && a_del.rc == 0);
+                CHECK(rmock.stale_restore_overwrites == 0);
+                CHECK(rmock.restore_replay_seq > 0ULL && rmock.restore_replay_seq < rmock.del_kernel_seq &&
+                      rmock.del_kernel_seq < rmock.del_save_seq);
+                CHECK(!rmock.has_entry);
+                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 && out_n == 0U);
+            }
+
+            /* 6.7: 3-thread concurrent Set + Delete + Restore stress on same UID -> 0 stale overwrites & final kernel == disk */
+            rmock.mode = 0;
+            rmock.stress_delay_us = 30;
+            rmock.stale_restore_overwrites = 0;
+            rmock.restore_upsert_calls = 0;
+            rmock.target_uid = 61006U;
+            rmock.has_entry = false;
+            rmock.disk_committed_has_entry = false;
+            rmock.disk_committed_caps = 0ULL;
+            (void)unlink(r_prof);
+            (void)unlink(r_lock);
+            {
+                pthread_t thrs[3];
+                struct w3c2_restore_thr_arg a[3];
+                struct unisu_app_profile base_p = p1;
+                base_p.app_uid = 61006U;
+                memset(a, 0, sizeof(a));
+                for (int k = 0; k < 3; k++) {
+                    a[k].prof_path = r_prof;
+                    a[k].key_path = r_key;
+                    a[k].mock = &rmock;
+                    a[k].action = k; /* 0=restore, 1=set, 2=delete */
+                    a[k].wait_phase1 = false;
+                    a[k].iters = 20U;
+                    a[k].prof = base_p;
+                    CHECK(pthread_create(&thrs[k], NULL, w3c2_restore_interleave_worker, &a[k]) == 0);
+                }
+                for (int k = 0; k < 3; k++) {
+                    CHECK(pthread_join(thrs[k], NULL) == 0);
+                    CHECK(a[k].rc == 0);
+                }
+                CHECK(rmock.stale_restore_overwrites == 0);
+                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0);
+                if (out_n == 0U) {
+                    CHECK(!rmock.has_entry);
+                } else {
+                    CHECK(out_n == 1U && rmock.has_entry);
+                    CHECK(memcmp(&rmock.entry, &got[0], sizeof(got[0])) == 0);
+                }
+            }
+
+            /* 6.8: Lock acquisition failure fails closed (ZERO unlocked replay); replay error releases lock */
+            rmock.stress_delay_us = 0;
+            rmock.target_uid = 61007U;
+            rmock.has_entry = false;
+            (void)unlink(r_prof);
+            (void)unlink(r_lock);
+            {
+                struct unisu_app_profile pa = p1, pb = p2;
+                pa.app_uid = 61007U;
+                pb.app_uid = 61008U;
+                CHECK(unisu_profile_tx_set(r_prof, r_key, &pa, false, &sops, &tr) == 0);
+                CHECK(unisu_profile_tx_set(r_prof, r_key, &pb, false, &sops, &tr) == 0);
+
+                /* Symlink at .lock -> -ELOOP, zero replay calls */
+                rmock.restore_upsert_calls = 0;
+                CHECK(unlink(r_lock) == 0);
+                CHECK(symlink("/nonexistent_w3c2_lock_target", r_lock) == 0);
+                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -ELOOP);
+                CHECK(!rr.lock_acquired && rr.loaded_count == 0U && rr.applied_count == 0U);
+                CHECK(!rr.failed_during_replay && rmock.restore_upsert_calls == 0);
+
+                /* Directory at .lock -> -EISDIR, zero replay calls */
+                CHECK(unlink(r_lock) == 0);
+                CHECK(mkdir(r_lock, 0700) == 0);
+                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -EISDIR);
+                CHECK(!rr.lock_acquired && rr.loaded_count == 0U && rr.applied_count == 0U);
+                CHECK(!rr.failed_during_replay && rmock.restore_upsert_calls == 0);
+                CHECK(rmdir(r_lock) == 0);
+
+                /* Kernel replay failure on 2nd profile reports failed_uid and releases flock cleanly */
+                rmock.restore_upsert_calls = 0;
+                rmock.inject_restore_fail_at = 2;
+                rmock.inject_restore_rc = -EACCES;
+                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -EACCES);
+                CHECK(rr.lock_acquired && rr.loaded_count == 2U && rr.applied_count == 1U);
+                CHECK(rr.failed_during_replay && rr.failed_uid == 61008U);
+
+                rmock.inject_restore_fail_at = 0;
+                rmock.inject_restore_rc = 0;
+                rmock.restore_upsert_calls = 0;
+                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == 0);
+                CHECK(rr.lock_acquired && rr.loaded_count == 2U && rr.applied_count == 2U && !rr.failed_during_replay);
+            }
+
+            pthread_cond_destroy(&rmock.cv);
+            pthread_mutex_destroy(&rmock.mu);
+        }
+    }
+
+    /* ==================== P1-08: Bounded accept4() batch + flood reaping + timely stop ==================== */
+    {
+        struct unisu_sig_reaper reaper;
+        struct sockaddr_un addr;
+        socklen_t addr_len;
+        int srv_fd;
+
+        /* 8.1: Verify single poll step caps accept4() at UNISU_DAEMON_ACCEPT_BATCH_MAX (8) */
+        srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        CHECK(srv_fd >= 0);
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        addr.sun_path[0] = '\0';
+        {
+            int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1U,
+                             "unisu_w3c1_p108_cap_%d", (int)getpid());
+            CHECK(n > 0);
+            addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + (size_t)n);
+        }
+        CHECK(bind(srv_fd, (struct sockaddr *)&addr, addr_len) == 0);
+        CHECK(listen(srv_fd, 64) == 0);
+        CHECK(unisu_reaper_init(&reaper) == 0);
+
+        {
+            int cli_fds[20];
+            struct unisu_daemon_loop_stats st;
+            size_t accepted_cnt = 0U;
+
+            for (int k = 0; k < 20; k++) {
+                cli_fds[k] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                CHECK(cli_fds[k] >= 0);
+                CHECK(connect(cli_fds[k], (struct sockaddr *)&addr, addr_len) == 0);
+            }
+            memset(&st, 0, sizeof(st));
+            CHECK(unisu_daemon_poll_step(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
+                                         w3c1_dummy_on_client_close, &accepted_cnt, &st) == 0);
+            CHECK(accepted_cnt == UNISU_DAEMON_ACCEPT_BATCH_MAX);
+            CHECK(st.accepted_conns == UNISU_DAEMON_ACCEPT_BATCH_MAX && st.batch_capped_rounds == 1U);
+
+            /* Second step accepts next 8, third step drains final 4 */
+            CHECK(unisu_daemon_poll_step(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
+                                         w3c1_dummy_on_client_close, &accepted_cnt, &st) == 0);
+            CHECK(accepted_cnt == 16U && st.batch_capped_rounds == 2U);
+            CHECK(unisu_daemon_poll_step(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
+                                         w3c1_dummy_on_client_close, &accepted_cnt, &st) == 0);
+            CHECK(accepted_cnt == 20U && st.batch_capped_rounds == 2U);
+
+            for (int k = 0; k < 20; k++)
+                close(cli_fds[k]);
+        }
+
+        /* 8.2: Sustained concurrent connection flood + rapid worker exits + SIGTERM interruption -> 0 zombies */
+        {
+            struct w3c1_daemon_flood_ctx fctx;
+            struct unisu_daemon_loop_stats st;
+            int ready_pipe[2] = { -1, -1 };
+            char ready_ch = 0;
+            ssize_t r_ig;
+            pid_t flood_pid;
+
+            memset(&fctx, 0, sizeof(fctx));
+            memset(&st, 0, sizeof(st));
+            fctx.srv_fd = srv_fd;
+            fctx.stop_at_accepted = 24U;
+            g_unisu_reaper_stop = 0;
+
+            CHECK(pipe2(ready_pipe, O_CLOEXEC) == 0);
+            flood_pid = fork();
+            CHECK(flood_pid >= 0);
+            if (flood_pid == 0) {
+                int fds[48];
+                int nopen = 0;
+                char go = 'G';
+                ssize_t w_ig;
+                unisu_reaper_after_fork_child(&reaper);
+                close(srv_fd);
+                close(ready_pipe[0]);
+                /* Pre-queue 48 concurrent connections so srv_fd stays continuously saturated */
+                for (int k = 0; k < 48; k++) {
+                    int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                    if (c < 0)
+                        break;
+                    if (connect(c, (struct sockaddr *)&addr, addr_len) != 0) {
+                        close(c);
+                        break;
+                    }
+                    fds[nopen++] = c;
+                }
+                w_ig = write(ready_pipe[1], &go, 1U);
+                (void)w_ig;
+                close(ready_pipe[1]);
+                for (int k = 0; k < nopen; k++) {
+                    char ch = 0;
+                    ssize_t rd = read(fds[k], &ch, 1U);
+                    (void)rd;
+                    close(fds[k]);
+                }
+                _exit(0);
+            }
+            close(ready_pipe[1]);
+            r_ig = read(ready_pipe[0], &ready_ch, 1U);
+            close(ready_pipe[0]);
+            CHECK(r_ig == 1 && ready_ch == 'G');
+
+            CHECK(unisu_daemon_run_loop(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX,
+                                        w3c1_flood_on_client, &fctx, &st) == 0);
+            CHECK(g_unisu_reaper_stop == 1);
+            CHECK(st.accepted_conns == 24U);
+            CHECK(st.batch_capped_rounds >= 2U);
+            /* Must have already reaped exited workers during the sustained flood (no starvation) */
+            CHECK(st.reaped_children > 0U);
+
+            /* Close listener so flood generator terminates cleanly, then drain any trailing children */
+            close(srv_fd);
+            srv_fd = -1;
+            for (int w = 0; w < 200; w++) {
+                bool any_alive = false;
+                (void)unisu_reaper_drain_and_reap(&reaper);
+                if (kill(flood_pid, 0) == 0 || errno != ESRCH)
+                    any_alive = true;
+                for (size_t k = 0U; k < fctx.spawned; k++) {
+                    if (kill(fctx.worker_pids[k], 0) == 0 || errno != ESRCH)
+                        any_alive = true;
+                }
+                if (!any_alive)
+                    break;
+                usleep(5000);
+            }
+            unisu_reaper_destroy(&reaper);
+            g_unisu_reaper_stop = 0;
+
+            CHECK(kill(flood_pid, 0) != 0 && errno == ESRCH);
+            for (size_t k = 0U; k < fctx.spawned; k++)
+                CHECK(kill(fctx.worker_pids[k], 0) != 0 && errno == ESRCH);
+        }
+        if (srv_fd >= 0)
+            close(srv_fd);
+    }
+
+    /* ==================== P1-09: Phase2 Error Classification & Verified Rollback Accounting ==================== */
+    {
+        /* 9.1: Control channel error classification */
+        struct w3c1_ctl_open_mock om;
+        int out_fd = 99;
+
+        om.ret_val = -ENOENT;
+        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
+        om.ret_val = -ENOSYS;
+        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
+        om.ret_val = -EINVAL;
+        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
+
+        /* Non-absence system errors MUST fail closed even on default control channel */
+        om.ret_val = -EACCES;
+        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EACCES && out_fd == -1);
+        om.ret_val = -EIO;
+        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EIO && out_fd == -1);
+        om.ret_val = -EMFILE;
+        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EMFILE && out_fd == -1);
+
+        /* Explicit --dev MUST fail on -ENOENT too */
+        om.ret_val = -ENOENT;
+        CHECK(p2_open_ctl_checked("/dev/custom_ctl", true, w3c1_ctl_open_cb, &om, &out_fd) == -ENOENT);
+
+        /* 9.2 + 9.3: stat/access EACCES propagation & combined umount+dereg+stage-dir rollback fault injection */
+        {
+            char sys_root[260], mod_dir[260], stage_root[260], pbuf[360];
+            struct p2_mod_ctx *ctx = (struct p2_mod_ctx *)calloc(1U, sizeof(*ctx));
+            struct w3c1_p2_fault_state fs;
+            struct p2_ops ops;
+            struct p2_rollback_result rb;
+
+            CHECK(ctx != NULL);
+            snprintf(sys_root, sizeof(sys_root), "%s/p09_sys", root_dir);
+            snprintf(mod_dir, sizeof(mod_dir), "%s/p09_mod", root_dir);
+            snprintf(stage_root, sizeof(stage_root), "%s/p09_stg", root_dir);
+
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_ovl", sys_root);
+            CHECK(p2_mkdir_p_checked(pbuf, 0755) == 0);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_rep", sys_root);
+            CHECK(p2_mkdir_p_checked(pbuf, 0755) == 0);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/a.conf", sys_root);
+            w3c_write_file_or_die(pbuf, "orig", 0644);
+
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_ovl", mod_dir);
+            CHECK(p2_mkdir_p_checked(pbuf, 0755) == 0);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_rep", mod_dir);
+            CHECK(p2_mkdir_p_checked(pbuf, 0755) == 0);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/a.conf", mod_dir);
+            w3c_write_file_or_die(pbuf, "mod", 0644);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_ovl/new.txt", mod_dir);
+            w3c_write_file_or_die(pbuf, "ovl", 0644);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_rep/.replace", mod_dir);
+            w3c_write_file_or_die(pbuf, "", 0644);
+            snprintf(pbuf, sizeof(pbuf), "%s/system/etc/sub_rep/only.txt", mod_dir);
+            w3c_write_file_or_die(pbuf, "rep", 0644);
+
+            memset(&ops, 0, sizeof(ops));
+            ops.mount_fn = w3c1_p2_f_mount;
+            ops.umount2_fn = w3c1_p2_f_umount2;
+            ops.reg_mount_fn = w3c1_p2_f_reg_mount;
+            ops.stat_fn = w3c1_p2_f_stat;
+            ops.access_fn = w3c1_p2_f_access;
+            ops.remove_tree_fn = w3c1_p2_f_remove_tree;
+            ops.udata = &fs;
+
+            /* 9.2a: stat EACCES on part_roots scan propagates -EACCES instead of treating as missing */
+            memset(ctx, 0, sizeof(*ctx));
+            memset(&fs, 0, sizeof(fs));
+            fs.stat_fail_substr = "/vendor";
+            fs.stat_fail_rc = -EACCES;
+            ctx->mod_count = 1U;
+            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            ctx->ctl_fd = -1;
+            ctx->ops = &ops;
+            CHECK(p2_apply_part_roots_checked(ctx) == -EACCES);
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EACCES, &rb) == 0);
+            CHECK(rb.actual_rolled_back == 3U && rb.residual_count == 0U);
+
+            /* 9.2b: stat EACCES inside overlay layer collection (955-968) propagates -EACCES */
+            memset(ctx, 0, sizeof(*ctx));
+            memset(&fs, 0, sizeof(fs));
+            fs.stat_fail_substr = "sub_ovl";
+            fs.stat_fail_rc = -EACCES;
+            ctx->mod_count = 1U;
+            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            ctx->ctl_fd = -1;
+            ctx->ops = &ops;
+            CHECK(p2_mount_subtree_checked(ctx, "system") == -EACCES);
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EACCES, &rb) == 0);
+
+            /* 9.2c: access EACCES inside bind winner scan (1104-1108) propagates -EACCES */
+            memset(ctx, 0, sizeof(*ctx));
+            memset(&fs, 0, sizeof(fs));
+            fs.access_fail_substr = "a.conf";
+            fs.access_fail_rc = -EACCES;
+            ctx->mod_count = 1U;
+            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            ctx->ctl_fd = -1;
+            ctx->ops = &ops;
+            CHECK(p2_mount_subtree_checked(ctx, "system") == -EACCES);
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EACCES, &rb) == 0);
+
+            /* 9.2d: Real filesystem EACCES check when running non-root */
+            if (geteuid() != 0) {
+                char noacc_dir[320];
+                char noacc_child[360];
+                bool exists_out = false;
+                snprintf(noacc_dir, sizeof(noacc_dir), "%s/noacc_parent", root_dir);
+                snprintf(noacc_child, sizeof(noacc_child), "%s/flag", noacc_dir);
+                CHECK(p2_mkdir_p_checked(noacc_dir, 0700) == 0);
+                w3c_write_file_or_die(noacc_child, "x", 0600);
+                CHECK(chmod(noacc_dir, 0000) == 0);
+                CHECK(p2_ops_access_exists_checked(NULL, noacc_child, &exists_out) == -EACCES);
+                CHECK(p2_stat_dir_exists_checked(NULL, noacc_child, &exists_out) == -EACCES);
+                CHECK(chmod(noacc_dir, 0700) == 0);
+            }
+
+            /* 9.3: Combined fault injection: umount fail + dereg fail + stage dir cleanup fail */
+            memset(ctx, 0, sizeof(*ctx));
+            memset(&fs, 0, sizeof(fs));
+            ctx->mod_count = 1U;
+            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            ctx->ctl_fd = -1;
+            ctx->ops = &ops;
+            CHECK(p2_mount_subtree_checked(ctx, "system") == 0);
+            CHECK(ctx->applied_count == 3U && ctx->stage_dir_count == 1U);
+
+            fs.umount_fail_substr = "sub_rep";
+            fs.umount_fail_rc = -EBUSY;
+            fs.dereg_fail_substr = "sub_ovl";
+            fs.dereg_fail_rc = -EACCES;
+            fs.remove_tree_fail_rc = -EPERM;
+
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EIO, &rb) != 0);
+            CHECK(rb.primary_rc == -EIO);
+            CHECK(rb.first_umount_rc == -EBUSY);
+            CHECK(rb.first_dereg_rc == -EACCES);
+            CHECK(rb.first_stage_rc == -EPERM);
+            CHECK(rb.first_rollback_rc == -EBUSY || rb.first_rollback_rc == -EACCES);
+            CHECK(rb.attempted_mounts == 3U);
+            CHECK(rb.actual_rolled_back == 1U);
+            CHECK(rb.residual_mounts == 2U && ctx->applied_count == 2U);
+            CHECK(ctx->ovl_count == 1U && ctx->bind_count == 0U);
+            CHECK(rb.attempted_stage_dirs == 1U && rb.cleaned_stage_dirs == 0U &&
+                  rb.residual_stage_dirs == 1U && ctx->stage_dir_count == 1U);
+            CHECK(rb.residual_count == 3U);
+
+            /* Clear faults and retry rollback: cleans remaining 2 mounts + 1 stage dir to 0 residual */
+            fs.umount_fail_rc = 0;
+            fs.dereg_fail_rc = 0;
+            fs.remove_tree_fail_rc = 0;
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EIO, &rb) == 0);
+            CHECK(rb.actual_rolled_back == 2U && rb.cleaned_stage_dirs == 1U);
+            CHECK(rb.residual_count == 0U && ctx->applied_count == 0U &&
+                  ctx->stage_dir_count == 0U && ctx->ovl_count == 0U && ctx->bind_count == 0U);
+
+            /* 9.4: Inline rollback umount failure on failed remount retains residual entry cleanly */
+            memset(ctx, 0, sizeof(*ctx));
+            memset(&fs, 0, sizeof(fs));
+            fs.remount_fail_rc = -EROFS;
+            fs.umount_fail_substr = "/";
+            fs.umount_fail_rc = -EPERM;
+            ctx->mod_count = 1U;
+            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            ctx->ctl_fd = -1;
+            ctx->ops = &ops;
+            CHECK(p2_mount_subtree_checked(ctx, "system") == -EROFS);
+            CHECK(ctx->applied_count >= 1U);
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EROFS, &rb) == -EPERM);
+            CHECK(rb.primary_rc == -EROFS && rb.first_umount_rc == -EPERM && rb.residual_mounts >= 1U);
+            fs.umount_fail_rc = 0;
+            CHECK(p2_rollback_applied_mounts_ex(ctx, -EROFS, &rb) == 0);
+            CHECK(rb.residual_count == 0U && ctx->applied_count == 0U && ctx->stage_dir_count == 0U);
+            free(ctx);
+        }
+    }
+
+    /* ==================== P1-10: Stage EROFS 3-State Compensation & Anti-Foreign-Umount ==================== */
+    {
+        char img_p[250], man_p[250], mnt_p[250];
+        uint8_t img_bytes[8192];
+        struct unisu_stage_manifest_v1 man;
+        struct unisu_stage_test_ops tops;
+        struct unisu_stage_mount_status st;
+
+        snprintf(img_p, sizeof(img_p), "%s/st10.erofs", root_dir);
+        snprintf(man_p, sizeof(man_p), "%s/st10.man", root_dir);
+        snprintf(mnt_p, sizeof(mnt_p), "%s/st10_mnt", root_dir);
+        CHECK(p2_mkdir_p_checked(mnt_p, 0755) == 0);
+
+        memset(img_bytes, 0, sizeof(img_bytes));
+        img_bytes[1024] = 0xE2U;
+        img_bytes[1025] = 0xE1U;
+        img_bytes[1026] = 0xF5U;
+        img_bytes[1027] = 0xE0U;
+        img_bytes[1024 + 12] = 12U;
+        {
+            int fd = open(img_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            CHECK(fd >= 0);
+            CHECK(write(fd, img_bytes, sizeof(img_bytes)) == (ssize_t)sizeof(img_bytes));
+            close(fd);
+            CHECK(chmod(img_p, 0444) == 0);
+        }
+        memset(&man, 0, sizeof(man));
+        man.magic = UNISU_STAGE_MANIFEST_MAGIC;
+        man.version = UNISU_STAGE_MANIFEST_VERSION;
+        man.flags = UNISU_STAGE_FLAG_STRICT_RO;
+        man.image_size = sizeof(img_bytes);
+        man.file_count = 1U;
+        unisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
+        CHECK(unisu_stage_manifest_save(man_p, NULL, &man) == 0);
+
+        memset(&tops, 0, sizeof(tops));
+        tops.flock_fn = w3c_stage_mock_flock;
+        tops.setup_loop_fn = w3c_stage_mock_setup_loop;
+        tops.mount_fn = w3c_stage_mock_mount;
+        tops.umount2_fn = w3c_stage_mock_umount2;
+        tops.count_mounts_fn = w3c_stage_mock_count_mounts;
+        tops.ctl_reg_fn = w3c_stage_mock_ctl_reg;
+        unisu_stage_test_set_ops(&tops);
+
+        /* 10.1: mcnt < 0 + umount succeeds but post-verify mountinfo still fails -> INDETERMINATE */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = -EIO;
+        g_w3c_stage_st.count_mounts_seq[2] = -EIO;
+        g_w3c_stage_st.count_mounts_len = 3;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(st.primary_rc == -EIO && st.rollback_rc == -EIO);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_MOUNTINFO_READ && st.rollback_umount_attempted);
+        CHECK(strcmp(unisu_stage_rollback_state_name(st.rollback_state), "INDETERMINATE") == 0);
+
+        /* 10.2: mcnt < 0 + umount FAILS (-EPERM) -> RESIDUAL (rollback error preserved!) */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = -EIO;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.umount0_errno = EPERM;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(st.primary_rc == -EIO && st.rollback_rc == -EPERM);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL && st.rollback_umount_attempted);
+
+        /* 10.3: mcnt < 0 + umount succeeds AND post-verify mountinfo recovers to 0 -> CLEANED */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = -EIO;
+        g_w3c_stage_st.count_mounts_seq[2] = 0;
+        g_w3c_stage_st.count_mounts_len = 3;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(st.primary_rc == -EIO && st.rollback_rc == 0 && st.rollback_state == UNISU_STAGE_RB_CLEANED);
+
+        /* 10.4: mcnt == 0 after mount() succeeded -> INDETERMINATE (unobserved, no blind umount) */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 0;
+        g_w3c_stage_st.count_mounts_len = 2;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(st.primary_rc == -EIO && st.rollback_rc == 0);
+        CHECK(st.observed_mount_count == 0 && !st.rollback_umount_attempted && g_w3c_stage_st.umount_calls == 0);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
+
+        /* 10.5: mcnt > 1 with FOREIGN top device -> MUST NOT umount foreign mount, report RESIDUAL */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 2;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop_foreign");
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EBUSY);
+        CHECK(g_w3c_stage_st.umount_calls == 0 && !st.rollback_umount_attempted);
+        CHECK(st.foreign_top_mount && st.primary_rc == -EBUSY && st.rollback_rc == -EPERM);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+        CHECK(strcmp(st.observed_top_dev, "/dev/loop_foreign") == 0);
+
+        /* 10.6: mcnt > 1 with OUR top device -> safely unmounts top mount and verifies depth dropped -> CLEANED */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 2;
+        g_w3c_stage_st.count_mounts_seq[2] = 1;
+        g_w3c_stage_st.count_mounts_len = 3;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev_seq[1], "/dev/loop99");
+        strcpy(g_w3c_stage_st.count_dev_seq[2], "/dev/loop_under");
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EBUSY);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && st.rollback_umount_attempted && !st.foreign_top_mount);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP);
+        CHECK(st.rollback_rc == 0 && st.rollback_state == UNISU_STAGE_RB_CLEANED);
+
+        /* 10.7: mcnt == 1 but device mismatch -> MUST NOT blind-umount foreign device, report RESIDUAL */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop_other");
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(g_w3c_stage_st.umount_calls == 0 && !st.rollback_umount_attempted);
+        CHECK(st.foreign_top_mount && st.primary_rc == -EIO && st.rollback_rc == -EPERM);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+
+        /* 10.8: Kernel registration fails (-ENOSPC) AND rollback umount fails (-EACCES) -> both errors preserved + RESIDUAL */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_len = 2;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        g_w3c_stage_st.umount0_errno = EACCES;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked && !g_w3c_stage_st.lock_held);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EACCES);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_CTL_REGISTER);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+
+        /* 10.9: Kernel registration fails (-ENOSPC), umount succeeds, post-verify confirms 0 -> CLEANED */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_seq[2] = 0;
+        g_w3c_stage_st.count_mounts_len = 3;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == 0 && st.rollback_state == UNISU_STAGE_RB_CLEANED);
+
+        /* 10.10: Kernel registration fails (-ENOSPC), umount returns 0 but mount still present -> RESIDUAL */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_seq[2] = 1;
+        g_w3c_stage_st.count_mounts_len = 3;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EBUSY && st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+
+        /* 10.11: Kernel registration fails (-ENOSPC) + rollback umount returns -EINVAL + recheck mcnt==0 -> preserve BOTH errors & INDETERMINATE (never CLEANED) */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_seq[2] = 0;
+        g_w3c_stage_st.count_mounts_len = 3;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        g_w3c_stage_st.umount0_errno = EINVAL;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked && !g_w3c_stage_st.lock_held);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL);
+        CHECK(st.fail_reason == UNISU_STAGE_FAIL_CTL_REGISTER && st.rollback_umount_attempted);
+        CHECK(st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
+        CHECK(st.rollback_state != UNISU_STAGE_RB_CLEANED);
+        CHECK(strcmp(unisu_stage_rollback_state_name(st.rollback_state), "INDETERMINATE") == 0);
+
+        /* 10.11b: Registration fails (-ENOSPC) + umount -EINVAL + recheck mcnt==1 -> preserve -EINVAL & RESIDUAL */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_seq[2] = 1;
+        g_w3c_stage_st.count_mounts_len = 3;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        g_w3c_stage_st.umount0_errno = EINVAL;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL && st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+
+        /* 10.11c: Registration fails (-ENOSPC) + umount(0) -EBUSY + umount(MNT_DETACH) -EINVAL + recheck mcnt==0 -> preserve -EINVAL & INDETERMINATE */
+        memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
+        g_w3c_stage_st.count_mounts_seq[0] = 0;
+        g_w3c_stage_st.count_mounts_seq[1] = 1;
+        g_w3c_stage_st.count_mounts_seq[2] = 0;
+        g_w3c_stage_st.count_mounts_len = 3;
+        g_w3c_stage_st.count_ro_erofs = true;
+        strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
+        g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
+        g_w3c_stage_st.umount0_errno = EBUSY;
+        g_w3c_stage_st.umount_detach_errno = EINVAL;
+        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(g_w3c_stage_st.umount_calls == 2);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL && st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
+
+        unisu_stage_test_set_ops(NULL);
+        (void)chmod(img_p, 0644);
+        (void)chmod(man_p, 0644);
+    }
+
+    CHECK(p2_remove_tree_safe_checked(root_dir) == 0);
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+/* ============================================================================
+ * Suite 47 (baseline.2): P1-12 Full Method Identity Isolation & Oversized Name
+ * Rejection + P1-13 JS Trampoline Generation Handle & Deferred Reclamation
+ * ============================================================================ */
+
+static int64_t w3c2_base_mod_a(void *this_obj, uint32_t argc, const int64_t *argv, int32_t *out_exc)
+{
+    (void)this_obj;
+    if (out_exc)
+        *out_exc = 0;
+    return (argc >= 1U && argv) ? (argv[0] + 1000) : 1000;
+}
+
+static int64_t w3c2_base_mod_b(void *this_obj, uint32_t argc, const int64_t *argv, int32_t *out_exc)
+{
+    (void)this_obj;
+    if (out_exc)
+        *out_exc = 0;
+    return (argc >= 1U && argv) ? (argv[0] + 2000) : 2000;
+}
+
+static int64_t w3c2_base_mod_c(void *this_obj, uint32_t argc, const int64_t *argv, int32_t *out_exc)
+{
+    (void)this_obj;
+    if (out_exc)
+        *out_exc = 0;
+    return (argc >= 1U && argv) ? (argv[0] + 3000) : 3000;
+}
+
+static int64_t w3c2_hook_add_77(arkposed_invocation_t *chain, void *udata)
+{
+    (void)udata;
+    return arkposed_chain_proceed(chain) + 77;
+}
+
+static atomic_int g_w3c2_cb_a_calls;
+static atomic_int g_w3c2_cb_b_calls;
+static atomic_int g_w3c2_cb_c_calls;
+
+static arkposed_napi_value_t w3c2_napi_cb_a(arkposed_napi_env_t env, arkposed_napi_cb_info_t info)
+{
+    (void)env;
+    atomic_fetch_add(&g_w3c2_cb_a_calls, 1);
+    return (arkposed_napi_value_t)((uintptr_t)info + 0x1000U);
+}
+
+static arkposed_napi_value_t w3c2_napi_cb_b(arkposed_napi_env_t env, arkposed_napi_cb_info_t info)
+{
+    (void)env;
+    atomic_fetch_add(&g_w3c2_cb_b_calls, 1);
+    return (arkposed_napi_value_t)((uintptr_t)info + 0x2000U);
+}
+
+static arkposed_napi_value_t w3c2_napi_cb_c(arkposed_napi_env_t env, arkposed_napi_cb_info_t info)
+{
+    (void)env;
+    atomic_fetch_add(&g_w3c2_cb_c_calls, 1);
+    return (arkposed_napi_value_t)((uintptr_t)info + 0x3000U);
+}
+
+static void w3c2_napi_after_plus_5(arkposed_native_call_ctx_t *ctx, void *udata)
+{
+    (void)udata;
+    ctx->result = (void *)((uintptr_t)ctx->result + 5U);
+    ctx->replace_result = true;
+}
+
+struct w3c2_tramp_inflight_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            entered;
+    bool            release_now;
+    uint64_t        handle;
+    int             invoke_rc;
+    uintptr_t       invoke_res;
+};
+
+static arkposed_napi_value_t w3c2_napi_blocking_cb(arkposed_napi_env_t env, arkposed_napi_cb_info_t info)
+{
+    struct w3c2_tramp_inflight_gate *g = (struct w3c2_tramp_inflight_gate *)info;
+
+    (void)env;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release_now)
+        pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+    return (arkposed_napi_value_t)(uintptr_t)0x900DU;
+}
+
+static void *w3c2_tramp_inflight_caller(void *arg)
+{
+    struct w3c2_tramp_inflight_gate *g = (struct w3c2_tramp_inflight_gate *)arg;
+    arkposed_napi_value_t res = NULL;
+
+    g->invoke_rc = arkposed_napi_tramp_invoke_checked(g->handle, NULL, (arkposed_napi_cb_info_t)g, &res);
+    g->invoke_res = (uintptr_t)res;
+    return NULL;
+}
+
+struct w3c2_tramp_race_ctx {
+    uint64_t                 stale_handle;
+    arkposed_napi_callback_t stale_tramp;
+    uint64_t                 live_handle;
+    atomic_int               stop;
+    atomic_int               stale_wrong_hits;
+    atomic_int               live_ok_calls;
+    atomic_int               live_wrong_vals;
+    atomic_int               stale_estale_cnt;
+};
+
+static void *w3c2_tramp_stale_reader(void *arg)
+{
+    struct w3c2_tramp_race_ctx *c = (struct w3c2_tramp_race_ctx *)arg;
+
+    for (int i = 0; i < 400 && !atomic_load(&c->stop); i++) {
+        arkposed_napi_value_t out = NULL;
+        int rc = arkposed_napi_tramp_invoke_checked(c->stale_handle, NULL,
+                                                    (arkposed_napi_cb_info_t)(uintptr_t)1U, &out);
+        if (rc == -ESTALE)
+            atomic_fetch_add(&c->stale_estale_cnt, 1);
+        else
+            atomic_fetch_add(&c->stale_wrong_hits, 1);
+
+        if (c->stale_tramp) {
+            errno = 0;
+            arkposed_napi_value_t raw = c->stale_tramp(NULL, (arkposed_napi_cb_info_t)(uintptr_t)2U);
+            if (raw != NULL || errno != ESTALE)
+                atomic_fetch_add(&c->stale_wrong_hits, 1);
+        }
+    }
+    return NULL;
+}
+
+static void *w3c2_tramp_live_caller(void *arg)
+{
+    struct w3c2_tramp_race_ctx *c = (struct w3c2_tramp_race_ctx *)arg;
+
+    for (int i = 0; i < 400 && !atomic_load(&c->stop); i++) {
+        arkposed_napi_value_t out = NULL;
+        int rc = arkposed_napi_tramp_invoke_checked(c->live_handle, NULL,
+                                                    (arkposed_napi_cb_info_t)(uintptr_t)7U, &out);
+        if (rc == 0) {
+            if ((uintptr_t)out == 0x2007U)
+                atomic_fetch_add(&c->live_ok_calls, 1);
+            else
+                atomic_fetch_add(&c->live_wrong_vals, 1);
+        } else if (rc != -ESTALE) {
+            atomic_fetch_add(&c->live_wrong_vals, 1);
+        }
+    }
+    return NULL;
+}
+
+static void *w3c2_tramp_churn_worker(void *arg)
+{
+    atomic_int *errs = (atomic_int *)arg;
+
+    for (int i = 0; i < 80; i++) {
+        arkposed_napi_callback_t tr = NULL;
+        uint64_t h = 0ULL;
+        int rc = arkposed_napi_tramp_acquire("churnFn", w3c2_napi_cb_c, (void *)(uintptr_t)(i + 1U), &tr, &h);
+        if (rc == 0) {
+            arkposed_napi_value_t out = NULL;
+            int irc = arkposed_napi_tramp_invoke_checked(h, NULL, (arkposed_napi_cb_info_t)(uintptr_t)3U, &out);
+            if (irc == 0 && (uintptr_t)out != 0x3003U)
+                atomic_fetch_add(errs, 1);
+            else if (irc != 0 && irc != -ESTALE)
+                atomic_fetch_add(errs, 1);
+            int rrc = arkposed_napi_tramp_release(h);
+            if (rrc != 0)
+                atomic_fetch_add(errs, 1);
+        } else if (rc != -ENOSPC) {
+            atomic_fetch_add(errs, 1);
+        }
+    }
+    return NULL;
+}
+
+static atomic_int g_w3c21_js_err_throws = 0;
+static char g_w3c21_last_js_err_code[64];
+
+static int w3c21_mock_throw_error(arkposed_napi_env_t env, const char *code, const char *msg)
+{
+    (void)msg;
+    if (!env)
+        return -1;
+    atomic_fetch_add(&g_w3c21_js_err_throws, 1);
+    if (code)
+        snprintf(g_w3c21_last_js_err_code, sizeof(g_w3c21_last_js_err_code), "%s", code);
+    return 0;
+}
+
+typedef int (*w3c22_rt_get_cb_info_fn_t)(arkposed_napi_env_t, arkposed_napi_cb_info_t,
+                                         size_t *, arkposed_napi_value_t *,
+                                         arkposed_napi_value_t *, void **);
+static w3c22_rt_get_cb_info_fn_t g_w3c22_rt_get_cb_info = NULL;
+static void *g_w3c22_orig_cb_seen_data = NULL;
+static atomic_int g_w3c22_tok_cb_calls = 0;
+static void *g_w3c22_override_cb_data = NULL;
+
+static int w3c22_mock_get_cb_data(arkposed_napi_env_t env,
+                                  arkposed_napi_cb_info_t info,
+                                  void **out_data)
+{
+    (void)env;
+    (void)info;
+    if (!out_data || !g_w3c22_override_cb_data)
+        return -ENOENT;
+    *out_data = g_w3c22_override_cb_data;
+    return 0;
+}
+
+static arkposed_napi_value_t w3c22_napi_cb_read_data(arkposed_napi_env_t env,
+                                                     arkposed_napi_cb_info_t info)
+{
+    void *seen = (void *)(uintptr_t)0xBAD0ULL;
+
+    atomic_fetch_add(&g_w3c22_tok_cb_calls, 1);
+    if (g_w3c22_rt_get_cb_info &&
+        g_w3c22_rt_get_cb_info(env, info, NULL, NULL, NULL, &seen) == 0) {
+        g_w3c22_orig_cb_seen_data = seen;
+    } else {
+        g_w3c22_orig_cb_seen_data = (void *)(uintptr_t)0xDEADULL;
+    }
+    return (arkposed_napi_value_t)(uintptr_t)(0x5000U + (uintptr_t)info);
+}
+
+struct w3c23_created_fn_rec {
+    char                  name[64];
+    arkposed_napi_value_t fn;
+};
+
+static struct w3c23_created_fn_rec g_w3c23_created_fns[32];
+static size_t g_w3c23_created_fn_pos = 0U;
+static int (*g_w3c23_real_vm_create)(arkposed_napi_env_t, const char *, size_t,
+                                     arkposed_napi_callback_t, void *,
+                                     arkposed_napi_value_t *) = NULL;
+static arkposed_napi_add_finalizer_fn_t g_w3c23_real_vm_add_fin = NULL;
+static int g_w3c23_force_create_mode = 0;
+static arkposed_napi_value_t g_w3c23_forced_fn_val = NULL;
+static int g_w3c23_partial_fin_limit = 0;
+static int g_w3c23_partial_fin_seen = 0;
+
+static void w3c23_reset_created_fn_log(void)
+{
+    memset(g_w3c23_created_fns, 0, sizeof(g_w3c23_created_fns));
+    g_w3c23_created_fn_pos = 0U;
+}
+
+static arkposed_napi_value_t w3c23_lookup_created_fn(const char *name)
+{
+    if (!name)
+        return NULL;
+    for (size_t step = 0U; step < 32U; step++) {
+        size_t idx = (g_w3c23_created_fn_pos + 32U - 1U - step) % 32U;
+        if (g_w3c23_created_fns[idx].fn != NULL &&
+            strcmp(g_w3c23_created_fns[idx].name, name) == 0) {
+            return g_w3c23_created_fns[idx].fn;
+        }
+    }
+    return NULL;
+}
+
+static int w3c23_capture_create_delegate(arkposed_napi_env_t env, const char *name, size_t len,
+                                         arkposed_napi_callback_t cb, void *data,
+                                         arkposed_napi_value_t *res)
+{
+    int rc;
+
+    if (g_w3c23_force_create_mode == 1) {
+        if (res)
+            *res = g_w3c23_forced_fn_val;
+        return 0;
+    }
+    if (!g_w3c23_real_vm_create)
+        return -1;
+    rc = g_w3c23_real_vm_create(env, name, len, cb, data, res);
+    if (rc == 0 && name && res && *res) {
+        size_t idx = g_w3c23_created_fn_pos % 32U;
+        size_t cl = (len == (size_t)-1) ? strnlen(name, 63U) : (len < 63U ? len : 63U);
+        memcpy(g_w3c23_created_fns[idx].name, name, cl);
+        g_w3c23_created_fns[idx].name[cl] = '\0';
+        g_w3c23_created_fns[idx].fn = *res;
+        g_w3c23_created_fn_pos = (idx + 1U) % 32U;
+    }
+    return rc;
+}
+
+static int w3c23_partial_fail_add_finalizer(arkposed_napi_env_t env,
+                                            arkposed_napi_value_t js_object,
+                                            void *native_object,
+                                            arkposed_napi_finalize_cb_t finalize_cb,
+                                            void *finalize_hint,
+                                            void **result)
+{
+    g_w3c23_partial_fin_seen++;
+    if (g_w3c23_partial_fin_seen > g_w3c23_partial_fin_limit)
+        return -1;
+    if (!g_w3c23_real_vm_add_fin)
+        return -1;
+    return g_w3c23_real_vm_add_fin(env, js_object, native_object, finalize_cb, finalize_hint, result);
+}
+
+static int w3c23_noop_get_named_property(arkposed_napi_env_t env,
+                                         arkposed_napi_value_t object,
+                                         const char *utf8name,
+                                         arkposed_napi_value_t *result)
+{
+    (void)env;
+    (void)object;
+    (void)utf8name;
+    if (result)
+        *result = NULL;
+    return -ENOENT;
+}
+
+extern void arkposed_test_clear_orig_napi_create_fn(void);
+
+static int g_w3c24_get_prop_mode = 0;
+static int g_w3c24_get_prop_calls = 0;
+static arkposed_napi_value_t g_w3c24_get_prop_vals[4] = { NULL, NULL, NULL, NULL };
+
+static int w3c24_mock_get_named_property(arkposed_napi_env_t env,
+                                         arkposed_napi_value_t object,
+                                         const char *utf8name,
+                                         arkposed_napi_value_t *result)
+{
+    int call_idx = g_w3c24_get_prop_calls++;
+
+    (void)env;
+    (void)object;
+    (void)utf8name;
+    if (result)
+        *result = NULL;
+    if (g_w3c24_get_prop_mode == 0)
+        return -EIO;
+    if (g_w3c24_get_prop_mode == 1) {
+        if (call_idx == 0 && result) {
+            *result = g_w3c24_get_prop_vals[0];
+            return 0;
+        }
+        return -EIO;
+    }
+    if (call_idx >= 0 && call_idx < 4 && result) {
+        *result = g_w3c24_get_prop_vals[call_idx];
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static void test_wave3c2_p1_12_13_arkposed_identity_and_tramp_gen(void)
+{
+    int fd_before = count_open_fds();
+
+    /* === P1-12: Full SDK MethodDescriptor identity isolation & oversized-name rejection === */
+    {
+        uint32_t tid_a = 999U, tid_b = 999U, tid_b_same = 999U;
+        uint32_t tid_pkg = 999U, tid_cls = 999U, tid_sig = 999U;
+        uint64_t h_a = 0ULL;
+        int64_t argv[1] = { 5 };
+        int32_t exc = 0;
+
+        CHECK(arkposed_runtime_init() == 0);
+
+        /* Same record_name + method_name across different abc_modules MUST NOT collide */
+        arkposed_method_desc_t d_a = {
+            .abc_module  = "featureA/ets/modules.abc",
+            .record_name = "&src/main/ets/SharedSvc&",
+            .method_name = "compute",
+            .base_fn     = w3c2_base_mod_a,
+            .bundle_name = "com.uniohos.app",
+            .class_name  = "WalletService",
+            .signature   = "(number)=>number",
+        };
+        arkposed_method_desc_t d_b = d_a;
+        d_b.abc_module = "featureB/ets/modules.abc";
+        d_b.base_fn = w3c2_base_mod_b;
+
+        CHECK(arkposed_register_target(&d_a, &tid_a) == 0);
+        CHECK(arkposed_register_target(&d_b, &tid_b) == 0);
+        CHECK(tid_a != tid_b);
+
+        /* Hook only module A and confirm module B stays 100% isolated */
+        CHECK(arkposed_hook_method(tid_a, 50, w3c2_hook_add_77, NULL, &h_a) == 0);
+        CHECK(arkposed_dispatch_call(tid_a, NULL, 1U, argv, &exc) == 1082 && exc == 0);
+        CHECK(arkposed_dispatch_call(tid_b, NULL, 1U, argv, &exc) == 2005 && exc == 0);
+
+        /* Exact full-identity re-registration reuses existing target_id and updates base_fn */
+        d_b.base_fn = w3c2_base_mod_c;
+        CHECK(arkposed_register_target(&d_b, &tid_b_same) == 0);
+        CHECK(tid_b_same == tid_b);
+        CHECK(arkposed_dispatch_call(tid_b, NULL, 1U, argv, &exc) == 3005 && exc == 0);
+        CHECK(arkposed_dispatch_call(tid_a, NULL, 1U, argv, &exc) == 1082 && exc == 0);
+
+        /* Different bundle_name, class_name, or signature MUST each get distinct target_id */
+        arkposed_method_desc_t d_pkg = d_a;
+        d_pkg.bundle_name = "com.uniohos.other";
+        d_pkg.base_fn = w3c2_base_mod_b;
+        CHECK(arkposed_register_target(&d_pkg, &tid_pkg) == 0);
+        CHECK(tid_pkg != tid_a && tid_pkg != tid_b);
+
+        arkposed_method_desc_t d_cls = d_a;
+        d_cls.class_name = "BillingService";
+        d_cls.base_fn = w3c2_base_mod_b;
+        CHECK(arkposed_register_target(&d_cls, &tid_cls) == 0);
+        CHECK(tid_cls != tid_a && tid_cls != tid_pkg);
+
+        arkposed_method_desc_t d_sig = d_a;
+        d_sig.signature = "(number,string)=>number";
+        d_sig.base_fn = w3c2_base_mod_b;
+        CHECK(arkposed_register_target(&d_sig, &tid_sig) == 0);
+        CHECK(tid_sig != tid_a && tid_sig != tid_cls);
+
+        /* Missing/empty required identity fields MUST return -EINVAL */
+        arkposed_method_desc_t d_bad = d_a;
+        d_bad.abc_module = NULL;
+        CHECK(arkposed_register_target(&d_bad, &tid_b_same) == -EINVAL);
+        d_bad.abc_module = "";
+        CHECK(arkposed_register_target(&d_bad, &tid_b_same) == -EINVAL);
+        d_bad = d_a;
+        d_bad.record_name = "";
+        CHECK(arkposed_register_target(&d_bad, &tid_b_same) == -EINVAL);
+        d_bad = d_a;
+        d_bad.method_name = "";
+        CHECK(arkposed_register_target(&d_bad, &tid_b_same) == -EINVAL);
+
+        /* Oversized inputs MUST return -ENAMETOOLONG (never silently truncate and collide) */
+        char over_mod[ARKPOSED_MAX_ABC_MODULE_LEN + 8U];
+        char over_rec[ARKPOSED_MAX_RECORD_NAME_LEN + 8U];
+        char over_mth[ARKPOSED_MAX_METHOD_NAME_LEN + 8U];
+        char over_bnd[ARKPOSED_MAX_BUNDLE_NAME_LEN + 8U];
+        char over_cls[ARKPOSED_MAX_CLASS_NAME_LEN + 8U];
+        char over_sig[ARKPOSED_MAX_SIGNATURE_LEN + 8U];
+        char max_mod[ARKPOSED_MAX_ABC_MODULE_LEN];
+
+        memset(over_mod, 'm', ARKPOSED_MAX_ABC_MODULE_LEN);
+        over_mod[ARKPOSED_MAX_ABC_MODULE_LEN] = '\0';
+        memset(over_rec, 'r', ARKPOSED_MAX_RECORD_NAME_LEN);
+        over_rec[ARKPOSED_MAX_RECORD_NAME_LEN] = '\0';
+        memset(over_mth, 'f', ARKPOSED_MAX_METHOD_NAME_LEN);
+        over_mth[ARKPOSED_MAX_METHOD_NAME_LEN] = '\0';
+        memset(over_bnd, 'b', ARKPOSED_MAX_BUNDLE_NAME_LEN);
+        over_bnd[ARKPOSED_MAX_BUNDLE_NAME_LEN] = '\0';
+        memset(over_cls, 'c', ARKPOSED_MAX_CLASS_NAME_LEN);
+        over_cls[ARKPOSED_MAX_CLASS_NAME_LEN] = '\0';
+        memset(over_sig, 's', ARKPOSED_MAX_SIGNATURE_LEN);
+        over_sig[ARKPOSED_MAX_SIGNATURE_LEN] = '\0';
+        memset(max_mod, 'm', ARKPOSED_MAX_ABC_MODULE_LEN - 1U);
+        max_mod[ARKPOSED_MAX_ABC_MODULE_LEN - 1U] = '\0';
+
+        /* Exact max_len - 1 succeeds; max_len (1 byte over) fails with -ENAMETOOLONG */
+        arkposed_method_desc_t d_edge = d_a;
+        d_edge.abc_module = max_mod;
+        uint32_t tid_edge = 999U;
+        CHECK(arkposed_register_target(&d_edge, &tid_edge) == 0 && tid_edge != tid_a);
+
+        d_edge = d_a; d_edge.abc_module = over_mod;
+        CHECK(arkposed_register_target(&d_edge, &tid_b_same) == -ENAMETOOLONG);
+        d_edge = d_a; d_edge.record_name = over_rec;
+        CHECK(arkposed_register_target(&d_edge, &tid_b_same) == -ENAMETOOLONG);
+        d_edge = d_a; d_edge.method_name = over_mth;
+        CHECK(arkposed_register_target(&d_edge, &tid_b_same) == -ENAMETOOLONG);
+        d_edge = d_a; d_edge.bundle_name = over_bnd;
+        CHECK(arkposed_register_target(&d_edge, &tid_b_same) == -ENAMETOOLONG);
+        d_edge = d_a; d_edge.class_name = over_cls;
+        CHECK(arkposed_register_target(&d_edge, &tid_b_same) == -ENAMETOOLONG);
+        d_edge = d_a; d_edge.signature = over_sig;
+        CHECK(arkposed_register_target(&d_edge, &tid_b_same) == -ENAMETOOLONG);
+
+        /* Oversized N-API hook/trampoline names also return -ENAMETOOLONG */
+        char over_napi[ARKPOSED_MAX_NAPI_FUNC_NAME_LEN + 4U];
+        uint64_t dummy_h = 0ULL;
+        arkposed_napi_callback_t dummy_tr = NULL;
+        memset(over_napi, 'n', ARKPOSED_MAX_NAPI_FUNC_NAME_LEN);
+        over_napi[ARKPOSED_MAX_NAPI_FUNC_NAME_LEN] = '\0';
+        CHECK(arkposed_hook_napi_function(over_napi, 10, NULL, w3c2_napi_after_plus_5, NULL, &dummy_h) == -ENAMETOOLONG);
+        CHECK(arkposed_napi_tramp_acquire(over_napi, w3c2_napi_cb_a, NULL, &dummy_tr, &dummy_h) == -ENAMETOOLONG);
+
+        CHECK(arkposed_unhook_method(h_a) == 0);
+        arkposed_runtime_reset();
+    }
+
+    /* === P1-13: Generation-checked trampoline handles, deferred reclamation & concurrency === */
+    {
+        uint32_t retired_base = arkposed_napi_tramp_retired_count();
+        arkposed_napi_callback_t tramp_a = NULL, tramp_b = NULL, tramp_c = NULL, tramp_reused = NULL;
+        uint64_t h_a = 0ULL, h_b = 0ULL, h_c = 0ULL, h_reused = 0ULL, h_hook = 0ULL;
+        arkposed_napi_value_t out_v = NULL;
+        uint64_t stale_before;
+
+        atomic_init(&g_w3c2_cb_a_calls, 0);
+        atomic_init(&g_w3c2_cb_b_calls, 0);
+        atomic_init(&g_w3c2_cb_c_calls, 0);
+
+        /* Invalid handles & unallocated handles return explicit -EINVAL / -ENOENT */
+        CHECK(arkposed_napi_tramp_invoke_checked(0ULL, NULL, NULL, &out_v) == -EINVAL);
+        CHECK(arkposed_napi_tramp_retain(0ULL) == -EINVAL);
+        CHECK(arkposed_napi_tramp_release(0ULL) == -EINVAL);
+        CHECK(arkposed_napi_tramp_invoke_checked((1ULL << 32) | 63ULL, NULL, NULL, &out_v) == -ENOENT);
+        CHECK(arkposed_napi_tramp_retain((1ULL << 32) | 63ULL) == -ENOENT);
+        CHECK(arkposed_napi_tramp_release((1ULL << 32) | 63ULL) == -ENOENT);
+
+        /* 1. Acquire slot A with 2 surviving JS references (acquire + retain) */
+        CHECK(arkposed_napi_tramp_acquire("fnAlpha", w3c2_napi_cb_a, (void *)(uintptr_t)0xA1U,
+                                          &tramp_a, &h_a) == 0);
+        CHECK(tramp_a != NULL && h_a != 0ULL);
+        CHECK(arkposed_napi_tramp_retain(h_a) == 0);
+        CHECK(arkposed_napi_tramp_active_count() == 1U);
+
+        CHECK(arkposed_hook_napi_function("fnAlpha", 50, NULL, w3c2_napi_after_plus_5, NULL, &h_hook) == 0);
+        CHECK(arkposed_napi_tramp_invoke_checked(h_a, NULL, (arkposed_napi_cb_info_t)(uintptr_t)4U, &out_v) == 0);
+        CHECK((uintptr_t)out_v == 0x1009U && atomic_load(&g_w3c2_cb_a_calls) == 1);
+
+        /* 2. Reset while 2 JS refs to slot A remain alive -> slot A becomes RETIRED (not wiped/reused) */
+        CHECK(arkposed_dual_track_reset_checked() == 0);
+        CHECK(arkposed_napi_tramp_active_count() == 0U);
+        CHECK(arkposed_napi_tramp_retired_count() == retired_base + 1U);
+
+        /* Stale handle & raw tramp_a MUST fail with -ESTALE and NEVER call cb_a */
+        stale_before = arkposed_napi_tramp_stale_reject_count();
+        CHECK(arkposed_napi_tramp_invoke_checked(h_a, NULL, (arkposed_napi_cb_info_t)(uintptr_t)4U, &out_v) == -ESTALE);
+        CHECK(out_v == NULL && atomic_load(&g_w3c2_cb_a_calls) == 1);
+        CHECK(arkposed_napi_tramp_retain(h_a) == -ESTALE);
+        errno = 0;
+        CHECK(tramp_a(NULL, (arkposed_napi_cb_info_t)(uintptr_t)4U) == NULL && errno == ESTALE);
+        CHECK(arkposed_napi_tramp_stale_reject_count() >= stale_before + 2ULL);
+
+        /* 3. New allocation after reset MUST NOT reuse quarantined slot A while refs > 0 */
+        CHECK(arkposed_napi_tramp_acquire("fnBeta", w3c2_napi_cb_b, (void *)(uintptr_t)0xB2U,
+                                          &tramp_b, &h_b) == 0);
+        CHECK((h_b & 0xFFFFFFFFULL) != (h_a & 0xFFFFFFFFULL));
+        CHECK((h_b >> 32) > (h_a >> 32));
+        CHECK(tramp_b != tramp_a);
+
+        /* Calling stale tramp_a / h_a still returns -ESTALE and NEVER invokes cb_b */
+        CHECK(arkposed_napi_tramp_invoke_checked(h_a, NULL, (arkposed_napi_cb_info_t)(uintptr_t)4U, &out_v) == -ESTALE);
+        errno = 0;
+        CHECK(tramp_a(NULL, (arkposed_napi_cb_info_t)(uintptr_t)4U) == NULL && errno == ESTALE);
+        CHECK(atomic_load(&g_w3c2_cb_b_calls) == 0);
+
+        /* Live handle h_b invokes cb_b cleanly */
+        CHECK(arkposed_napi_tramp_invoke_checked(h_b, NULL, (arkposed_napi_cb_info_t)(uintptr_t)6U, &out_v) == 0);
+        CHECK((uintptr_t)out_v == 0x2006U && atomic_load(&g_w3c2_cb_b_calls) == 1);
+
+        /* 4. First release of h_a drops ref_count 2 -> 1: slot A MUST STILL remain quarantined */
+        CHECK(arkposed_napi_tramp_release(h_a) == 0);
+        CHECK(arkposed_napi_tramp_retired_count() == retired_base + 1U);
+        CHECK(arkposed_napi_tramp_acquire("fnGamma", w3c2_napi_cb_c, (void *)(uintptr_t)0xC3U,
+                                          &tramp_c, &h_c) == 0);
+        CHECK((h_c & 0xFFFFFFFFULL) != (h_a & 0xFFFFFFFFULL));
+
+        /* 5. Final release of h_a drops ref_count 1 -> 0: slot A is reclaimed to FREE */
+        CHECK(arkposed_napi_tramp_release(h_a) == 0);
+        CHECK(arkposed_napi_tramp_retired_count() == retired_base);
+        /* Double release returns -ESTALE (never underflows) */
+        CHECK(arkposed_napi_tramp_release(h_a) == -ESTALE);
+        CHECK(arkposed_napi_tramp_invoke_checked(h_a, NULL, NULL, &out_v) == -ESTALE);
+
+        /* 6. Reallocation now reuses freed logical slot A with a strictly higher generation
+         *    AND a fresh generation-bound trampoline entrypoint so old bare tramp_a is ALSO rejected */
+        CHECK(arkposed_napi_tramp_acquire("fnReused", w3c2_napi_cb_c, (void *)(uintptr_t)0xD4U,
+                                          &tramp_reused, &h_reused) == 0);
+        CHECK((h_reused & 0xFFFFFFFFULL) == (h_a & 0xFFFFFFFFULL));
+        CHECK((h_reused >> 32) > (h_a >> 32));
+        CHECK(tramp_reused != tramp_a);
+
+        /* Both old handle h_a AND old bare tramp_a against the reallocated slot MUST fail with -ESTALE
+         * and surface a JS-observable error without ever executing cb_c or mutating h_reused refs */
+        {
+            arkposed_napi_runtime_ops_t rt_ops = { .add_finalizer_fn = NULL, .throw_error_fn = w3c21_mock_throw_error };
+            arkposed_napi_env_t mock_env = (arkposed_napi_env_t)(uintptr_t)0xE013U;
+            uint64_t js_err_before = arkposed_napi_tramp_js_error_count();
+
+            atomic_store(&g_w3c21_js_err_throws, 0);
+            g_w3c21_last_js_err_code[0] = '\0';
+            arkposed_set_napi_runtime_ops(&rt_ops);
+
+            CHECK(arkposed_napi_tramp_invoke_checked(h_a, mock_env, (arkposed_napi_cb_info_t)(uintptr_t)8U, &out_v) == -ESTALE);
+            CHECK(arkposed_napi_tramp_retain(h_a) == -ESTALE);
+            CHECK(arkposed_napi_tramp_release(h_a) == -ESTALE);
+            CHECK(arkposed_napi_tramp_release_fn(tramp_a) == -ESTALE);
+            errno = 0;
+            CHECK(tramp_a(mock_env, (arkposed_napi_cb_info_t)(uintptr_t)8U) == NULL && errno == ESTALE);
+            CHECK(atomic_load(&g_w3c2_cb_c_calls) == 0);
+            CHECK(atomic_load(&g_w3c21_js_err_throws) == 2);
+            CHECK(strcmp(g_w3c21_last_js_err_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+            CHECK(arkposed_napi_tramp_js_error_count() >= js_err_before + 2ULL);
+
+            /* New handle h_reused AND new bare tramp_reused both succeed cleanly */
+            CHECK(arkposed_napi_tramp_invoke_checked(h_reused, mock_env, (arkposed_napi_cb_info_t)(uintptr_t)8U, &out_v) == 0);
+            CHECK((uintptr_t)out_v == 0x3008U && atomic_load(&g_w3c2_cb_c_calls) == 1);
+            CHECK((uintptr_t)tramp_reused(mock_env, (arkposed_napi_cb_info_t)(uintptr_t)9U) == 0x3009U);
+            CHECK(atomic_load(&g_w3c2_cb_c_calls) == 2);
+            arkposed_set_napi_runtime_ops(NULL);
+        }
+
+        /* 7. Release while in-flight call is active MUST defer reclamation until call finishes */
+        {
+            struct w3c2_tramp_inflight_gate gate;
+            arkposed_napi_callback_t tr_blk = NULL;
+            uint64_t h_blk = 0ULL;
+            pthread_t call_thr;
+
+            memset(&gate, 0, sizeof(gate));
+            pthread_mutex_init(&gate.mu, NULL);
+            pthread_cond_init(&gate.cv, NULL);
+
+            CHECK(arkposed_napi_tramp_acquire("fnBlocking", w3c2_napi_blocking_cb, NULL, &tr_blk, &h_blk) == 0);
+            gate.handle = h_blk;
+            CHECK(pthread_create(&call_thr, NULL, w3c2_tramp_inflight_caller, &gate) == 0);
+
+            pthread_mutex_lock(&gate.mu);
+            while (!gate.entered)
+                pthread_cond_wait(&gate.cv, &gate.mu);
+            pthread_mutex_unlock(&gate.mu);
+
+            /* Release external ref while call is in-flight: slot MUST stay RETIRED until callback exits */
+            CHECK(arkposed_napi_tramp_release(h_blk) == 0);
+            CHECK(arkposed_napi_tramp_retired_count() == retired_base + 1U);
+            CHECK(arkposed_napi_tramp_invoke_checked(h_blk, NULL, NULL, &out_v) == -ESTALE);
+
+            pthread_mutex_lock(&gate.mu);
+            gate.release_now = true;
+            pthread_cond_broadcast(&gate.cv);
+            pthread_mutex_unlock(&gate.mu);
+            CHECK(pthread_join(call_thr, NULL) == 0);
+
+            CHECK(gate.invoke_rc == 0 && gate.invoke_res == 0x900DU);
+            CHECK(arkposed_napi_tramp_retired_count() == retired_base);
+
+            pthread_cond_destroy(&gate.cv);
+            pthread_mutex_destroy(&gate.mu);
+        }
+
+        /* 8. Concurrent TSan stress: stale readers + live callers + acquire/invoke/release churn + interleaved resets */
+        {
+            struct w3c2_tramp_race_ctx rctx;
+            atomic_int churn_errs;
+            pthread_t th_stale[2], th_live[2], th_churn[2];
+            arkposed_napi_callback_t tr_old = NULL;
+            uint64_t h_old = 0ULL;
+
+            CHECK(arkposed_napi_tramp_acquire("fnOldRace", w3c2_napi_cb_a, NULL, &tr_old, &h_old) == 0);
+            /* Release h_b, h_c, h_reused before reset, keep h_old retired */
+            CHECK(arkposed_napi_tramp_release(h_b) == 0);
+            CHECK(arkposed_napi_tramp_release(h_c) == 0);
+            CHECK(arkposed_napi_tramp_release(h_reused) == 0);
+            CHECK(arkposed_dual_track_reset_checked() == 0);
+            CHECK(arkposed_napi_tramp_retired_count() == retired_base + 1U);
+
+            /* Allocate a live slot for concurrent callers */
+            CHECK(arkposed_napi_tramp_acquire("fnLiveRace", w3c2_napi_cb_b, NULL, &tramp_b, &h_b) == 0);
+
+            memset(&rctx, 0, sizeof(rctx));
+            rctx.stale_handle = h_old;
+            rctx.stale_tramp = tr_old;
+            rctx.live_handle = h_b;
+            atomic_init(&rctx.stop, 0);
+            atomic_init(&rctx.stale_wrong_hits, 0);
+            atomic_init(&rctx.live_ok_calls, 0);
+            atomic_init(&rctx.live_wrong_vals, 0);
+            atomic_init(&rctx.stale_estale_cnt, 0);
+            atomic_init(&churn_errs, 0);
+
+            for (int i = 0; i < 2; i++) {
+                CHECK(pthread_create(&th_stale[i], NULL, w3c2_tramp_stale_reader, &rctx) == 0);
+                CHECK(pthread_create(&th_live[i], NULL, w3c2_tramp_live_caller, &rctx) == 0);
+                CHECK(pthread_create(&th_churn[i], NULL, w3c2_tramp_churn_worker, &churn_errs) == 0);
+            }
+            /* Interleave runtime resets concurrently while churn + stale readers run */
+            for (int r = 0; r < 5; r++) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+                int rrc;
+                nanosleep(&ts, NULL);
+                rrc = arkposed_dual_track_reset_checked();
+                CHECK(rrc == 0 || rrc == -EBUSY);
+            }
+            for (int i = 0; i < 2; i++) {
+                CHECK(pthread_join(th_stale[i], NULL) == 0);
+                CHECK(pthread_join(th_live[i], NULL) == 0);
+                CHECK(pthread_join(th_churn[i], NULL) == 0);
+            }
+
+            CHECK(atomic_load(&rctx.stale_wrong_hits) == 0);
+            CHECK(atomic_load(&rctx.live_wrong_vals) == 0);
+            CHECK(atomic_load(&churn_errs) == 0);
+            CHECK(atomic_load(&rctx.stale_estale_cnt) == 800);
+
+            CHECK(arkposed_napi_tramp_release(h_old) == 0);
+            CHECK(arkposed_napi_tramp_release(h_b) == 0);
+            CHECK(arkposed_dual_track_reset_checked() == 0);
+            CHECK(arkposed_napi_tramp_active_count() == 0U);
+            CHECK(arkposed_napi_tramp_retired_count() == retired_base);
+        }
+
+        /* 9. Real JS PLT registration lifecycle (token-carried generation + permanent bare tombstones):
+         *    failure rollback, JS finalizer release, >256 (300) reset cycles with same logical slot &
+         *    same universal entrypoint, transparent napi_get_cb_info orig_data unwrapping, and bare
+         *    static entrypoint pool permanent tombstoning at the 256 boundary. */
+        {
+            const char *vm_so_p = getenv("ARKPOSED_DEMO_VM_SO");
+            const char *rt_so_p = getenv("ARKPOSED_DEMO_RT_SO");
+            void *vm_h;
+            void *rt_h;
+            typedef void (*fn_vm_reset_t)(void);
+            typedef size_t (*fn_vm_gc_t)(arkposed_napi_value_t);
+            typedef void (*fn_vm_fail_t)(bool, bool, bool);
+            typedef void (*fn_vm_clear_exc_t)(void);
+            typedef bool (*fn_vm_get_exc_t)(char *, size_t, char *, size_t, uint32_t *);
+            typedef arkposed_napi_callback_t (*fn_vm_get_cb_t)(const char *);
+            typedef void *(*fn_vm_get_data_t)(const char *);
+            typedef arkposed_napi_value_t (*fn_vm_invoke_t)(const char *, arkposed_napi_env_t,
+                                                            arkposed_napi_cb_info_t, void **);
+            typedef arkposed_napi_value_t (*fn_vm_invoke_closure_t)(arkposed_napi_callback_t, void *,
+                                                                    arkposed_napi_env_t,
+                                                                    arkposed_napi_cb_info_t);
+            typedef int (*fn_rt_def_t)(arkposed_napi_env_t, arkposed_napi_value_t, size_t,
+                                       const arkposed_napi_property_desc_t *);
+            typedef int (*fn_rt_create_t)(arkposed_napi_env_t, const char *, size_t,
+                                          arkposed_napi_callback_t, void *, arkposed_napi_value_t *);
+            fn_vm_reset_t f_reset;
+            fn_vm_gc_t f_gc;
+            fn_vm_fail_t f_fail;
+            fn_vm_clear_exc_t f_clear_exc;
+            fn_vm_get_exc_t f_get_exc;
+            fn_vm_get_cb_t f_get_cb;
+            fn_vm_get_data_t f_get_data;
+            fn_vm_invoke_t f_invoke;
+            fn_vm_invoke_closure_t f_invoke_closure;
+            fn_rt_def_t f_def;
+            fn_rt_create_t f_create;
+            arkposed_plt_attach_report_t rep;
+            arkposed_napi_env_t js_env = (arkposed_napi_env_t)(uintptr_t)0xE100U;
+            arkposed_napi_value_t js_obj = (arkposed_napi_value_t)(uintptr_t)0x7001U;
+            arkposed_napi_value_t fn_a = NULL, fn_b = NULL;
+            arkposed_napi_property_desc_t props[2];
+            arkposed_napi_callback_t raw_tramp_a = NULL, raw_tramp_p = NULL, raw_tramp_b = NULL;
+            void *tok_a = NULL, *tok_p = NULL;
+            char exc_code[64] = { 0 }, exc_msg[160] = { 0 };
+            uint32_t exc_cnt = 0U;
+
+            CHECK(vm_so_p != NULL && vm_so_p[0] != '\0' && rt_so_p != NULL && rt_so_p[0] != '\0');
+            vm_h = dlopen(vm_so_p, RTLD_NOW | RTLD_GLOBAL);
+            rt_h = dlopen(rt_so_p, RTLD_NOW | RTLD_LOCAL);
+            CHECK(vm_h != NULL && rt_h != NULL);
+
+            f_reset = (fn_vm_reset_t)dlsym(vm_h, "ark_demo_vm_reset");
+            f_gc = (fn_vm_gc_t)dlsym(vm_h, "ark_demo_vm_gc_object");
+            f_fail = (fn_vm_fail_t)dlsym(vm_h, "ark_demo_vm_set_fail_modes");
+            f_clear_exc = (fn_vm_clear_exc_t)dlsym(vm_h, "ark_demo_vm_clear_exception");
+            f_get_exc = (fn_vm_get_exc_t)dlsym(vm_h, "ark_demo_vm_get_last_exception");
+            f_get_cb = (fn_vm_get_cb_t)dlsym(vm_h, "ark_demo_vm_get_napi_cb");
+            f_get_data = (fn_vm_get_data_t)dlsym(vm_h, "ark_demo_vm_get_napi_data");
+            f_invoke = (fn_vm_invoke_t)dlsym(vm_h, "ark_demo_vm_invoke_napi");
+            f_invoke_closure = (fn_vm_invoke_closure_t)dlsym(vm_h, "ark_demo_vm_invoke_closure");
+            f_def = (fn_rt_def_t)dlsym(rt_h, "ark_demo_rt_define_props");
+            f_create = (fn_rt_create_t)dlsym(rt_h, "ark_demo_rt_create_func");
+            g_w3c22_rt_get_cb_info = (w3c22_rt_get_cb_info_fn_t)dlsym(rt_h, "ark_demo_rt_get_cb_info");
+            g_w3c23_real_vm_create = (fn_rt_create_t)dlsym(vm_h, "napi_create_function");
+            g_w3c23_real_vm_add_fin = (arkposed_napi_add_finalizer_fn_t)dlsym(vm_h, "napi_add_finalizer");
+            g_w3c23_force_create_mode = 0;
+            g_w3c23_forced_fn_val = NULL;
+            w3c23_reset_created_fn_log();
+            g_host_napi_create_delegate = w3c23_capture_create_delegate;
+            g_host_napi_get_cb_info_delegate = (w3c22_rt_get_cb_info_fn_t)dlsym(vm_h, "napi_get_cb_info");
+            CHECK(f_reset && f_gc && f_fail && f_clear_exc && f_get_exc && f_get_cb &&
+                  f_get_data && f_invoke && f_invoke_closure && f_def && f_create &&
+                  g_w3c22_rt_get_cb_info && g_w3c23_real_vm_create && g_w3c23_real_vm_add_fin &&
+                  g_host_napi_get_cb_info_delegate);
+
+            f_reset();
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+            CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime", ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+            CHECK(rep.napi_create_patched == 1U && rep.napi_define_patched == 1U &&
+                  rep.napi_get_cb_info_patched == 1U);
+
+            /* 9a. Registration failures (orig create/define fail & finalizer attach fail) MUST release refs & tokens */
+            f_fail(true, false, false);
+            CHECK(f_create(js_env, "failCreateFn", (size_t)-1, w3c2_napi_cb_a, NULL, &fn_a) != 0);
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+            f_fail(false, true, false);
+            memset(props, 0, sizeof(props));
+            props[0].utf8name = "failProp0";
+            props[0].method = w3c2_napi_cb_a;
+            props[1].utf8name = "failProp1";
+            props[1].method = w3c2_napi_cb_b;
+            CHECK(f_def(js_env, js_obj, 2U, props) != 0);
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+            f_fail(false, false, true);
+            f_clear_exc();
+            fn_a = (arkposed_napi_value_t)(uintptr_t)0x1U;
+            CHECK(f_create(js_env, "failFinCreate", (size_t)-1, w3c2_napi_cb_a, NULL, &fn_a) == -EIO);
+            CHECK(fn_a == NULL);
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+            CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true && exc_cnt >= 1U);
+
+            f_clear_exc();
+            CHECK(f_def(js_env, js_obj, 2U, props) == -EIO);
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+            CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+
+            /* 9b. Live JS token registration -> reset -> stale JS error -> GC finalizer -> slot reuse */
+            f_reset();
+            atomic_store(&g_w3c2_cb_a_calls, 0);
+            atomic_store(&g_w3c2_cb_b_calls, 0);
+            atomic_store(&g_w3c22_tok_cb_calls, 0);
+            g_w3c22_orig_cb_seen_data = NULL;
+            CHECK(f_create(js_env, "jsLiveA", (size_t)-1, w3c22_napi_cb_read_data,
+                           (void *)(uintptr_t)0xA011ULL, &fn_a) == 0);
+            CHECK(fn_a != NULL);
+            memset(props, 0, sizeof(props));
+            props[0].utf8name = "jsLiveProp";
+            props[0].method = w3c22_napi_cb_read_data;
+            props[0].data = (void *)(uintptr_t)0xA022ULL;
+            CHECK(f_def(js_env, js_obj, 1U, props) == 0);
+            CHECK(arkposed_napi_tramp_active_count() == 2U);
+
+            raw_tramp_a = f_get_cb("jsLiveA");
+            raw_tramp_p = f_get_cb("jsLiveProp");
+            tok_a = f_get_data("jsLiveA");
+            tok_p = f_get_data("jsLiveProp");
+            /* Real N-API path uses ONE universal token entrypoint + distinct immutable tokens */
+            CHECK(raw_tramp_a != NULL && raw_tramp_a != w3c22_napi_cb_read_data);
+            CHECK(raw_tramp_p == raw_tramp_a);
+            CHECK(tok_a != NULL && tok_p != NULL && tok_a != tok_p);
+            CHECK(tok_a != (void *)(uintptr_t)0xA011ULL && tok_p != (void *)(uintptr_t)0xA022ULL);
+
+            /* Invoking via VM unwraps token transparently through PLT-hooked napi_get_cb_info */
+            CHECK((uintptr_t)f_invoke("jsLiveA", js_env, (arkposed_napi_cb_info_t)(uintptr_t)5U, NULL) == 0x5005U);
+            CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0xA011ULL);
+            CHECK((uintptr_t)f_invoke("jsLiveProp", js_env, (arkposed_napi_cb_info_t)(uintptr_t)6U, NULL) == 0x5006U);
+            CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0xA022ULL);
+            CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 2);
+
+            /* Reset while JS still holds fn_a & js_obj -> both slots retired/quarantined */
+            CHECK(arkposed_dual_track_reset_checked() == 0);
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 2U);
+
+            /* Calling stale JS closures throws observable JS error ERR_ARKPOSED_STALE_TRAMPOLINE */
+            f_clear_exc();
+            errno = 0;
+            CHECK(f_invoke_closure(raw_tramp_a, tok_a, js_env, (arkposed_napi_cb_info_t)(uintptr_t)5U) == NULL &&
+                  errno == ESTALE);
+            CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+            CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+            f_clear_exc();
+            errno = 0;
+            CHECK(f_invoke_closure(raw_tramp_p, tok_p, js_env, (arkposed_napi_cb_info_t)(uintptr_t)6U) == NULL &&
+                  errno == ESTALE);
+            CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+            CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+            CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 2);
+
+            /* Generation-less release_fn on universal entrypoint MUST be refused */
+            CHECK(arkposed_napi_tramp_release_fn(raw_tramp_a) == -EOPNOTSUPP);
+            CHECK(arkposed_napi_tramp_retired_count() == 2U);
+
+            /* JS GC triggers finalizers -> fn_a reclaimed on fn_a GC; host js_obj GC MUST NOT
+             * destroy jsLiveProp's independent method token/handle until its own method_fn is GC'd */
+            {
+                arkposed_napi_value_t fn_p = w3c23_lookup_created_fn("jsLiveProp");
+                CHECK(fn_p != NULL && fn_p != js_obj && fn_p != fn_a);
+                CHECK(f_gc(fn_a) == 1U);
+                CHECK(arkposed_napi_tramp_retired_count() == 1U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_a, &h_c) == -ENOENT);
+                CHECK(f_gc(js_obj) == 0U);
+                CHECK(arkposed_napi_tramp_retired_count() == 1U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_p, &h_c) == 0 && h_c != 0ULL);
+                CHECK(f_gc(fn_p) == 1U);
+                CHECK(arkposed_napi_tramp_retired_count() == 0U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_p, &h_c) == -ENOENT);
+            }
+
+            /* Re-attach and allocate fn_b reusing freed logical slot 0 */
+            CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime", ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+            CHECK(f_create(js_env, "jsReusedB", (size_t)-1, w3c2_napi_cb_b, (void *)(uintptr_t)0x33U, &fn_b) == 0);
+            raw_tramp_b = f_get_cb("jsReusedB");
+            CHECK(raw_tramp_b == raw_tramp_a);
+            CHECK((uintptr_t)f_invoke("jsReusedB", js_env, (arkposed_napi_cb_info_t)(uintptr_t)7U, NULL) == 0x2007U);
+            CHECK(atomic_load(&g_w3c2_cb_b_calls) == 1);
+            CHECK(arkposed_dual_track_reset_checked() == 0);
+            f_reset();
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+            /* 9c (Regression 1): Real N-API token path across 300 (>256) reset & reuse cycles on the SAME
+             * logical slot and SAME universal callback entrypoint, verifying:
+             *   (1) zero exhaustion across >256 cycles;
+             *   (2) stale closures from cycle 1 & intermediate cycles return -ESTALE, bump js_error_count,
+             *       throw ERR_ARKPOSED_STALE_TRAMPOLINE, and NEVER execute cycle 300 callback;
+             *   (3) stale handle release & finalizer GC return -ESTALE and NEVER decrement cycle 300 ref_count;
+             *   (4) generation-less arkposed_napi_tramp_release_fn(universal_cb) is rejected (-EOPNOTSUPP);
+             *   (5) cycle 300 callback executes cleanly and observes its exact orig_data via napi_get_cb_info hook;
+             *   (6) runtime ops get_cb_data_fn override also dispatches accurately. */
+            {
+                arkposed_napi_value_t fn_saved[3] = { NULL, NULL, NULL };
+                void *tok_saved[3] = { NULL, NULL, NULL };
+                uint64_t h_saved[3] = { 0ULL, 0ULL, 0ULL };
+                arkposed_napi_callback_t univ_cb = NULL;
+                arkposed_napi_value_t fn_last = NULL;
+                void *tok_last = NULL;
+                uint64_t h_last = 0ULL;
+                uint64_t js_err_before;
+
+                CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                  ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+
+                for (unsigned cyc = 0U; cyc < 300U; cyc++) {
+                    char fn_name[32];
+                    arkposed_napi_value_t fn_cur = NULL;
+                    arkposed_napi_callback_t tr_cur = NULL;
+                    void *tok_cur = NULL;
+                    uint64_t h_cur = 0ULL;
+                    bool is_last = (cyc == 299U);
+                    void *tag_ptr = (void *)(uintptr_t)(0xC000ULL + (uintptr_t)(cyc + 1U));
+
+                    snprintf(fn_name, sizeof(fn_name), "cycTok_%u", cyc);
+                    if (is_last) {
+                        atomic_store(&g_w3c22_tok_cb_calls, 0);
+                        g_w3c22_orig_cb_seen_data = NULL;
+                        CHECK(f_create(js_env, fn_name, (size_t)-1, w3c22_napi_cb_read_data,
+                                       tag_ptr, &fn_cur) == 0);
+                    } else {
+                        CHECK(f_create(js_env, fn_name, (size_t)-1, w3c2_napi_cb_a,
+                                       tag_ptr, &fn_cur) == 0);
+                    }
+                    tr_cur = f_get_cb(fn_name);
+                    tok_cur = f_get_data(fn_name);
+                    CHECK(tr_cur != NULL && tok_cur != NULL);
+                    if (cyc == 0U)
+                        univ_cb = tr_cur;
+                    else
+                        CHECK(tr_cur == univ_cb);
+                    CHECK(arkposed_napi_tramp_token_handle(tok_cur, &h_cur) == 0 && h_cur != 0ULL);
+
+                    if (is_last) {
+                        fn_last = fn_cur;
+                        tok_last = tok_cur;
+                        h_last = h_cur;
+                        break;
+                    }
+
+                    CHECK((uintptr_t)f_invoke(fn_name, js_env, (arkposed_napi_cb_info_t)(uintptr_t)2U, NULL) == 0x1002U);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(arkposed_napi_tramp_retired_count() == 1U);
+
+                    if (cyc == 0U || cyc == 100U || cyc == 200U) {
+                        size_t sidx = (cyc == 0U) ? 0U : ((cyc == 100U) ? 1U : 2U);
+                        fn_saved[sidx] = fn_cur;
+                        tok_saved[sidx] = tok_cur;
+                        h_saved[sidx] = h_cur;
+                        /* Release logical slot ref now while keeping JS object + live immutable token un-GC'd
+                         * so cycle 300 deterministically reuses the EXACT same logical slot 0 + universal_cb */
+                        CHECK(arkposed_napi_tramp_release(h_cur) == 0);
+                        CHECK(arkposed_napi_tramp_retired_count() == 0U);
+                    } else {
+                        CHECK(f_gc(fn_cur) == 1U);
+                        CHECK(arkposed_napi_tramp_retired_count() == 0U);
+                    }
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                }
+
+                /* Confirm cycle 300 reused the EXACT same logical slot as cycle 1 with generation delta > 256 */
+                CHECK(h_last != 0ULL && h_saved[0] != 0ULL);
+                CHECK((h_last & 0xFFFFFFFFULL) == (h_saved[0] & 0xFFFFFFFFULL));
+                CHECK((h_last >> 32) > (h_saved[0] >> 32) + 256ULL);
+                CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* (1) Stale closures from cycles 1, 101, 201 against active cycle 300 on SAME slot & SAME cb */
+                js_err_before = arkposed_napi_tramp_js_error_count();
+                for (size_t s = 0U; s < 3U; s++) {
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(univ_cb, tok_saved[s], js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)9U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                }
+                CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 3ULL);
+                CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 0);
+
+                /* (2) Direct stale handle releases AND real JS finalizers on old objects return -ESTALE
+                 *     and NEVER decrement cycle 300 active slot's ref_count */
+                for (size_t s = 0U; s < 3U; s++) {
+                    CHECK(arkposed_napi_tramp_release(h_saved[s]) == -ESTALE);
+                    CHECK(f_gc(fn_saved[s]) == 1U);
+                }
+                CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* (3) Generation-less release_fn on universal_cb refused without touching ref_count */
+                CHECK(arkposed_napi_tramp_release_fn(univ_cb) == -EOPNOTSUPP);
+                CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* (4) Cycle 300 live callback executes cleanly and receives exact orig_data via PLT hook */
+                CHECK((uintptr_t)f_invoke("cycTok_299", js_env, (arkposed_napi_cb_info_t)(uintptr_t)0x33U,
+                                          NULL) == 0x5033U);
+                CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 1);
+                CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)(0xC000ULL + 300ULL));
+
+                /* (5) Explicit runtime_ops.get_cb_data_fn override dispatches token cleanly */
+                {
+                    arkposed_napi_runtime_ops_t data_ops = {
+                        .add_finalizer_fn = NULL,
+                        .throw_error_fn = NULL,
+                        .get_cb_data_fn = w3c22_mock_get_cb_data,
+                    };
+                    g_w3c22_override_cb_data = tok_last;
+                    arkposed_set_napi_runtime_ops(&data_ops);
+                    CHECK((uintptr_t)univ_cb(js_env, (arkposed_napi_cb_info_t)(uintptr_t)0x44U) == 0x5044U);
+                    CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 2);
+                    arkposed_set_napi_runtime_ops(NULL);
+                    g_w3c22_override_cb_data = NULL;
+                }
+
+                /* (6) Reset + GC cycle 300 confirms its ref_count stayed strictly 1 (retired 1 -> 0) */
+                CHECK(arkposed_dual_track_reset_checked() == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 1U);
+                CHECK(f_gc(fn_last) == 1U);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                f_reset();
+            }
+
+            /* 9f (P1-13 Regression 4): Fallback path (!materialize_fn && has_js_finalizer) post-publish
+             * failure rollback using permanently tombstoned bare static entrypoints (zero heap tokens).
+             * Executed before 9d while unused bare static entrypoints remain in the 256 pool. */
+            {
+                /* 9f-1: Fallback get_named_prop failure after orig_fn published methods onto object */
+                arkposed_napi_value_t js_host_9f1 = (arkposed_napi_value_t)(uintptr_t)0x79F1U;
+                arkposed_napi_property_desc_t pfb1[2];
+                arkposed_napi_runtime_ops_t fb1_ops = {
+                    .add_finalizer_fn = g_w3c23_real_vm_add_fin,
+                    .throw_error_fn = NULL,
+                    .get_cb_data_fn = NULL,
+                    .get_named_property_fn = w3c24_mock_get_named_property,
+                };
+                arkposed_napi_callback_t tr_9f1_a = NULL, tr_9f1_b = NULL;
+                void *data_9f1_a = NULL, *data_9f1_b = NULL;
+                uint64_t h_chk_9f = 0ULL;
+                uint64_t js_err_before, stale_before;
+
+                atomic_store(&g_w3c2_cb_a_calls, 0);
+                atomic_store(&g_w3c2_cb_b_calls, 0);
+                atomic_store(&g_w3c2_cb_c_calls, 0);
+                atomic_store(&g_w3c22_tok_cb_calls, 0);
+                g_w3c22_orig_cb_seen_data = NULL;
+                CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                  ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                arkposed_test_clear_orig_napi_create_fn();
+                g_w3c24_get_prop_mode = 1;
+                g_w3c24_get_prop_calls = 0;
+                g_w3c24_get_prop_vals[0] = (arkposed_napi_value_t)(uintptr_t)0x9F11U;
+                g_w3c24_get_prop_vals[1] = NULL;
+                arkposed_set_napi_runtime_ops(&fb1_ops);
+
+                memset(pfb1, 0, sizeof(pfb1));
+                pfb1[0].utf8name = "fbGetFailA";
+                pfb1[0].method = w3c2_napi_cb_a;
+                pfb1[0].data = (void *)(uintptr_t)0xF101ULL;
+                pfb1[1].utf8name = "fbGetFailB";
+                pfb1[1].method = w3c2_napi_cb_b;
+                pfb1[1].data = (void *)(uintptr_t)0xF102ULL;
+                f_clear_exc();
+                CHECK(f_def(js_env, js_host_9f1, 2U, pfb1) == -EIO);
+                CHECK(g_w3c24_get_prop_calls == 2);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* Published methods remain on object, carry original data (ZERO heap tokens), and are tombstoned */
+                tr_9f1_a = f_get_cb("fbGetFailA");
+                tr_9f1_b = f_get_cb("fbGetFailB");
+                data_9f1_a = f_get_data("fbGetFailA");
+                data_9f1_b = f_get_data("fbGetFailB");
+                CHECK(tr_9f1_a != NULL && tr_9f1_b != NULL && tr_9f1_a != tr_9f1_b);
+                CHECK(tr_9f1_a != w3c2_napi_cb_a && tr_9f1_b != w3c2_napi_cb_b);
+                CHECK(data_9f1_a == (void *)(uintptr_t)0xF101ULL &&
+                      data_9f1_b == (void *)(uintptr_t)0xF102ULL);
+                CHECK(arkposed_napi_tramp_token_handle(data_9f1_a, &h_chk_9f) == -ENOENT);
+                CHECK(arkposed_napi_tramp_token_handle(data_9f1_b, &h_chk_9f) == -ENOENT);
+                CHECK(f_gc(js_host_9f1) == 0U);
+
+                js_err_before = arkposed_napi_tramp_js_error_count();
+                stale_before = arkposed_napi_tramp_stale_reject_count();
+                f_clear_exc();
+                errno = 0;
+                CHECK(f_invoke_closure(tr_9f1_a, data_9f1_a, js_env,
+                                       (arkposed_napi_cb_info_t)(uintptr_t)0x11U) == NULL &&
+                      errno == ESTALE);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                f_clear_exc();
+                errno = 0;
+                CHECK(f_invoke_closure(tr_9f1_b, data_9f1_b, js_env,
+                                       (arkposed_napi_cb_info_t)(uintptr_t)0x12U) == NULL &&
+                      errno == ESTALE);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 2ULL);
+                CHECK(arkposed_napi_tramp_stale_reject_count() >= stale_before + 2ULL);
+                CHECK(atomic_load(&g_w3c2_cb_a_calls) == 0 && atomic_load(&g_w3c2_cb_b_calls) == 0);
+
+                /* Reset + multi-round new registrations reusing logical slots 0 & 1 */
+                arkposed_set_napi_runtime_ops(NULL);
+                CHECK(arkposed_dual_track_reset_checked() == 0);
+                for (unsigned r = 0U; r < 4U; r++) {
+                    char rname[32];
+                    arkposed_napi_callback_t rtr = NULL;
+                    uint64_t rh = 0ULL;
+                    arkposed_napi_value_t rfn = NULL;
+
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    snprintf(rname, sizeof(rname), "fb9f1ChurnBare_%u", r);
+                    CHECK(arkposed_napi_tramp_acquire(rname, w3c2_napi_cb_c,
+                                                      (void *)(uintptr_t)(0x100U + r), &rtr, &rh) == 0);
+                    CHECK(rtr != tr_9f1_a && rtr != tr_9f1_b);
+                    CHECK(arkposed_napi_tramp_release(rh) == 0);
+                    snprintf(rname, sizeof(rname), "fb9f1ChurnTok_%u", r);
+                    CHECK(f_create(js_env, rname, (size_t)-1, w3c2_napi_cb_c,
+                                   (void *)(uintptr_t)(0x200U + r), &rfn) == 0);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(f_gc(rfn) == 1U);
+                }
+
+                /* Keep 2 live registrations occupying logical slots 0 & 1 and re-invoke stale methods */
+                {
+                    arkposed_napi_callback_t tr_new_bare = NULL;
+                    uint64_t h_new_bare = 0ULL;
+                    arkposed_napi_value_t fn_new_tok = NULL;
+
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    CHECK(arkposed_napi_tramp_acquire("fb9f1LiveBare", w3c2_napi_cb_c,
+                                                      (void *)(uintptr_t)0x301U, &tr_new_bare, &h_new_bare) == 0);
+                    CHECK((h_new_bare & 0xFFFFFFFFULL) == 1U);
+                    CHECK(tr_new_bare != tr_9f1_a && tr_new_bare != tr_9f1_b);
+                    CHECK(f_create(js_env, "fb9f1LiveTok", (size_t)-1, w3c22_napi_cb_read_data,
+                                   (void *)(uintptr_t)0x302ULL, &fn_new_tok) == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 2U && arkposed_napi_tramp_retired_count() == 0U);
+
+                    js_err_before = arkposed_napi_tramp_js_error_count();
+                    stale_before = arkposed_napi_tramp_stale_reject_count();
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f1_a, data_9f1_a, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x13U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f1_b, data_9f1_b, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x14U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 2ULL);
+                    CHECK(arkposed_napi_tramp_stale_reject_count() >= stale_before + 2ULL);
+                    CHECK(atomic_load(&g_w3c2_cb_c_calls) == 0 && atomic_load(&g_w3c22_tok_cb_calls) == 0);
+                    CHECK(arkposed_napi_tramp_release_fn(tr_9f1_a) == -ESTALE);
+                    CHECK(arkposed_napi_tramp_release_fn(tr_9f1_b) == -ESTALE);
+                    CHECK(arkposed_napi_tramp_active_count() == 2U && arkposed_napi_tramp_retired_count() == 0U);
+
+                    /* Live slots & ref_counts remain 100% intact */
+                    CHECK((uintptr_t)tr_new_bare(js_env, (arkposed_napi_cb_info_t)(uintptr_t)0x15U) == 0x3015U);
+                    CHECK(atomic_load(&g_w3c2_cb_c_calls) == 1);
+                    CHECK((uintptr_t)f_invoke("fb9f1LiveTok", js_env,
+                                              (arkposed_napi_cb_info_t)(uintptr_t)0x16U, NULL) == 0x5016U);
+                    CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 1);
+                    CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0x302ULL);
+                    CHECK(arkposed_napi_tramp_release(h_new_bare) == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 1U);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 1U);
+                    CHECK(f_gc(fn_new_tok) == 1U);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                    f_reset();
+                }
+
+                /* 9f-1b: Fallback get_named_prop returning spoofed host object (mfn == js_host) -> -EOPNOTSUPP + tombstone */
+                {
+                    arkposed_napi_property_desc_t pspoof;
+                    arkposed_napi_callback_t tr_spoof = NULL;
+                    void *data_spoof = NULL;
+
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    arkposed_test_clear_orig_napi_create_fn();
+                    g_w3c24_get_prop_mode = 2;
+                    g_w3c24_get_prop_calls = 0;
+                    g_w3c24_get_prop_vals[0] = js_host_9f1;
+                    arkposed_set_napi_runtime_ops(&fb1_ops);
+                    memset(&pspoof, 0, sizeof(pspoof));
+                    pspoof.utf8name = "fbSpoofHost";
+                    pspoof.method = w3c2_napi_cb_a;
+                    pspoof.data = (void *)(uintptr_t)0xF109ULL;
+                    f_clear_exc();
+                    CHECK(f_def(js_env, js_host_9f1, 1U, &pspoof) == -EOPNOTSUPP);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                    tr_spoof = f_get_cb("fbSpoofHost");
+                    data_spoof = f_get_data("fbSpoofHost");
+                    CHECK(tr_spoof != NULL && tr_spoof != w3c2_napi_cb_a &&
+                          data_spoof == (void *)(uintptr_t)0xF109ULL);
+                    CHECK(f_gc(js_host_9f1) == 0U);
+                    js_err_before = arkposed_napi_tramp_js_error_count();
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_spoof, data_spoof, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x19U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 1ULL);
+                    arkposed_set_napi_runtime_ops(NULL);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    f_reset();
+                }
+
+                /* 9f-2: Fallback partial bind_js_finalizer_ex failure (item 0 succeeds, item 1 fails) */
+                {
+                    arkposed_napi_value_t js_host_9f2 = (arkposed_napi_value_t)(uintptr_t)0x79F2U;
+                    arkposed_napi_value_t mfn_9f2_a = (arkposed_napi_value_t)(uintptr_t)0x9F21U;
+                    arkposed_napi_value_t mfn_9f2_b = (arkposed_napi_value_t)(uintptr_t)0x9F22U;
+                    arkposed_napi_property_desc_t pfb2[2];
+                    arkposed_napi_runtime_ops_t fb2_ops = {
+                        .add_finalizer_fn = w3c23_partial_fail_add_finalizer,
+                        .throw_error_fn = NULL,
+                        .get_cb_data_fn = NULL,
+                        .get_named_property_fn = w3c24_mock_get_named_property,
+                    };
+                    arkposed_napi_callback_t tr_pre = NULL, tr_9f2_a = NULL, tr_9f2_b = NULL;
+                    arkposed_napi_callback_t tr_post_a = NULL, tr_post_b = NULL;
+                    uint64_t h_pre = 0ULL, h_post_a = 0ULL, h_post_b = 0ULL;
+                    void *data_9f2_a = NULL, *data_9f2_b = NULL;
+                    arkposed_napi_value_t fn_9f2_tok = NULL;
+
+                    atomic_store(&g_w3c2_cb_a_calls, 0);
+                    atomic_store(&g_w3c2_cb_b_calls, 0);
+                    atomic_store(&g_w3c2_cb_c_calls, 0);
+                    atomic_store(&g_w3c22_tok_cb_calls, 0);
+                    g_w3c22_orig_cb_seen_data = NULL;
+
+                    /* Pre-existing active slot with IDENTICAL (name, cb, data) must stay isolated & unharmed */
+                    CHECK(arkposed_napi_tramp_acquire("fbPartFinA", w3c2_napi_cb_a,
+                                                      (void *)(uintptr_t)0xF201ULL, &tr_pre, &h_pre) == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 0U);
+
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    arkposed_test_clear_orig_napi_create_fn();
+                    g_w3c24_get_prop_mode = 2;
+                    g_w3c24_get_prop_calls = 0;
+                    g_w3c24_get_prop_vals[0] = mfn_9f2_a;
+                    g_w3c24_get_prop_vals[1] = mfn_9f2_b;
+                    g_w3c23_partial_fin_limit = 1;
+                    g_w3c23_partial_fin_seen = 0;
+                    arkposed_set_napi_runtime_ops(&fb2_ops);
+
+                    memset(pfb2, 0, sizeof(pfb2));
+                    pfb2[0].utf8name = "fbPartFinA";
+                    pfb2[0].method = w3c2_napi_cb_a;
+                    pfb2[0].data = (void *)(uintptr_t)0xF201ULL;
+                    pfb2[1].utf8name = "fbPartFinB";
+                    pfb2[1].method = w3c2_napi_cb_b;
+                    pfb2[1].data = (void *)(uintptr_t)0xF202ULL;
+                    f_clear_exc();
+                    CHECK(f_def(js_env, js_host_9f2, 2U, pfb2) == -EIO);
+                    CHECK(g_w3c24_get_prop_calls == 2);
+                    CHECK(g_w3c23_partial_fin_seen == 2);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    /* h_pre stays ACTIVE (1), item 0 is atomically RETIRED (1), item 1 is FREE+tombstoned */
+                    CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 1U);
+
+                    tr_9f2_a = f_get_cb("fbPartFinA");
+                    tr_9f2_b = f_get_cb("fbPartFinB");
+                    data_9f2_a = f_get_data("fbPartFinA");
+                    data_9f2_b = f_get_data("fbPartFinB");
+                    CHECK(tr_9f2_a != NULL && tr_9f2_b != NULL && tr_9f2_a != tr_9f2_b && tr_9f2_a != tr_pre);
+                    CHECK(data_9f2_a == (void *)(uintptr_t)0xF201ULL &&
+                          data_9f2_b == (void *)(uintptr_t)0xF202ULL);
+                    CHECK(f_gc(js_host_9f2) == 0U);
+
+                    /* Immediate check: both item 0 (RETIRED) and item 1 (tombstoned) fail with -ESTALE + JS error */
+                    js_err_before = arkposed_napi_tramp_js_error_count();
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f2_a, data_9f2_a, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x21U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f2_b, data_9f2_b, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x22U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 2ULL);
+                    CHECK(atomic_load(&g_w3c2_cb_a_calls) == 0 && atomic_load(&g_w3c2_cb_b_calls) == 0);
+
+                    /* Pre-existing active slot h_pre remained completely intact */
+                    CHECK((uintptr_t)tr_pre(js_env, (arkposed_napi_cb_info_t)(uintptr_t)0x23U) == 0x1023U);
+                    CHECK(atomic_load(&g_w3c2_cb_a_calls) == 1);
+                    CHECK(arkposed_napi_tramp_release(h_pre) == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 1U);
+
+                    /* Reset + new registrations while item 0 method_fn is still uncollected */
+                    arkposed_set_napi_runtime_ops(NULL);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 1U);
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    CHECK(arkposed_napi_tramp_acquire("fb9f2NewBare", w3c2_napi_cb_c,
+                                                      (void *)(uintptr_t)0x401U, &tr_post_a, &h_post_a) == 0);
+                    CHECK(tr_post_a != tr_9f2_a && tr_post_a != tr_9f2_b);
+                    CHECK(f_create(js_env, "fb9f2NewTok", (size_t)-1, w3c22_napi_cb_read_data,
+                                   (void *)(uintptr_t)0x402ULL, &fn_9f2_tok) == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 2U && arkposed_napi_tramp_retired_count() == 1U);
+
+                    js_err_before = arkposed_napi_tramp_js_error_count();
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f2_a, data_9f2_a, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x24U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f2_b, data_9f2_b, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x25U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 2ULL);
+                    CHECK(atomic_load(&g_w3c2_cb_c_calls) == 0 && atomic_load(&g_w3c22_tok_cb_calls) == 0);
+
+                    /* Trigger item 0 method_fn own GC finalizer -> slot cleanly reclaimed (1 -> 0), tombstoned */
+                    CHECK(f_gc(mfn_9f2_a) == 1U);
+                    CHECK(arkposed_napi_tramp_retired_count() == 0U);
+                    CHECK(f_gc(mfn_9f2_b) == 0U);
+
+                    /* Reallocate freed logical slot and confirm both tr_9f2_a and tr_9f2_b remain permanently -ESTALE */
+                    CHECK(arkposed_napi_tramp_acquire("fb9f2ReuseSlot", w3c2_napi_cb_c,
+                                                      (void *)(uintptr_t)0x403U, &tr_post_b, &h_post_b) == 0);
+                    CHECK(tr_post_b != tr_9f2_a && tr_post_b != tr_9f2_b);
+                    CHECK(arkposed_napi_tramp_active_count() == 3U && arkposed_napi_tramp_retired_count() == 0U);
+
+                    js_err_before = arkposed_napi_tramp_js_error_count();
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f2_a, data_9f2_a, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x26U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    f_clear_exc();
+                    errno = 0;
+                    CHECK(f_invoke_closure(tr_9f2_b, data_9f2_b, js_env,
+                                           (arkposed_napi_cb_info_t)(uintptr_t)0x27U) == NULL &&
+                          errno == ESTALE);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                    CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 2ULL);
+                    CHECK(atomic_load(&g_w3c2_cb_c_calls) == 0 && atomic_load(&g_w3c22_tok_cb_calls) == 0);
+                    CHECK(arkposed_napi_tramp_release_fn(tr_9f2_a) == -ESTALE);
+                    CHECK(arkposed_napi_tramp_release_fn(tr_9f2_b) == -ESTALE);
+
+                    /* New live slots execute and release cleanly with zero leak */
+                    CHECK((uintptr_t)tr_post_a(js_env, (arkposed_napi_cb_info_t)(uintptr_t)0x28U) == 0x3028U);
+                    CHECK((uintptr_t)tr_post_b(js_env, (arkposed_napi_cb_info_t)(uintptr_t)0x29U) == 0x3029U);
+                    CHECK(atomic_load(&g_w3c2_cb_c_calls) == 2);
+                    CHECK((uintptr_t)f_invoke("fb9f2NewTok", js_env,
+                                              (arkposed_napi_cb_info_t)(uintptr_t)0x2AU, NULL) == 0x502AU);
+                    CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 1);
+                    CHECK(arkposed_napi_tramp_release(h_post_a) == 0);
+                    CHECK(arkposed_napi_tramp_release(h_post_b) == 0);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 1U);
+                    CHECK(f_gc(fn_9f2_tok) == 1U);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                    f_reset();
+                }
+            }
+
+            /* 9d (Regression 2): Bare static entrypoint pool permanent tombstoning across 256 boundary.
+             * Once retired, a bare static entrypoint is NEVER rebound to any newer generation; exhausting
+             * all 256 bare static entrypoints fails closed with -ENOSPC while tombstoned raw pointers
+             * permanently fail with -ESTALE + JS error without touching live slots. */
+            {
+                arkposed_napi_callback_t tramp_tomb = NULL, tramp_live_bare = NULL;
+                uint64_t h_tomb = 0ULL, h_live_bare = 0ULL;
+                unsigned bare_allocs = 0U;
+                bool hit_enospc = false;
+                uint64_t js_err_before;
+
+                atomic_store(&g_w3c2_cb_b_calls, 0);
+                /* Allocate & retire a tombstoned bare static entrypoint on logical slot 0 */
+                CHECK(arkposed_napi_tramp_acquire("bareTombFirst", w3c2_napi_cb_a, (void *)(uintptr_t)0xB1U,
+                                                  &tramp_tomb, &h_tomb) == 0);
+                CHECK(tramp_tomb != NULL && h_tomb != 0ULL);
+                CHECK(arkposed_napi_tramp_release(h_tomb) == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* Reuse logical slot 0 with a live bare slot (must get a distinct static entrypoint) */
+                CHECK(arkposed_napi_tramp_acquire("bareLiveKeep", w3c2_napi_cb_b, (void *)(uintptr_t)0xB2U,
+                                                  &tramp_live_bare, &h_live_bare) == 0);
+                CHECK((h_live_bare & 0xFFFFFFFFULL) == (h_tomb & 0xFFFFFFFFULL));
+                CHECK(tramp_live_bare != tramp_tomb);
+
+                /* Consume and recycle bare static entrypoints until crossing the 256 boundary -> -ENOSPC */
+                for (unsigned k = 0U; k < 260U; k++) {
+                    char bname[32];
+                    arkposed_napi_callback_t tr_k = NULL;
+                    uint64_t h_k = 0ULL;
+                    int arc;
+
+                    snprintf(bname, sizeof(bname), "bareBurn_%u", k);
+                    arc = arkposed_napi_tramp_acquire(bname, w3c2_napi_cb_c,
+                                                      (void *)(uintptr_t)(k + 0x100U), &tr_k, &h_k);
+                    if (arc == -ENOSPC) {
+                        hit_enospc = true;
+                        break;
+                    }
+                    CHECK(arc == 0 && tr_k != NULL && tr_k != tramp_tomb && tr_k != tramp_live_bare);
+                    CHECK(arkposed_napi_tramp_release(h_k) == 0);
+                    bare_allocs++;
+                }
+                CHECK(hit_enospc && bare_allocs < 256U);
+                /* 63 logical slots are FREE, yet the 257th bare entrypoint MUST fail closed with -ENOSPC */
+                CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 0U);
+                {
+                    arkposed_napi_callback_t tr_over = NULL;
+                    uint64_t h_over = 0ULL;
+                    CHECK(arkposed_napi_tramp_acquire("bareOver256", w3c2_napi_cb_a,
+                                                      (void *)(uintptr_t)0x999U, &tr_over, &h_over) == -ENOSPC);
+                    CHECK(tr_over == NULL && h_over == 0ULL);
+                }
+
+                /* Permanently tombstoned raw pointer fails with -ESTALE + JS error on invoke & release_fn */
+                js_err_before = arkposed_napi_tramp_js_error_count();
+                f_clear_exc();
+                errno = 0;
+                CHECK(tramp_tomb(js_env, (arkposed_napi_cb_info_t)(uintptr_t)4U) == NULL && errno == ESTALE);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 1ULL);
+                CHECK(arkposed_napi_tramp_release_fn(tramp_tomb) == -ESTALE);
+                CHECK(atomic_load(&g_w3c2_cb_b_calls) == 0);
+
+                /* Live bare slot remains 100% intact and uncorrupted */
+                CHECK((uintptr_t)tramp_live_bare(js_env, (arkposed_napi_cb_info_t)(uintptr_t)5U) == 0x2005U);
+                CHECK(atomic_load(&g_w3c2_cb_b_calls) == 1);
+                CHECK(arkposed_napi_tramp_release(h_live_bare) == 0);
+                CHECK(arkposed_napi_tramp_release(h_live_bare) == -ESTALE);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* Even after all 256 bare static entrypoints are permanently tombstoned, real N-API
+                 * token path STILL registers & runs cleanly because it consumes zero static entrypoints */
+                {
+                    arkposed_napi_value_t fn_after = NULL;
+                    atomic_store(&g_w3c22_tok_cb_calls, 0);
+                    g_w3c22_orig_cb_seen_data = NULL;
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    CHECK(f_create(js_env, "tokAfterBare256", (size_t)-1, w3c22_napi_cb_read_data,
+                                   (void *)(uintptr_t)0xCAFE0257ULL, &fn_after) == 0);
+                    CHECK((uintptr_t)f_invoke("tokAfterBare256", js_env,
+                                              (arkposed_napi_cb_info_t)(uintptr_t)0x12U, NULL) == 0x5012U);
+                    CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 1);
+                    CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0xCAFE0257ULL);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(f_gc(fn_after) == 1U);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                    f_reset();
+                }
+            }
+
+            /* 9e (P1-13 Regression 3): Property method token lifecycle strictly independent of host object.
+             * Verifies:
+             *   (1) Register property methods on host `js_host`, extract detached closures `m_a` & `m_b`;
+             *   (2) GC host `js_host` FIRST -> 0 finalizers run on host, tokens stay alive & active_count
+             *       stays 2 (ref_count NOT decremented), and detached methods remain callable;
+             *   (3) While host is collected and `m_a`/`m_b` still live, reset() + run 280 (>256) new
+             *       property registrations interleaved with heap calloc/free reuse churn;
+             *   (4) Invoking detached `m_a` & `m_b` 100% hits -ESTALE + throws ERR_ARKPOSED_STALE_TRAMPOLINE
+             *       + bumps js_error_count, NEVER invokes newly registered callback, NEVER decrements
+             *       new generation's ref_count, and token addresses NEVER alias live tokens;
+             *   (5) GC `m_a` and `m_b` themselves -> tokens & retired handles cleanly reclaimed (0 leak/UAF);
+             *   (6) Fail-closed guards (host-spoofed/NULL method_fn, partial add_finalizer rollback with
+             *       disarm, non-method passthrough, and runtime_ops.get_named_property_fn ABI). */
+            {
+                arkposed_napi_value_t js_host = (arkposed_napi_value_t)(uintptr_t)0x7701U;
+                arkposed_napi_property_desc_t pbatch[3];
+                arkposed_napi_value_t m_fn_a = NULL, m_fn_b = NULL, m_fn_fresh = NULL;
+                arkposed_napi_callback_t tr_ma = NULL, tr_mb = NULL;
+                void *tok_ma = NULL, *tok_mb = NULL, *tok_fresh = NULL;
+                uint64_t h_ma = 0ULL, h_mb = 0ULL, h_chk = 0ULL;
+                uint64_t js_err_before, stale_before;
+
+                w3c23_reset_created_fn_log();
+                atomic_store(&g_w3c22_tok_cb_calls, 0);
+                g_w3c22_orig_cb_seen_data = NULL;
+                CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                  ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+
+                memset(pbatch, 0, sizeof(pbatch));
+                pbatch[0].utf8name = "propDetachedA";
+                pbatch[0].method = w3c22_napi_cb_read_data;
+                pbatch[0].attributes = 0x7U;
+                pbatch[0].data = (void *)(uintptr_t)0xD001ULL;
+                pbatch[1].utf8name = "propDetachedB";
+                pbatch[1].method = w3c22_napi_cb_read_data;
+                pbatch[1].attributes = 0x5U;
+                pbatch[1].data = (void *)(uintptr_t)0xD002ULL;
+                pbatch[2].utf8name = "propConstOnly";
+                pbatch[2].value = (arkposed_napi_value_t)(uintptr_t)0x9999U;
+                pbatch[2].attributes = 0x1U;
+                CHECK(f_def(js_env, js_host, 3U, pbatch) == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 2U && arkposed_napi_tramp_retired_count() == 0U);
+
+                m_fn_a = w3c23_lookup_created_fn("propDetachedA");
+                m_fn_b = w3c23_lookup_created_fn("propDetachedB");
+                tr_ma = f_get_cb("propDetachedA");
+                tr_mb = f_get_cb("propDetachedB");
+                tok_ma = f_get_data("propDetachedA");
+                tok_mb = f_get_data("propDetachedB");
+                CHECK(m_fn_a != NULL && m_fn_b != NULL && m_fn_a != js_host && m_fn_b != js_host &&
+                      m_fn_a != m_fn_b);
+                CHECK(tr_ma != NULL && tr_mb == tr_ma && tok_ma != NULL && tok_mb != NULL && tok_ma != tok_mb);
+                CHECK(arkposed_napi_tramp_token_handle(tok_ma, &h_ma) == 0 && h_ma != 0ULL);
+                CHECK(arkposed_napi_tramp_token_handle(tok_mb, &h_mb) == 0 && h_mb != 0ULL);
+
+                /* Step 1: Collect host object FIRST; detached methods MUST stay intact & live */
+                CHECK(f_gc(js_host) == 0U);
+                CHECK(arkposed_napi_tramp_active_count() == 2U && arkposed_napi_tramp_retired_count() == 0U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_ma, &h_chk) == 0 && h_chk == h_ma);
+                CHECK(arkposed_napi_tramp_token_handle(tok_mb, &h_chk) == 0 && h_chk == h_mb);
+                CHECK((uintptr_t)f_invoke_closure(tr_ma, tok_ma, js_env,
+                                                  (arkposed_napi_cb_info_t)(uintptr_t)0x21U) == 0x5021U);
+                CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0xD001ULL);
+                CHECK((uintptr_t)f_invoke_closure(tr_mb, tok_mb, js_env,
+                                                  (arkposed_napi_cb_info_t)(uintptr_t)0x22U) == 0x5022U);
+                CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0xD002ULL);
+                CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 2);
+
+                /* Step 2: Reset while host is gone and m_a/m_b still live -> both stay quarantined */
+                CHECK(arkposed_dual_track_reset_checked() == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 2U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_ma, &h_chk) == 0 && h_chk == h_ma);
+                CHECK(arkposed_napi_tramp_token_handle(tok_mb, &h_chk) == 0 && h_chk == h_mb);
+
+                /* Step 3: 280 (>256) new property registrations + heap allocation reuse pressure */
+                for (unsigned cyc = 0U; cyc < 280U; cyc++) {
+                    char pname[32];
+                    arkposed_napi_value_t cyc_host = (arkposed_napi_value_t)(uintptr_t)(0x8000U + cyc);
+                    arkposed_napi_property_desc_t p1;
+                    arkposed_napi_value_t m_cur = NULL;
+                    void *tok_cur = NULL;
+                    void *churn_ptrs[8];
+                    bool is_last = (cyc == 279U);
+
+                    CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                      ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                    for (size_t c = 0U; c < 8U; c++)
+                        churn_ptrs[c] = calloc(1U, 40U + (c & 3U) * 8U);
+                    for (size_t c = 0U; c < 8U; c++)
+                        free(churn_ptrs[c]);
+
+                    snprintf(pname, sizeof(pname), "propPress_%u", cyc);
+                    memset(&p1, 0, sizeof(p1));
+                    p1.utf8name = pname;
+                    p1.attributes = 0x7U;
+                    if (is_last) {
+                        atomic_store(&g_w3c22_tok_cb_calls, 0);
+                        g_w3c22_orig_cb_seen_data = NULL;
+                        p1.method = w3c22_napi_cb_read_data;
+                        p1.data = (void *)(uintptr_t)0xF280ULL;
+                    } else {
+                        p1.method = w3c2_napi_cb_a;
+                        p1.data = (void *)(uintptr_t)(0xE000ULL + cyc);
+                    }
+                    CHECK(f_def(js_env, cyc_host, 1U, &p1) == 0);
+                    m_cur = w3c23_lookup_created_fn(pname);
+                    tok_cur = f_get_data(pname);
+                    CHECK(m_cur != NULL && m_cur != cyc_host && tok_cur != NULL);
+                    CHECK(tok_cur != tok_ma && tok_cur != tok_mb);
+                    /* Host GC for every cycle MUST NOT collect the method's token */
+                    CHECK(f_gc(cyc_host) == 0U);
+
+                    if (is_last) {
+                        m_fn_fresh = m_cur;
+                        tok_fresh = tok_cur;
+                        break;
+                    }
+                    CHECK((uintptr_t)f_invoke(pname, js_env, (arkposed_napi_cb_info_t)(uintptr_t)3U,
+                                              NULL) == 0x1003U);
+                    CHECK(arkposed_dual_track_reset_checked() == 0);
+                    CHECK(arkposed_napi_tramp_retired_count() == 3U);
+                    CHECK(f_gc(m_cur) == 1U);
+                    CHECK(arkposed_napi_tramp_retired_count() == 2U);
+                }
+
+                /* Step 4: Verify detached m_a & m_b ALWAYS return -ESTALE and never touch fresh slot */
+                CHECK(arkposed_napi_tramp_active_count() == 1U && arkposed_napi_tramp_retired_count() == 2U);
+                CHECK(tok_fresh != NULL && tok_fresh != tok_ma && tok_fresh != tok_mb);
+                js_err_before = arkposed_napi_tramp_js_error_count();
+                stale_before = arkposed_napi_tramp_stale_reject_count();
+                f_clear_exc();
+                errno = 0;
+                CHECK(f_invoke_closure(tr_ma, tok_ma, js_env,
+                                       (arkposed_napi_cb_info_t)(uintptr_t)0x41U) == NULL &&
+                      errno == ESTALE);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                f_clear_exc();
+                errno = 0;
+                CHECK(f_invoke_closure(tr_mb, tok_mb, js_env,
+                                       (arkposed_napi_cb_info_t)(uintptr_t)0x42U) == NULL &&
+                      errno == ESTALE);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                CHECK(strcmp(exc_code, "ERR_ARKPOSED_STALE_TRAMPOLINE") == 0);
+                CHECK(arkposed_napi_tramp_js_error_count() == js_err_before + 2ULL);
+                CHECK(arkposed_napi_tramp_stale_reject_count() >= stale_before + 2ULL);
+                CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 1U);
+
+                /* Fresh callback executes cleanly with exact orig_data */
+                CHECK((uintptr_t)f_invoke("propPress_279", js_env,
+                                          (arkposed_napi_cb_info_t)(uintptr_t)0x55U, NULL) == 0x5055U);
+                CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 1);
+                CHECK(g_w3c22_orig_cb_seen_data == (void *)(uintptr_t)0xF280ULL);
+
+                /* Step 5: Collect m_fn_a & m_fn_b themselves -> clean token & retired slot reclamation */
+                CHECK(f_gc(m_fn_a) == 1U);
+                CHECK(arkposed_napi_tramp_retired_count() == 1U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_ma, &h_chk) == -ENOENT);
+                CHECK(f_gc(m_fn_b) == 1U);
+                CHECK(arkposed_napi_tramp_retired_count() == 0U);
+                CHECK(arkposed_napi_tramp_token_handle(tok_mb, &h_chk) == -ENOENT);
+                /* Fresh slot ref_count remains untouched (1 -> retired 1 -> GC 0) */
+                CHECK(arkposed_napi_tramp_active_count() == 1U);
+                CHECK((uintptr_t)f_invoke("propPress_279", js_env,
+                                          (arkposed_napi_cb_info_t)(uintptr_t)0x56U, NULL) == 0x5056U);
+                CHECK(atomic_load(&g_w3c22_tok_cb_calls) == 2);
+                CHECK(arkposed_dual_track_reset_checked() == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 1U);
+                CHECK(f_gc(m_fn_fresh) == 1U);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+                /* Step 6: Fail-closed guards & partial add_finalizer rollback */
+                CHECK(arkposed_attach_runtime_plt("libarkposed_demo_runtime",
+                                                  ARKPOSED_PLT_FLAG_NAPI_HOOKS, &rep) == 0);
+                /* 6a. Host-spoofed method_fn == js_host MUST fail closed (-EOPNOTSUPP), 0 host finalizers */
+                g_w3c23_force_create_mode = 1;
+                g_w3c23_forced_fn_val = js_host;
+                f_clear_exc();
+                CHECK(f_def(js_env, js_host, 2U, pbatch) == -EOPNOTSUPP);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                CHECK(f_gc(js_host) == 0U);
+                CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                /* 6b. NULL method_fn MUST fail closed (-EOPNOTSUPP) */
+                g_w3c23_forced_fn_val = NULL;
+                f_clear_exc();
+                CHECK(f_def(js_env, js_host, 2U, pbatch) == -EOPNOTSUPP);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                g_w3c23_force_create_mode = 0;
+                g_w3c23_forced_fn_val = NULL;
+                /* 6c. Partial add_finalizer failure (1st succeeds, 2nd fails) MUST disarm 1st with zero leak/DF */
+                {
+                    arkposed_napi_runtime_ops_t pfin_ops = {
+                        .add_finalizer_fn = w3c23_partial_fail_add_finalizer,
+                        .throw_error_fn = NULL,
+                        .get_cb_data_fn = NULL,
+                        .get_named_property_fn = w3c23_noop_get_named_property,
+                    };
+                    g_w3c23_partial_fin_limit = 1;
+                    g_w3c23_partial_fin_seen = 0;
+                    arkposed_set_napi_runtime_ops(&pfin_ops);
+                    f_clear_exc();
+                    CHECK(f_def(js_env, js_host, 2U, pbatch) == -EIO);
+                    CHECK(g_w3c23_partial_fin_seen == 2);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                    CHECK(f_get_exc(exc_code, sizeof(exc_code), exc_msg, sizeof(exc_msg), &exc_cnt) == true);
+                    arkposed_set_napi_runtime_ops(NULL);
+                    /* Trigger GC on disarmed 1st temp method_fn -> must cleanly free fctx without double-free */
+                    CHECK(f_gc(NULL) == 1U);
+                    CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+                }
+                /* 6d. Pure non-method property batch passes through untouched */
+                CHECK(f_def(js_env, js_host, 1U, &pbatch[2]) == 0);
+                CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+
+                CHECK(arkposed_dual_track_reset_checked() == 0);
+                f_reset();
+            }
+
+            g_w3c23_force_create_mode = 0;
+            g_w3c23_forced_fn_val = NULL;
+            g_w3c23_real_vm_create = NULL;
+            g_w3c23_real_vm_add_fin = NULL;
+            g_w3c22_rt_get_cb_info = NULL;
+            g_host_napi_get_cb_info_delegate = NULL;
+            g_host_napi_create_delegate = NULL;
+            dlclose(rt_h);
+            dlclose(vm_h);
+            CHECK(arkposed_dual_track_reset_checked() == 0);
+            CHECK(arkposed_napi_tramp_active_count() == 0U && arkposed_napi_tramp_retired_count() == 0U);
+        }
+    }
+
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+/* ============================================================================
+ * Suite 48 (baseline.2): P1-14 Shared Atomic Write Fault Injection,
+ * P1-15 Explicit Status Error/Partial State & P1-16 Differential Scope Merge
+ * ============================================================================ */
+
+struct w3c2_io_fault_ctx {
+    int  mode; /* 0=normal, 1=write0, 2=short+eintr, 3=file_fsync_fail, 4=dir_fsync_pre_fail,
+                  5=close_fail, 6=rename_fail, 7=dir_fsync_post_fail, 8=dir_close_post_fail */
+    int  write_calls;
+    int  file_fsync_calls;
+    int  dir_fsync_calls;
+    int  close_calls;
+    int  dir_close_calls;
+    int  rename_calls;
+};
+
+static ssize_t w3c2_fault_write(int fd, const void *buf, size_t count, void *udata)
+{
+    struct w3c2_io_fault_ctx *c = (struct w3c2_io_fault_ctx *)udata;
+
+    c->write_calls++;
+    if (c->mode == 1)
+        return 0; /* Simulate zero-progress write() */
+    if (c->mode == 2) {
+        if (c->write_calls == 1) {
+            errno = EINTR;
+            return -1;
+        }
+        size_t chunk = (count > 3U) ? 3U : count;
+        return write(fd, buf, chunk);
+    }
+    return write(fd, buf, count);
+}
+
+static int w3c2_fault_fsync(int fd, bool is_dir, void *udata)
+{
+    struct w3c2_io_fault_ctx *c = (struct w3c2_io_fault_ctx *)udata;
+
+    if (!is_dir) {
+        c->file_fsync_calls++;
+        if (c->mode == 3) {
+            errno = EIO;
+            return -1;
+        }
+        return fsync(fd);
+    }
+    c->dir_fsync_calls++;
+    if (c->mode == 4 && c->dir_fsync_calls == 1) {
+        errno = EIO;
+        return -1;
+    }
+    if (c->mode == 7 && c->dir_fsync_calls == 2) {
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+static int w3c2_fault_close(int fd, void *udata)
+{
+    struct w3c2_io_fault_ctx *c = (struct w3c2_io_fault_ctx *)udata;
+
+    c->close_calls++;
+    if (c->mode == 5) {
+        (void)close(fd);
+        errno = EIO;
+        return -1;
+    }
+    return close(fd);
+}
+
+static int w3c2_fault_close_dir(int fd, void *udata)
+{
+    struct w3c2_io_fault_ctx *c = (struct w3c2_io_fault_ctx *)udata;
+
+    c->dir_close_calls++;
+    (void)close(fd);
+    if (c->mode == 8) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int w3c2_fault_rename(const char *oldp, const char *newp, void *udata)
+{
+    struct w3c2_io_fault_ctx *c = (struct w3c2_io_fault_ctx *)udata;
+
+    c->rename_calls++;
+    if (c->mode == 6) {
+        errno = EXDEV;
+        return -1;
+    }
+    return rename(oldp, newp);
+}
+
+static int w3c2_count_tmp_files(const char *dir_path)
+{
+    DIR *dp = opendir(dir_path);
+    struct dirent *de;
+    int cnt = 0;
+
+    if (!dp)
+        return -1;
+    while ((de = readdir(dp)) != NULL) {
+        if (strstr(de->d_name, ".tmp.") != NULL)
+            cnt++;
+    }
+    closedir(dp);
+    return cnt;
+}
+
+static int w3c2_read_file_all(const char *path, char *out, size_t cap)
+{
+    struct stat st;
+    int fd;
+    size_t got = 0U;
+    uint8_t extra = 0U;
+
+    if (!path || !out || cap == 0U)
+        return -EINVAL;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    if (fstat(fd, &st) != 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    if (st.st_size < 0 || (size_t)st.st_size >= cap) {
+        close(fd);
+        return -ENOSPC;
+    }
+    while (got < (size_t)st.st_size) {
+        ssize_t r = read(fd, out + got, (size_t)st.st_size - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            int err = (r < 0) ? -errno : -EIO;
+            close(fd);
+            return err;
+        }
+        got += (size_t)r;
+    }
+    for (;;) {
+        ssize_t er = read(fd, &extra, 1U);
+        if (er < 0 && errno == EINTR)
+            continue;
+        if (er != 0) {
+            close(fd);
+            return -EIO;
+        }
+        break;
+    }
+    close(fd);
+    out[got] = '\0';
+    return (int)got;
+}
+
+static bool w3c2_file_equals_exact(const char *path, const void *expect, size_t expect_len)
+{
+    char tmp[2050];
+    int n;
+
+    if (!path || !expect || expect_len >= sizeof(tmp))
+        return false;
+    n = w3c2_read_file_all(path, tmp, sizeof(tmp));
+    return n >= 0 && (size_t)n == expect_len && memcmp(tmp, expect, expect_len) == 0;
+}
+
+struct w3c2_ctl_mock_ctx {
+    int      open_err;
+    int      info_err;
+    int      mount_err;
+    uint32_t mount_count;
+    uint32_t hdc_mode;
+    int      close_calls;
+};
+
+static int w3c2_mock_open_ctl(const char *ctl_path, uint32_t role, void *udata)
+{
+    struct w3c2_ctl_mock_ctx *c = (struct w3c2_ctl_mock_ctx *)udata;
+
+    (void)ctl_path;
+    (void)role;
+    if (c->open_err != 0) {
+        errno = c->open_err;
+        return -1;
+    }
+    return 777; /* Synthetic mock fd (closed via mock_close_ctl) */
+}
+
+static int w3c2_mock_ioctl_ctl(int fd, unsigned long req, void *arg, void *udata)
+{
+    struct w3c2_ctl_mock_ctx *c = (struct w3c2_ctl_mock_ctx *)udata;
+
+    CHECK(fd == 777);
+    if (req == (unsigned long)UNISU_IOC_GET_INFO) {
+        struct unisu_info_resp *info = (struct unisu_info_resp *)arg;
+        if (c->info_err != 0) {
+            errno = c->info_err;
+            return -1;
+        }
+        memset(info, 0, sizeof(*info));
+        info->abi_version = UNISU_ABI_VERSION;
+        info->kmod_flags = 0x0FU;
+        info->active_profile_count = 4U;
+        info->hdc_mode = c->hdc_mode;
+        info->hdc_remaining_ms = 60000ULL;
+        info->safe_mode_active = 0U;
+        info->audit_entry_count = 9U;
+        return 0;
+    }
+    if (req == (unsigned long)UNISU_IOC_GET_MOUNT_AT) {
+        struct unisu_mount_entry_req *mreq = (struct unisu_mount_entry_req *)arg;
+        if (c->mount_err != 0) {
+            errno = c->mount_err;
+            return -1;
+        }
+        mreq->total_count = c->mount_count;
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+static int w3c2_mock_close_ctl(int fd, void *udata)
+{
+    struct w3c2_ctl_mock_ctx *c = (struct w3c2_ctl_mock_ctx *)udata;
+
+    CHECK(fd == 777);
+    c->close_calls++;
+    return 0;
+}
+
+struct w3c21_scope_conc_arg {
+    const char *mods_dir;
+    uint32_t    tid;
+    atomic_int *errs;
+};
+
+static void *w3c21_scope_conc_worker(void *arg)
+{
+    struct w3c21_scope_conc_arg *a = (struct w3c21_scope_conc_arg *)arg;
+
+    for (uint32_t i = 0U; i < 8U; i++) {
+        char add_line[128];
+        char tmp_line[128];
+        snprintf(add_line, sizeof(add_line), "com.conc.t%u.i%u\ncom.conc.tmp.%u.%u\n",
+                 a->tid, i, a->tid, i);
+        snprintf(tmp_line, sizeof(tmp_line), "com.conc.tmp.%u.%u\n", a->tid, i);
+        if (unisu_mgr_merge_module_scope(a->mods_dir, "arkposed_core", add_line, NULL) != 0)
+            atomic_fetch_add_explicit(a->errs, 1, memory_order_relaxed);
+        if (unisu_mgr_merge_module_scope(a->mods_dir, "arkposed_core", NULL, tmp_line) != 0)
+            atomic_fetch_add_explicit(a->errs, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
+{
+    int fd_before = count_open_fds();
+    const char *env_tmp = getenv("TMPDIR");
+    char cwd_buf[256];
+    const char *base_d = (env_tmp && env_tmp[0] == '/') ? env_tmp : getcwd(cwd_buf, sizeof(cwd_buf));
+    char root_d[300], mods_d[340], mod_d[380], spw_d[410], scope_p[440];
+    char buf[2050];
+
+    CHECK(base_d != NULL);
+    snprintf(root_d, sizeof(root_d), "%s/.unisu_w3c2_mgr_%d", base_d, (int)getpid());
+    snprintf(mods_d, sizeof(mods_d), "%s/mods", root_d);
+    snprintf(mod_d, sizeof(mod_d), "%s/arkposed_core", mods_d);
+    snprintf(spw_d, sizeof(spw_d), "%s/spawnisk", mod_d);
+    snprintf(scope_p, sizeof(scope_p), "%s/scope.conf", spw_d);
+    (void)mkdir(root_d, 0700);
+    (void)mkdir(mods_d, 0700);
+
+    /* === P1-14: Shared atomic write fault injection (write==0, fsync file/dir, close, rename) === */
+    {
+        const char *orig_scope = "bundle:com.existing.keep\n";
+        const size_t orig_scope_len = strlen(orig_scope);
+        const char *new_scope = "bundle:com.new.target\n";
+        const size_t new_scope_len = strlen(new_scope);
+        struct w3c2_io_fault_ctx fctx;
+        struct unisu_cfg_io_ops iops;
+        struct unisu_cfg_write_result wres;
+
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", orig_scope) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+        memset(&iops, 0, sizeof(iops));
+        iops.write_fn = w3c2_fault_write;
+        iops.fsync_fn = w3c2_fault_fsync;
+        iops.close_fn = w3c2_fault_close;
+        iops.rename_fn = w3c2_fault_rename;
+        iops.close_dir_fn = w3c2_fault_close_dir;
+        iops.udata = &fctx;
+        unisu_mgr_test_set_io_ops(&iops);
+
+        /* 14a: write() returning 0 MUST fail immediately with -EIO, published==false, clean temp, exact old bytes */
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 1;
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(fctx.write_calls == 1 && fctx.rename_calls == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 1;
+        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+        /* 14b: file fsync() failure MUST set published==false, clean temp, never rename, exact old bytes */
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 3;
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(fctx.file_fsync_calls == 1 && fctx.rename_calls == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 3;
+        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+        /* 14c: pre-rename parent dir fsync() failure MUST set published==false, clean temp, exact old bytes */
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 4;
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(fctx.file_fsync_calls == 1 && fctx.dir_fsync_calls == 1 && fctx.rename_calls == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 4;
+        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+        /* 14d: close() failure MUST set published==false, clean temp, never rename, exact old bytes */
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 5;
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(fctx.close_calls == 1 && fctx.rename_calls == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 5;
+        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+        /* 14e: rename() failure MUST set published==false, clean temp, preserve exact old bytes */
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 6;
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EXDEV);
+        CHECK(fctx.rename_calls == 1);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 6;
+        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EXDEV);
+        CHECK(!wres.published && wres.rc == -EXDEV && wres.durability_rc == 0);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+        /* 14f: short write + EINTR retries cleanly, fsyncs file + dir pre/post, publishes atomically */
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mode = 2;
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == 0);
+        CHECK(fctx.write_calls > 2 && fctx.file_fsync_calls == 1 &&
+              fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1);
+        CHECK(w3c2_count_tmp_files(spw_d) == 0);
+        CHECK(w3c2_file_equals_exact(scope_p, new_scope, new_scope_len));
+
+        /* 14g: post-rename dir fsync() & dir close() failures MUST report published==true + durability_rc
+         *      while target file ALREADY carries exact new published bytes (never conflated with pre-rename) */
+        {
+            /* Pre-rename failure via unisu_cfg_write_atomic_ex reports published==false & preserves exact new_scope */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 4;
+            CHECK(unisu_cfg_write_atomic_ex(scope_p, orig_scope, orig_scope_len, 0644, &iops, &wres) == -EIO);
+            CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
+            CHECK(w3c2_count_tmp_files(spw_d) == 0);
+            CHECK(w3c2_file_equals_exact(scope_p, new_scope, new_scope_len));
+
+            /* Post-rename dir fsync() fail -> published==true, durability_rc==-EIO, target now == orig_scope */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 7;
+            CHECK(unisu_cfg_write_atomic_ex(scope_p, orig_scope, orig_scope_len, 0644, &iops, &wres) == -EIO);
+            CHECK(wres.published && wres.rc == -EIO && wres.durability_rc == -EIO);
+            CHECK(fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1);
+            CHECK(w3c2_count_tmp_files(spw_d) == 0);
+            CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+
+            /* Post-rename dir close() fail -> published==true, durability_rc==-EIO, target now == new_scope */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 8;
+            CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+            CHECK(wres.published && wres.rc == -EIO && wres.durability_rc == -EIO);
+            CHECK(fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1 && fctx.dir_close_calls == 1);
+            CHECK(w3c2_count_tmp_files(spw_d) == 0);
+            CHECK(w3c2_file_equals_exact(scope_p, new_scope, new_scope_len));
+
+            /* Manager wrapper also surfaces -EIO and target reflects exact published content */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 7;
+            CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", orig_scope) == -EIO);
+            CHECK(fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1);
+            CHECK(w3c2_count_tmp_files(spw_d) == 0);
+            CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
+        }
+
+        unisu_mgr_test_set_io_ops(NULL);
+
+        /* 14h: Profile transactions (unisu_profile_tx_set & unisu_profile_tx_delete) MUST roll back kernel
+         *      ONLY on pre-rename failures, and NEVER trigger reverse rollback on post-rename dir fsync/close */
+        {
+            char tx_prof[360], tx_key[360];
+            struct w3c1_kstore_mock kmock;
+            struct unisu_profile_tx_ops tx_ops;
+            struct unisu_profile_tx_result tr;
+            struct unisu_app_profile pv1, pv2, pv3, loaded[8];
+            uint32_t loaded_n = 0U;
+
+            snprintf(tx_prof, sizeof(tx_prof), "%s/profiles_p14.conf", root_d);
+            snprintf(tx_key, sizeof(tx_key), "%s/profiles_p14.key", root_d);
+            memset(&kmock, 0, sizeof(kmock));
+            pthread_mutex_init(&kmock.mu, NULL);
+            kmock.manager_uid = ~0U;
+
+            memset(&tx_ops, 0, sizeof(tx_ops));
+            tx_ops.get_kernel_fn = w3c1_kmock_get;
+            tx_ops.get_manager_uid_fn = w3c1_kmock_get_mgr;
+            tx_ops.upsert_kernel_fn = w3c1_kmock_upsert;
+            tx_ops.delete_kernel_fn = w3c1_kmock_delete;
+            tx_ops.udata = &kmock;
+            tx_ops.io_ops = &iops;
+
+            memset(&pv1, 0, sizeof(pv1));
+            pv1.version = UNISU_ABI_VERSION;
+            pv1.app_uid = 61014U;
+            pv1.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            pv1.capabilities = 0x1111ULL;
+            strcpy(pv1.bundle_name, "com.uniohos.p14.v1");
+            strcpy(pv1.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+            pv2 = pv1;
+            pv2.capabilities = 0x2222ULL;
+            strcpy(pv2.bundle_name, "com.uniohos.p14.v2");
+            pv3 = pv1;
+            pv3.capabilities = 0x3333ULL;
+            strcpy(pv3.bundle_name, "com.uniohos.p14.v3");
+
+            /* Baseline v1 commit */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 0;
+            CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv1, false, &tx_ops, &tr) == 0);
+            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED && tr.disk_updated && !tr.disk_durability_unconfirmed);
+
+            /* Pre-rename dir fsync fail on v1->v2 -> MUST roll back kernel to v1 & keep disk at v1 */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 4;
+            CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv2, false, &tx_ops, &tr) == -EIO);
+            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 &&
+                  !tr.disk_updated && !tr.disk_durability_unconfirmed && tr.durability_rc == 0);
+            CHECK(kmock.has_entry && kmock.entry.capabilities == 0x1111ULL);
+            CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+                  loaded_n == 1U && loaded[0].capabilities == 0x1111ULL);
+
+            /* Post-rename dir fsync fail on v1->v2 -> MUST NOT roll back kernel; kernel & disk stay aligned at v2 */
+            {
+                int up_before = kmock.upsert_calls;
+                int del_before = kmock.delete_calls;
+                memset(&fctx, 0, sizeof(fctx));
+                fctx.mode = 7;
+                CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv2, false, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
+                      tr.durability_rc == -EIO && tr.rollback_rc == 0);
+                CHECK(kmock.upsert_calls == up_before + 1 && kmock.delete_calls == del_before);
+                CHECK(kmock.has_entry && kmock.entry.capabilities == 0x2222ULL);
+                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+                      loaded_n == 1U && loaded[0].capabilities == 0x2222ULL);
+            }
+
+            /* Post-rename dir close fail on v2->v3 -> MUST NOT roll back kernel; kernel & disk stay aligned at v3 */
+            {
+                int up_before = kmock.upsert_calls;
+                memset(&fctx, 0, sizeof(fctx));
+                fctx.mode = 8;
+                CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv3, false, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
+                      tr.durability_rc == -EIO && tr.rollback_rc == 0);
+                CHECK(kmock.upsert_calls == up_before + 1);
+                CHECK(kmock.has_entry && kmock.entry.capabilities == 0x3333ULL);
+                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+                      loaded_n == 1U && loaded[0].capabilities == 0x3333ULL);
+            }
+
+            /* Pre-rename file fsync fail on delete -> MUST restore kernel to v3 & keep disk at v3 */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 3;
+            CHECK(unisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
+            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 &&
+                  !tr.disk_updated && !tr.disk_durability_unconfirmed);
+            CHECK(kmock.has_entry && kmock.entry.capabilities == 0x3333ULL);
+            CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+                  loaded_n == 1U && loaded[0].capabilities == 0x3333ULL);
+
+            /* Post-rename dir fsync fail on delete -> MUST NOT re-insert into kernel; both deleted! */
+            {
+                int up_before = kmock.upsert_calls;
+                memset(&fctx, 0, sizeof(fctx));
+                fctx.mode = 7;
+                CHECK(unisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
+                      tr.durability_rc == -EIO && tr.rollback_rc == 0);
+                CHECK(kmock.upsert_calls == up_before && !kmock.has_entry);
+                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 && loaded_n == 0U);
+            }
+
+            /* Re-insert v3 and verify post-rename dir close fail on delete also avoids rollback */
+            memset(&fctx, 0, sizeof(fctx));
+            fctx.mode = 0;
+            CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv3, false, &tx_ops, &tr) == 0);
+            {
+                int up_before = kmock.upsert_calls;
+                memset(&fctx, 0, sizeof(fctx));
+                fctx.mode = 8;
+                CHECK(unisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
+                      tr.durability_rc == -EIO && tr.rollback_rc == 0);
+                CHECK(kmock.upsert_calls == up_before && !kmock.has_entry);
+                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 && loaded_n == 0U);
+            }
+            pthread_mutex_destroy(&kmock.mu);
+        }
+    }
+
+    /* === P1-15: Status query explicit error vs partial GET_MOUNT_AT failure vs truthful 0 === */
+    {
+        struct w3c2_ctl_mock_ctx cctx;
+        unisu_mgr_ctl_ops_t cops;
+        char jbuf[768];
+
+        memset(&cops, 0, sizeof(cops));
+        cops.open_ctl_fn = w3c2_mock_open_ctl;
+        cops.ioctl_fn = w3c2_mock_ioctl_ctl;
+        cops.close_fn = w3c2_mock_close_ctl;
+        cops.udata = &cctx;
+        unisu_mgr_test_set_ctl_ops(&cops);
+
+        /* 15a: open_ctl failure -> -EACCES + explicit error JSON */
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.open_err = EACCES;
+        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EACCES);
+        CHECK(strstr(jbuf, "\"ok\":false") != NULL &&
+              strstr(jbuf, "\"status\":\"error\"") != NULL &&
+              strstr(jbuf, "\"error_code\":-13") != NULL &&
+              strstr(jbuf, "\"error_stage\":\"open_ctl\"") != NULL);
+
+        /* 15b: GET_INFO failure -> -EPERM + explicit error JSON */
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.info_err = EPERM;
+        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EPERM);
+        CHECK(cctx.close_calls == 1);
+        CHECK(strstr(jbuf, "\"ok\":false") != NULL &&
+              strstr(jbuf, "\"error_code\":-1") != NULL &&
+              strstr(jbuf, "\"error_stage\":\"get_info\"") != NULL);
+
+        /* 15c: GET_MOUNT_AT failure MUST NOT fabricate active_mounts=0 */
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.mount_err = EIO;
+        cctx.hdc_mode = UNISU_HDC_MODE_TTL;
+        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EIO);
+        CHECK(cctx.close_calls == 1);
+        CHECK(strstr(jbuf, "\"ok\":false") != NULL &&
+              strstr(jbuf, "\"status\":\"error\"") != NULL &&
+              strstr(jbuf, "\"error_code\":-5") != NULL &&
+              strstr(jbuf, "\"error_stage\":\"get_mount_at\"") != NULL &&
+              strstr(jbuf, "\"active_mounts\":null") != NULL &&
+              strstr(jbuf, "\"mounts_available\":false") != NULL &&
+              strstr(jbuf, "\"active_mounts\":0") == NULL);
+
+        /* 15d: Truthful success with genuine 0 mounts & non-zero mounts */
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.mount_count = 0U;
+        cctx.hdc_mode = UNISU_HDC_MODE_OFF;
+        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == 0);
+        CHECK(strstr(jbuf, "\"ok\":true") != NULL &&
+              strstr(jbuf, "\"status\":\"ok\"") != NULL &&
+              strstr(jbuf, "\"error_code\":0") != NULL &&
+              strstr(jbuf, "\"active_mounts\":0") != NULL &&
+              strstr(jbuf, "\"mounts_available\":true") != NULL);
+
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.mount_count = 5U;
+        cctx.hdc_mode = UNISU_HDC_MODE_BOOT;
+        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == 0);
+        CHECK(strstr(jbuf, "\"ok\":true") != NULL &&
+              strstr(jbuf, "\"active_mounts\":5") != NULL &&
+              strstr(jbuf, "\"hdc_mode\":\"boot\"") != NULL);
+
+        /* Also verify JS glue js_get_status_json surfaces GET_MOUNT_AT error JSON verbatim */
+        {
+            mock_napi_callback fn_stat = find_host_napi_fn("getStatusJson");
+            CHECK(fn_stat != NULL);
+            memset(&cctx, 0, sizeof(cctx));
+            cctx.mount_err = EPERM;
+            cctx.hdc_mode = UNISU_HDC_MODE_TTL;
+            g_host_napi_last_str[0] = '\0';
+            (void)fn_stat(NULL, NULL);
+            CHECK(strstr(g_host_napi_last_str, "\"ok\":false") != NULL &&
+                  strstr(g_host_napi_last_str, "\"error_stage\":\"get_mount_at\"") != NULL &&
+                  strstr(g_host_napi_last_str, "\"active_mounts\":null") != NULL);
+        }
+
+        unisu_mgr_test_set_ctl_ops(NULL);
+    }
+
+    /* === P1-16: Persisted scope load & differential merge preserving unedited entries === */
+    {
+        const char *rich_scope =
+            "# user custom scope\n"
+            "bundle:com.vendor.extra\n"
+            "uid:20020999\n"
+            "deny_bundle:com.vendor.bank\n"
+            "com.custom.keep.app\n"
+            "com.uniohos.demo.target\n";
+        char read_back[2050];
+
+        (void)unlink(scope_p);
+        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == -ENOENT);
+
+        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", rich_scope) == 0);
+        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+        CHECK(strcmp(read_back, rich_scope) == 0);
+
+        /* Single UI edit: enable com.example.cleanapp, disable com.uniohos.demo.target */
+        CHECK(unisu_mgr_merge_module_scope(mods_d, "arkposed_core",
+                                           "com.example.cleanapp\n",
+                                           "com.uniohos.demo.target\n") == 0);
+        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+        CHECK(strstr(read_back, "# user custom scope\n") != NULL);
+        CHECK(strstr(read_back, "bundle:com.vendor.extra\n") != NULL);
+        CHECK(strstr(read_back, "uid:20020999\n") != NULL);
+        CHECK(strstr(read_back, "deny_bundle:com.vendor.bank\n") != NULL);
+        CHECK(strstr(read_back, "com.custom.keep.app\n") != NULL);
+        CHECK(strstr(read_back, "com.example.cleanapp\n") != NULL);
+        CHECK(strstr(read_back, "com.uniohos.demo.target") == NULL);
+
+        /* Reject hard-excluded system service without touching persisted scope */
+        CHECK(unisu_mgr_merge_module_scope(mods_d, "arkposed_core", "samgr\n", NULL) == -EINVAL);
+        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", buf, sizeof(buf)) == 0);
+        CHECK(strcmp(buf, read_back) == 0);
+
+        /* Corrupted embedded-NUL scope file MUST fail-closed on both get and merge */
+        {
+            const char bad_nul[] = "com.custom.keep.app\n\0com.evil.smuggle\n";
+            int bfd = open(scope_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            CHECK(bfd >= 0 && write(bfd, bad_nul, sizeof(bad_nul) - 1U) == (ssize_t)(sizeof(bad_nul) - 1U));
+            close(bfd);
+            CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", buf, sizeof(buf)) == -EBADMSG);
+            CHECK(unisu_mgr_merge_module_scope(mods_d, "arkposed_core", "com.example.cleanapp\n", NULL) == -EBADMSG);
+        }
+
+        /* 16b: 4-thread concurrent unisu_mgr_merge_module_scope preserves ALL disjoint edits & metadata */
+        {
+            const char *conc_cert =
+                "cert_sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+            const char *conc_base =
+                "# concurrent base\n"
+                "bundle:com.vendor.fixed\n"
+                "uid:20020999\n"
+                "cert_sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                "deny_bundle:com.vendor.bank\n";
+            pthread_t thrs[4];
+            struct w3c21_scope_conc_arg cargs[4];
+            atomic_int conc_errs;
+
+            atomic_init(&conc_errs, 0);
+            CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", conc_base) == 0);
+            for (uint32_t t = 0U; t < 4U; t++) {
+                cargs[t].mods_dir = mods_d;
+                cargs[t].tid = t;
+                cargs[t].errs = &conc_errs;
+                CHECK(pthread_create(&thrs[t], NULL, w3c21_scope_conc_worker, &cargs[t]) == 0);
+            }
+            for (uint32_t t = 0U; t < 4U; t++)
+                CHECK(pthread_join(thrs[t], NULL) == 0);
+            CHECK(atomic_load(&conc_errs) == 0);
+
+            CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+            CHECK(strstr(read_back, "# concurrent base\n") != NULL);
+            CHECK(strstr(read_back, "bundle:com.vendor.fixed\n") != NULL);
+            CHECK(strstr(read_back, "uid:20020999\n") != NULL);
+            CHECK(strstr(read_back, conc_cert) != NULL);
+            CHECK(strstr(read_back, "deny_bundle:com.vendor.bank\n") != NULL);
+            CHECK(strstr(read_back, "com.conc.tmp.") == NULL);
+            for (uint32_t t = 0U; t < 4U; t++) {
+                for (uint32_t i = 0U; i < 8U; i++) {
+                    char expect[64];
+                    snprintf(expect, sizeof(expect), "com.conc.t%u.i%u\n", t, i);
+                    CHECK(strstr(read_back, expect) != NULL);
+                }
+            }
+        }
+
+        /* 16c: Real NAPI mergeModuleScope entry preserves interleaved Client A & Client B edits */
+        {
+            mock_napi_callback fn_mscope = find_host_napi_fn("mergeModuleScope");
+            mock_napi_callback fn_gscope = find_host_napi_fn("getModuleScope");
+            const char *seed =
+                "# client race\n"
+                "uid:20020888\n"
+                "com.base.keep\n";
+
+            CHECK(fn_mscope != NULL && fn_gscope != NULL);
+            unisu_mgr_test_set_modules_dir(mods_d);
+            CHECK(unisu_mgr_set_module_scope(NULL, "arkposed_core", seed) == 0);
+
+            /* Client A & Client B both observe T0 snapshot, then commit disjoint deltas via NAPI */
+            struct napi_value__ av_a[3] = {
+                { .kind = 3, .s = "arkposed_core" },
+                { .kind = 3, .s = "com.client.alpha\n" },
+                { .kind = 3, .s = "" }
+            };
+            struct napi_value__ av_b[3] = {
+                { .kind = 3, .s = "arkposed_core" },
+                { .kind = 3, .s = "com.client.beta\n" },
+                { .kind = 3, .s = "" }
+            };
+            struct napi_callback_info__ ci_a = { .argc = 3U, .argv = av_a };
+            struct napi_callback_info__ ci_b = { .argc = 3U, .argv = av_b };
+
+            g_host_napi_last_i32 = -1;
+            (void)fn_mscope(NULL, &ci_a);
+            CHECK(g_host_napi_last_i32 == 0);
+
+            g_host_napi_last_i32 = -1;
+            (void)fn_mscope(NULL, &ci_b);
+            CHECK(g_host_napi_last_i32 == 0);
+
+            /* Hard-excluded bundle rejected via NAPI without altering persisted file */
+            struct napi_value__ av_bad[3] = {
+                { .kind = 3, .s = "arkposed_core" },
+                { .kind = 3, .s = "samgr\n" },
+                { .kind = 3, .s = "" }
+            };
+            struct napi_callback_info__ ci_bad = { .argc = 3U, .argv = av_bad };
+            g_host_napi_last_i32 = 0;
+            (void)fn_mscope(NULL, &ci_bad);
+            CHECK(g_host_napi_last_i32 == -EINVAL);
+
+            CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+            CHECK(strstr(read_back, "# client race\n") != NULL);
+            CHECK(strstr(read_back, "uid:20020888\n") != NULL);
+            CHECK(strstr(read_back, "com.base.keep\n") != NULL);
+            CHECK(strstr(read_back, "com.client.alpha\n") != NULL);
+            CHECK(strstr(read_back, "com.client.beta\n") != NULL);
+            CHECK(strstr(read_back, "samgr") == NULL);
+
+            unisu_mgr_test_set_modules_dir(NULL);
+        }
+    }
+
+    CHECK(p2_remove_tree_safe_checked(root_d) == 0);
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
 int main(void)
 {
     int fd_start = count_open_fds();
@@ -4729,6 +11660,7 @@ int main(void)
     test_audit_ring_wraparound_and_fnv1a();
     test_phase2_mount_validator_and_boot_fuse();
     test_phase2_ohos_param_trie_and_growth();
+    test_wave2a_param_repeated_long_growth_and_exhaustion();
     test_phase2_param_seqlock_tsan_concurrency();
     test_phase3_spawnisk_scope_matcher();
     test_phase3_arm64_bti_pac_classifier_and_reloc();
@@ -4758,7 +11690,18 @@ int main(void)
     test_s4a_panda_abc_validator_splicer_and_merge_abc_redteam();
     test_s4c_x509_validity_boundaries_and_mandatory_root_ca();
     test_s4c_spawnisk_plt_cross_arch_restore_and_zero_fd();
+    test_wave2a_plugin_cleanup_retention_and_inflight_drain();
+    test_wave2a2_arm64_guarded_entry_thunk_and_detour_routing();
+    test_wave2a3_shadow_lr_lifo_nest_overflow_and_mixed_dispatch();
     test_wo2_config_io_umask_and_no_chmod_boundaries();
+    test_wave3c_p1_01_02_03_audit_confirm_and_uapi_contracts();
+    test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx();
+    test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper();
+    test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions();
+    test_wave3c_p1_11_spawnisk_retired_queue_ownership_and_backpressure();
+    test_wave3c1_4p1_userspace_closure();
+    test_wave3c2_p1_12_13_arkposed_identity_and_tramp_gen();
+    test_wave3c2_p1_14_15_16_mgr_atomic_status_scope();
 
     fd_end = count_open_fds();
     CHECK(fd_end == fd_start);

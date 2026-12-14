@@ -5,6 +5,7 @@
  * symbols for real ELF JUMP_SLOT PLT verification on ARM64 QEMU and host tests.
  */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,13 +15,44 @@
 #include "arkposed_api.h"
 
 struct demo_vm_napi_slot {
+    bool                     used;
+    uint64_t                 seq;
     char                     name[64];
     arkposed_napi_callback_t cb;
     void                    *data;
+    arkposed_napi_value_t    js_obj;
 };
 
-static struct demo_vm_napi_slot g_vm_napi_slots[16];
-static size_t g_vm_napi_count = 0U;
+struct demo_vm_finalizer_rec {
+    bool                        used;
+    arkposed_napi_env_t         env;
+    arkposed_napi_value_t       js_obj;
+    void                       *native_obj;
+    arkposed_napi_finalize_cb_t finalize_cb;
+    void                       *finalize_hint;
+};
+
+struct demo_vm_call_frame {
+    bool                    used;
+    pthread_t               tid;
+    arkposed_napi_env_t     env;
+    arkposed_napi_cb_info_t info;
+    void                   *data;
+};
+
+static struct demo_vm_napi_slot g_vm_napi_slots[64];
+static uint64_t g_vm_napi_seq = 0ULL;
+static struct demo_vm_finalizer_rec g_vm_finalizers[128];
+static pthread_mutex_t g_vm_frame_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct demo_vm_call_frame g_vm_call_frames[32];
+static uint32_t g_vm_next_obj_tag = 1U;
+static bool g_vm_fail_create = false;
+static bool g_vm_fail_define = false;
+static bool g_vm_fail_finalizer = false;
+static bool g_vm_exc_pending = false;
+static uint32_t g_vm_exc_count = 0U;
+static char g_vm_exc_code[64];
+static char g_vm_exc_msg[160];
 
 static uint32_t g_vm_last_abc_len = 0U;
 static uint32_t g_vm_last_abc_classes = 0U;
@@ -28,11 +60,211 @@ static uint32_t g_vm_last_abc_checksum = 0U;
 static uint32_t g_vm_exec_calls = 0U;
 static uint32_t g_vm_patch_calls = 0U;
 
+static int vm_push_call_frame(arkposed_napi_env_t env, arkposed_napi_cb_info_t info, void *data)
+{
+    int idx = -1;
+
+    pthread_mutex_lock(&g_vm_frame_lock);
+    for (int i = 0; i < (int)(sizeof(g_vm_call_frames) / sizeof(g_vm_call_frames[0])); i++) {
+        if (!g_vm_call_frames[i].used) {
+            g_vm_call_frames[i].used = true;
+            g_vm_call_frames[i].tid = pthread_self();
+            g_vm_call_frames[i].env = env;
+            g_vm_call_frames[i].info = info;
+            g_vm_call_frames[i].data = data;
+            idx = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_vm_frame_lock);
+    return idx;
+}
+
+static void vm_pop_call_frame(int idx)
+{
+    if (idx < 0 || idx >= (int)(sizeof(g_vm_call_frames) / sizeof(g_vm_call_frames[0])))
+        return;
+    pthread_mutex_lock(&g_vm_frame_lock);
+    g_vm_call_frames[idx].used = false;
+    g_vm_call_frames[idx].env = NULL;
+    g_vm_call_frames[idx].info = NULL;
+    g_vm_call_frames[idx].data = NULL;
+    pthread_mutex_unlock(&g_vm_frame_lock);
+}
+
+static struct demo_vm_napi_slot *vm_find_latest_slot(const char *name)
+{
+    struct demo_vm_napi_slot *best = NULL;
+
+    if (!name)
+        return NULL;
+    for (size_t i = 0U; i < sizeof(g_vm_napi_slots) / sizeof(g_vm_napi_slots[0]); i++) {
+        if (g_vm_napi_slots[i].used && strcmp(g_vm_napi_slots[i].name, name) == 0) {
+            if (!best || g_vm_napi_slots[i].seq >= best->seq)
+                best = &g_vm_napi_slots[i];
+        }
+    }
+    return best;
+}
+
+static struct demo_vm_napi_slot *vm_alloc_slot(void)
+{
+    for (size_t i = 0U; i < sizeof(g_vm_napi_slots) / sizeof(g_vm_napi_slots[0]); i++) {
+        if (!g_vm_napi_slots[i].used) {
+            memset(&g_vm_napi_slots[i], 0, sizeof(g_vm_napi_slots[i]));
+            g_vm_napi_slots[i].used = true;
+            g_vm_napi_slots[i].seq = ++g_vm_napi_seq;
+            return &g_vm_napi_slots[i];
+        }
+    }
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+size_t ark_demo_vm_gc_object(arkposed_napi_value_t js_obj)
+{
+    size_t freed = 0U;
+
+    for (size_t s = 0U; s < sizeof(g_vm_napi_slots) / sizeof(g_vm_napi_slots[0]); s++) {
+        if (g_vm_napi_slots[s].used &&
+            (js_obj == NULL || g_vm_napi_slots[s].js_obj == js_obj)) {
+            g_vm_napi_slots[s].used = false;
+        }
+    }
+    for (size_t i = 0U; i < sizeof(g_vm_finalizers) / sizeof(g_vm_finalizers[0]); i++) {
+        if (g_vm_finalizers[i].used &&
+            (js_obj == NULL || g_vm_finalizers[i].js_obj == js_obj)) {
+            arkposed_napi_env_t env = g_vm_finalizers[i].env;
+            void *native_obj = g_vm_finalizers[i].native_obj;
+            arkposed_napi_finalize_cb_t cb = g_vm_finalizers[i].finalize_cb;
+            void *hint = g_vm_finalizers[i].finalize_hint;
+            g_vm_finalizers[i].used = false;
+            if (cb)
+                cb(env, native_obj, hint);
+            freed++;
+        }
+    }
+    return freed;
+}
+
+__attribute__((visibility("default")))
+void ark_demo_vm_set_fail_modes(bool fail_create, bool fail_define, bool fail_finalizer)
+{
+    g_vm_fail_create = fail_create;
+    g_vm_fail_define = fail_define;
+    g_vm_fail_finalizer = fail_finalizer;
+}
+
+__attribute__((visibility("default")))
+void ark_demo_vm_clear_exception(void)
+{
+    g_vm_exc_pending = false;
+    g_vm_exc_code[0] = '\0';
+    g_vm_exc_msg[0] = '\0';
+}
+
+__attribute__((visibility("default")))
+bool ark_demo_vm_get_last_exception(char *out_code, size_t code_cap,
+                                    char *out_msg, size_t msg_cap,
+                                    uint32_t *out_count)
+{
+    if (out_code && code_cap > 0U)
+        snprintf(out_code, code_cap, "%s", g_vm_exc_code);
+    if (out_msg && msg_cap > 0U)
+        snprintf(out_msg, msg_cap, "%s", g_vm_exc_msg);
+    if (out_count)
+        *out_count = g_vm_exc_count;
+    return g_vm_exc_pending;
+}
+
+__attribute__((visibility("default")))
+arkposed_napi_callback_t ark_demo_vm_get_napi_cb(const char *name)
+{
+    struct demo_vm_napi_slot *s = vm_find_latest_slot(name);
+    return s ? s->cb : NULL;
+}
+
+__attribute__((visibility("default")))
+void *ark_demo_vm_get_napi_data(const char *name)
+{
+    struct demo_vm_napi_slot *s = vm_find_latest_slot(name);
+    return s ? s->data : NULL;
+}
+
+__attribute__((visibility("default")))
+arkposed_napi_value_t ark_demo_vm_invoke_closure(arkposed_napi_callback_t cb,
+                                                 void *closure_data,
+                                                 arkposed_napi_env_t env,
+                                                 arkposed_napi_cb_info_t info)
+{
+    arkposed_napi_value_t res;
+    int fidx;
+
+    if (!cb)
+        return NULL;
+    fidx = vm_push_call_frame(env, info, closure_data);
+    res = cb(env, info);
+    vm_pop_call_frame(fidx);
+    return res;
+}
+
+__attribute__((visibility("default")))
+int napi_get_cb_info(arkposed_napi_env_t env,
+                     arkposed_napi_cb_info_t cbinfo,
+                     size_t *argc,
+                     arkposed_napi_value_t *argv,
+                     arkposed_napi_value_t *this_arg,
+                     void **data)
+{
+    pthread_t self = pthread_self();
+    bool found = false;
+    void *found_data = NULL;
+
+    (void)argv;
+    if (argc)
+        *argc = 0U;
+    if (this_arg)
+        *this_arg = NULL;
+    if (data)
+        *data = NULL;
+
+    pthread_mutex_lock(&g_vm_frame_lock);
+    for (int i = (int)(sizeof(g_vm_call_frames) / sizeof(g_vm_call_frames[0])) - 1; i >= 0; i--) {
+        if (g_vm_call_frames[i].used &&
+            pthread_equal(g_vm_call_frames[i].tid, self) &&
+            g_vm_call_frames[i].env == env &&
+            g_vm_call_frames[i].info == cbinfo) {
+            found = true;
+            found_data = g_vm_call_frames[i].data;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_vm_frame_lock);
+
+    if (!found)
+        return -1;
+    if (data)
+        *data = found_data;
+    return 0;
+}
+
 __attribute__((visibility("default")))
 void ark_demo_vm_reset(void)
 {
+    (void)ark_demo_vm_gc_object(NULL);
     memset(g_vm_napi_slots, 0, sizeof(g_vm_napi_slots));
-    g_vm_napi_count = 0U;
+    memset(g_vm_finalizers, 0, sizeof(g_vm_finalizers));
+    pthread_mutex_lock(&g_vm_frame_lock);
+    memset(g_vm_call_frames, 0, sizeof(g_vm_call_frames));
+    pthread_mutex_unlock(&g_vm_frame_lock);
+    g_vm_napi_seq = 0ULL;
+    g_vm_fail_create = false;
+    g_vm_fail_define = false;
+    g_vm_fail_finalizer = false;
+    g_vm_exc_pending = false;
+    g_vm_exc_count = 0U;
+    g_vm_exc_code[0] = '\0';
+    g_vm_exc_msg[0] = '\0';
     g_vm_last_abc_len = 0U;
     g_vm_last_abc_classes = 0U;
     g_vm_last_abc_checksum = 0U;
@@ -41,17 +273,55 @@ void ark_demo_vm_reset(void)
 }
 
 __attribute__((visibility("default")))
+int napi_add_finalizer(arkposed_napi_env_t env,
+                       arkposed_napi_value_t js_object,
+                       void *native_object,
+                       arkposed_napi_finalize_cb_t finalize_cb,
+                       void *finalize_hint,
+                       void **result)
+{
+    if (result)
+        *result = NULL;
+    if (g_vm_fail_finalizer || !js_object || !finalize_cb)
+        return -1;
+    for (size_t i = 0U; i < sizeof(g_vm_finalizers) / sizeof(g_vm_finalizers[0]); i++) {
+        if (!g_vm_finalizers[i].used) {
+            g_vm_finalizers[i].used = true;
+            g_vm_finalizers[i].env = env;
+            g_vm_finalizers[i].js_obj = js_object;
+            g_vm_finalizers[i].native_obj = native_object;
+            g_vm_finalizers[i].finalize_cb = finalize_cb;
+            g_vm_finalizers[i].finalize_hint = finalize_hint;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int napi_throw_error(arkposed_napi_env_t env, const char *code, const char *msg)
+{
+    if (!env)
+        return -1;
+    g_vm_exc_pending = true;
+    g_vm_exc_count++;
+    snprintf(g_vm_exc_code, sizeof(g_vm_exc_code), "%s", code ? code : "ERR_UNKNOWN");
+    snprintf(g_vm_exc_msg, sizeof(g_vm_exc_msg), "%s", msg ? msg : "error");
+    return 0;
+}
+
+__attribute__((visibility("default")))
 arkposed_napi_value_t ark_demo_vm_invoke_napi(const char *name,
                                               arkposed_napi_env_t env,
                                               arkposed_napi_cb_info_t info,
                                               void **out_orig_data)
 {
-    for (size_t i = 0U; i < g_vm_napi_count; i++) {
-        if (strcmp(g_vm_napi_slots[i].name, name) == 0 && g_vm_napi_slots[i].cb) {
-            if (out_orig_data)
-                *out_orig_data = g_vm_napi_slots[i].data;
-            return g_vm_napi_slots[i].cb(env, info);
-        }
+    struct demo_vm_napi_slot *s = vm_find_latest_slot(name);
+
+    if (s && s->cb) {
+        if (out_orig_data)
+            *out_orig_data = s->data;
+        return ark_demo_vm_invoke_closure(s->cb, s->data, env, info);
     }
     return NULL;
 }
@@ -75,16 +345,17 @@ int napi_define_properties(arkposed_napi_env_t env,
                            const arkposed_napi_property_desc_t *properties)
 {
     (void)env;
-    (void)object;
-    if (!properties)
+    if (g_vm_fail_define || !properties)
         return -1;
-    for (size_t i = 0U; i < property_count && g_vm_napi_count < 16U; i++) {
+    for (size_t i = 0U; i < property_count; i++) {
         if (properties[i].utf8name && properties[i].method) {
-            snprintf(g_vm_napi_slots[g_vm_napi_count].name,
-                     sizeof(g_vm_napi_slots[g_vm_napi_count].name), "%s", properties[i].utf8name);
-            g_vm_napi_slots[g_vm_napi_count].cb = properties[i].method;
-            g_vm_napi_slots[g_vm_napi_count].data = properties[i].data;
-            g_vm_napi_count++;
+            struct demo_vm_napi_slot *s = vm_alloc_slot();
+            if (!s)
+                return -1;
+            snprintf(s->name, sizeof(s->name), "%s", properties[i].utf8name);
+            s->cb = properties[i].method;
+            s->data = properties[i].data;
+            s->js_obj = object;
         }
     }
     return 0;
@@ -98,18 +369,24 @@ int napi_create_function(arkposed_napi_env_t env,
                          void *data,
                          arkposed_napi_value_t *result)
 {
+    struct demo_vm_napi_slot *s;
+
     (void)env;
-    if (!utf8name || !cb || g_vm_napi_count >= 16U)
+    if (g_vm_fail_create || !utf8name || !cb)
+        return -1;
+    s = vm_alloc_slot();
+    if (!s)
         return -1;
     {
         size_t cl = (length == (size_t)-1) ? strnlen(utf8name, 63U) : (length < 63U ? length : 63U);
-        memcpy(g_vm_napi_slots[g_vm_napi_count].name, utf8name, cl);
-        g_vm_napi_slots[g_vm_napi_count].name[cl] = '\0';
-        g_vm_napi_slots[g_vm_napi_count].cb = cb;
-        g_vm_napi_slots[g_vm_napi_count].data = data;
+        arkposed_napi_value_t tag = (arkposed_napi_value_t)(uintptr_t)(0x4000U + g_vm_next_obj_tag++);
+        memcpy(s->name, utf8name, cl);
+        s->name[cl] = '\0';
+        s->cb = cb;
+        s->data = data;
+        s->js_obj = tag;
         if (result)
-            *result = (arkposed_napi_value_t)(uintptr_t)(0x4000U + g_vm_napi_count);
-        g_vm_napi_count++;
+            *result = tag;
     }
     return 0;
 }

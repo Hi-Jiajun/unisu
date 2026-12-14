@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -68,14 +69,17 @@ struct spawnisk_inline_slot {
     bool     active;
     bool     target_has_bti;
     bool     used_atomic_near;
+    uint64_t slot_token;
     void    *target_addr;
     void    *new_func;
     void    *tramp_addr;
+    void    *guarded_entry_addr;
     size_t   tramp_page_bytes;
     uint32_t patch_off_insns;
     uint32_t patch_insns;
     uint32_t orig_insns[SPAWNISK_A64_FAR_DETOUR_INSNS];
     uint32_t tramp_insns;
+    uint32_t guarded_thunk_insns;
 };
 
 struct spawnisk_retired_tramp {
@@ -91,11 +95,44 @@ struct spawnisk_stw_slot {
     uintptr_t sp;
 };
 
+/* Strict lock order (acyclic): g_bridge_cleanup_lock -> g_inline_lock -> g_bridge_drain_lock */
+static pthread_mutex_t g_bridge_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_inline_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct spawnisk_inline_slot g_slots[SPAWNISK_MAX_INLINE_SLOTS];
 static struct spawnisk_retired_tramp g_retired_tramps[SPAWNISK_MAX_RETIRED_TRAMPS];
 static size_t g_retired_count = 0U;
 static struct spawnisk_bridge_stats g_mt_stats;
+
+/* Zero-TLS active-call barrier + Shadow-LR LIFO stack + closing-state gate */
+#define SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS 64U
+struct spawnisk_bridge_inflight_thr {
+    pthread_t tid;
+    uint32_t  depth;
+    uint32_t  lr_depth;
+    bool      used;
+    uintptr_t saved_lr[SPAWNISK_BRIDGE_MAX_NEST_DEPTH];
+};
+
+static pthread_mutex_t g_bridge_drain_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_bridge_drain_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t        g_bridge_inflight_calls = 0U;
+static bool            g_bridge_closing = false;
+static uint32_t        g_bridge_drain_timeout_ms = 5000U;
+static struct spawnisk_bridge_inflight_thr g_bridge_inflight_thrs[SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS];
+static uint64_t        g_slot_live_token[SPAWNISK_MAX_INLINE_SLOTS];
+static uint32_t        g_slot_gen_seq = 0U;
+static uint64_t        g_bridge_reclaimed_total = 0ULL;
+static spawnisk_bridge_test_restore_fn_t g_bridge_test_restore_hook = NULL;
+static spawnisk_bridge_test_munmap_fn_t  g_bridge_test_munmap_hook = NULL;
+
+static int bridge_do_munmap(void *addr, size_t bytes)
+{
+    if (!addr || bytes == 0U)
+        return 0;
+    if (g_bridge_test_munmap_hook != NULL)
+        return g_bridge_test_munmap_hook(addr, bytes);
+    return (munmap(addr, bytes) == 0) ? 0 : -errno;
+}
 
 /* Shared generation-numbered STW coordination state (writer serialized by g_inline_lock) */
 static struct spawnisk_stw_slot g_stw_slots[SPAWNISK_STW_MAX_THREADS];
@@ -854,10 +891,12 @@ static int patch_target_words_stw_locked(void *target_addr, const uint32_t *word
                                          uint32_t count, bool restore_bti,
                                          uintptr_t extra_forbid_start,
                                          uintptr_t extra_forbid_end);
+__attribute__((visibility("hidden"), used, noinline))
+uintptr_t spawnisk_bridge_trampoline_exit_pop_lr_hidden(void);
 
 static bool target_overlaps_bridge_pages(uintptr_t p_base, size_t p_len, size_t page_sz)
 {
-    uintptr_t guard_addrs[10];
+    uintptr_t guard_addrs[18];
 
     guard_addrs[0] = ((uintptr_t)(void *)&set_rx_protect) & ~(page_sz - 1U);
     guard_addrs[1] = ((uintptr_t)(void *)&patch_single_word_atomic) & ~(page_sz - 1U);
@@ -869,7 +908,15 @@ static bool target_overlaps_bridge_pages(uintptr_t p_base, size_t p_len, size_t 
     guard_addrs[7] = ((uintptr_t)(void *)&spawnisk_stw_sig_handler) & ~(page_sz - 1U);
     guard_addrs[8] = ((uintptr_t)(void *)&spawnisk_stw_execute_locked) & ~(page_sz - 1U);
     guard_addrs[9] = ((uintptr_t)(void *)&spawnisk_bridge_unhook_all) & ~(page_sz - 1U);
-    for (size_t g = 0U; g < 10U; g++) {
+    guard_addrs[10] = ((uintptr_t)(void *)&spawnisk_bridge_unhook_all_checked) & ~(page_sz - 1U);
+    guard_addrs[11] = ((uintptr_t)(void *)&spawnisk_bridge_dispatch) & ~(page_sz - 1U);
+    guard_addrs[12] = ((uintptr_t)(void *)&spawnisk_bridge_trampoline_enter) & ~(page_sz - 1U);
+    guard_addrs[13] = ((uintptr_t)(void *)&spawnisk_bridge_trampoline_exit_pop_lr) & ~(page_sz - 1U);
+    guard_addrs[14] = ((uintptr_t)(void *)&spawnisk_bridge_trampoline_exit_pop_lr_hidden) & ~(page_sz - 1U);
+    guard_addrs[15] = ((uintptr_t)(void *)&spawnisk_bridge_a64_exit_trampoline) & ~(page_sz - 1U);
+    guard_addrs[16] = ((uintptr_t)(void *)&spawnisk_bridge_unhook_prepare_all_checked) & ~(page_sz - 1U);
+    guard_addrs[17] = ((uintptr_t)(void *)&spawnisk_bridge_reclaim_retired_and_reopen) & ~(page_sz - 1U);
+    for (size_t g = 0U; g < 18U; g++) {
         if (guard_addrs[g] >= p_base && guard_addrs[g] < p_base + p_len)
             return true;
     }
@@ -1038,7 +1085,7 @@ static int stw_munmap_callback(void *arg)
 {
     struct spawnisk_retired_tramp *rt = (struct spawnisk_retired_tramp *)arg;
     if (rt && rt->addr && rt->bytes > 0U)
-        (void)munmap(rt->addr, rt->bytes);
+        return bridge_do_munmap(rt->addr, rt->bytes);
     return 0;
 }
 
@@ -1046,10 +1093,8 @@ static int safe_munmap_tramp_locked(void *addr, size_t bytes)
 {
     if (!addr || bytes == 0U)
         return 0;
-    if (!process_has_sibling_threads()) {
-        (void)munmap(addr, bytes);
-        return 0;
-    }
+    if (!process_has_sibling_threads())
+        return bridge_do_munmap(addr, bytes);
     {
         struct spawnisk_retired_tramp rt = { .addr = addr, .bytes = bytes };
         uintptr_t lo = (uintptr_t)addr;
@@ -1058,44 +1103,46 @@ static int safe_munmap_tramp_locked(void *addr, size_t bytes)
     }
 }
 
-static void retire_trampoline_locked(void *tramp_addr, size_t tramp_bytes)
-{
-    if (!tramp_addr || tramp_bytes == 0U)
-        return;
-    if (g_retired_count < SPAWNISK_MAX_RETIRED_TRAMPS) {
-        g_retired_tramps[g_retired_count].addr = tramp_addr;
-        g_retired_tramps[g_retired_count].bytes = tramp_bytes;
-        g_retired_count++;
-        return;
-    }
-    /* Ring full: STW-verified reclamation of oldest safely unmappable slot (never UAF) */
-    for (size_t idx = 0U; idx < g_retired_count; idx++) {
-        if (safe_munmap_tramp_locked(g_retired_tramps[idx].addr,
-                                     g_retired_tramps[idx].bytes) == 0) {
-            if (idx + 1U < g_retired_count) {
-                memmove(&g_retired_tramps[idx], &g_retired_tramps[idx + 1U],
-                        (g_retired_count - 1U - idx) * sizeof(g_retired_tramps[0]));
-            }
-            g_retired_tramps[g_retired_count - 1U].addr = tramp_addr;
-            g_retired_tramps[g_retired_count - 1U].bytes = tramp_bytes;
-            return;
-        }
-    }
-    /* All 256 retired slots currently busy: try safe munmap of incoming slot; if still busy, keep mapped safely */
-    (void)safe_munmap_tramp_locked(tramp_addr, tramp_bytes);
-}
-
-/* Allocate a dedicated per-slot RW page (one-way RW -> RX+BTI sealing, zero cross-slot W^X race) */
-static uint8_t *alloc_tramp_page(size_t *out_bytes)
+/* Allocate a dedicated per-slot RW page hosting orig_tramp (0x0) + guarded_entry_thunk (0x100).
+ * When prefer_near is true (CMODX atomic near target), probes +-120 MiB around target_addr first
+ * so the 1-instruction atomic B imm26 reaches guarded_entry_thunk with zero STW pause. */
+static uint8_t *alloc_tramp_page_for_target(uintptr_t target_addr, bool prefer_near,
+                                            size_t *out_bytes)
 {
     size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
-    size_t min_bytes = SPAWNISK_A64_MAX_TRAMP_INSNS * 4U;
+    size_t min_bytes = (size_t)SPAWNISK_A64_GUARDED_THUNK_OFFSET +
+                       (size_t)SPAWNISK_A64_GUARDED_THUNK_INSNS * 4U;
     size_t want_bytes;
     void *mem;
 
     if (page_sz == 0U)
         page_sz = 4096U;
     want_bytes = (min_bytes + page_sz - 1U) & ~(page_sz - 1U);
+
+    if (prefer_near && target_addr != 0U) {
+        static const int64_t near_hints[] = {
+            0x00100000LL, -0x00100000LL, 0x00400000LL, -0x00400000LL,
+            0x01000000LL, -0x01000000LL, 0x02000000LL, -0x02000000LL,
+            0x04000000LL, -0x04000000LL, 0x06000000LL, -0x06000000LL
+        };
+        uintptr_t base_pg = target_addr & ~(page_sz - 1U);
+        for (size_t h = 0U; h < sizeof(near_hints) / sizeof(near_hints[0]); h++) {
+            int64_t cand = (int64_t)base_pg + near_hints[h];
+            if (cand <= (int64_t)page_sz)
+                continue;
+            mem = mmap((void *)(uintptr_t)cand, want_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED)
+                continue;
+            if (spawnisk_a64_can_b_imm26((uint64_t)target_addr + 4ULL,
+                                         (uint64_t)(uintptr_t)mem +
+                                         (uint64_t)SPAWNISK_A64_GUARDED_THUNK_OFFSET)) {
+                *out_bytes = want_bytes;
+                return (uint8_t *)mem;
+            }
+            (void)munmap(mem, want_bytes);
+        }
+    }
 
     mem = mmap(NULL, want_bytes, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1106,25 +1153,545 @@ static uint8_t *alloc_tramp_page(size_t *out_bytes)
 }
 #endif
 
-static void reclaim_all_retired_tramps_locked(void)
+static int bridge_safe_munmap_locked(void *addr, size_t bytes)
+{
+#if defined(__aarch64__)
+    return safe_munmap_tramp_locked(addr, bytes);
+#else
+    return bridge_do_munmap(addr, bytes);
+#endif
+}
+
+static int try_reclaim_one_retired_locked(void)
+{
+    int last_err = -ENOSPC;
+    uint32_t inflight;
+
+    if (g_retired_count == 0U)
+        return 0;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    inflight = g_bridge_inflight_calls;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    if (inflight != 0U)
+        return -EBUSY;
+
+    for (size_t idx = 0U; idx < g_retired_count; idx++) {
+        int mrc = bridge_safe_munmap_locked(g_retired_tramps[idx].addr,
+                                            g_retired_tramps[idx].bytes);
+        if (mrc == 0) {
+            if (idx + 1U < g_retired_count) {
+                memmove(&g_retired_tramps[idx], &g_retired_tramps[idx + 1U],
+                        (g_retired_count - 1U - idx) * sizeof(g_retired_tramps[0]));
+            }
+            g_retired_count--;
+            memset(&g_retired_tramps[g_retired_count], 0, sizeof(g_retired_tramps[0]));
+            __atomic_fetch_add(&g_bridge_reclaimed_total, 1ULL, __ATOMIC_RELAXED);
+            return 0;
+        }
+        last_err = (mrc < 0) ? mrc : -EIO;
+    }
+    return last_err;
+}
+
+static int bridge_check_retired_capacity_locked(size_t active_count)
+{
+    if (g_retired_count + active_count < SPAWNISK_MAX_RETIRED_TRAMPS)
+        return 0;
+    {
+        int rrc = try_reclaim_one_retired_locked();
+        if (rrc == 0 && g_retired_count + active_count < SPAWNISK_MAX_RETIRED_TRAMPS)
+            return 0;
+        return (rrc == -EBUSY) ? -EBUSY : -ENOSPC;
+    }
+}
+
+static int retire_trampoline_locked(void *tramp_addr, size_t tramp_bytes)
+{
+    int rrc;
+
+    if (!tramp_addr || tramp_bytes == 0U)
+        return 0;
+    if (g_retired_count < SPAWNISK_MAX_RETIRED_TRAMPS) {
+        g_retired_tramps[g_retired_count].addr = tramp_addr;
+        g_retired_tramps[g_retired_count].bytes = tramp_bytes;
+        g_retired_count++;
+        return 0;
+    }
+    rrc = try_reclaim_one_retired_locked();
+    if (rrc == 0 && g_retired_count < SPAWNISK_MAX_RETIRED_TRAMPS) {
+        g_retired_tramps[g_retired_count].addr = tramp_addr;
+        g_retired_tramps[g_retired_count].bytes = tramp_bytes;
+        g_retired_count++;
+        return 0;
+    }
+    /* Strict ownership preservation: never drop tramp_addr or any queued retired mapping */
+    return (rrc < 0) ? rrc : -ENOSPC;
+}
+
+static int reclaim_all_retired_tramps_locked(void)
 {
     size_t keep = 0U;
+    int first_err = 0;
 
     for (size_t i = 0U; i < g_retired_count; i++) {
         if (g_retired_tramps[i].addr && g_retired_tramps[i].bytes > 0U) {
-#if defined(__aarch64__)
-            if (safe_munmap_tramp_locked(g_retired_tramps[i].addr, g_retired_tramps[i].bytes) != 0) {
+            int mrc = bridge_safe_munmap_locked(g_retired_tramps[i].addr,
+                                                g_retired_tramps[i].bytes);
+            if (mrc != 0) {
+                if (first_err == 0)
+                    first_err = (mrc < 0) ? mrc : -EIO;
                 g_retired_tramps[keep++] = g_retired_tramps[i];
+            } else {
+                __atomic_fetch_add(&g_bridge_reclaimed_total, 1ULL, __ATOMIC_RELAXED);
             }
-#else
-            (void)munmap(g_retired_tramps[i].addr, g_retired_tramps[i].bytes);
-#endif
         }
     }
     if (keep < SPAWNISK_MAX_RETIRED_TRAMPS)
         memset(&g_retired_tramps[keep], 0,
                (SPAWNISK_MAX_RETIRED_TRAMPS - keep) * sizeof(g_retired_tramps[0]));
     g_retired_count = keep;
+    return first_err;
+}
+
+static bool enqueue_retired_tramp_locked(void *tramp_addr, size_t tramp_bytes)
+{
+    if (!tramp_addr || tramp_bytes == 0U)
+        return true;
+    if (g_retired_count < SPAWNISK_MAX_RETIRED_TRAMPS) {
+        g_retired_tramps[g_retired_count].addr = tramp_addr;
+        g_retired_tramps[g_retired_count].bytes = tramp_bytes;
+        g_retired_count++;
+        return true;
+    }
+    return false;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_bridge_inflight_enter(void)
+{
+    pthread_t self = pthread_self();
+    int free_idx = -1;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    if (g_bridge_closing) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return -ESHUTDOWN;
+    }
+    for (size_t i = 0U; i < SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS; i++) {
+        if (g_bridge_inflight_thrs[i].used && pthread_equal(g_bridge_inflight_thrs[i].tid, self)) {
+            g_bridge_inflight_calls++;
+            g_bridge_inflight_thrs[i].depth++;
+            pthread_mutex_unlock(&g_bridge_drain_lock);
+            return 0;
+        }
+        if (!g_bridge_inflight_thrs[i].used && free_idx < 0)
+            free_idx = (int)i;
+    }
+    if (free_idx < 0) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return -EBUSY;
+    }
+    g_bridge_inflight_thrs[free_idx].used = true;
+    g_bridge_inflight_thrs[free_idx].tid = self;
+    g_bridge_inflight_thrs[free_idx].depth = 1U;
+    g_bridge_inflight_thrs[free_idx].lr_depth = 0U;
+    g_bridge_inflight_calls++;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+void spawnisk_bridge_inflight_exit(void)
+{
+    pthread_t self = pthread_self();
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    for (size_t i = 0U; i < SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS; i++) {
+        if (g_bridge_inflight_thrs[i].used && pthread_equal(g_bridge_inflight_thrs[i].tid, self)) {
+            if (g_bridge_inflight_thrs[i].depth > g_bridge_inflight_thrs[i].lr_depth) {
+                g_bridge_inflight_thrs[i].depth--;
+                if (g_bridge_inflight_thrs[i].depth == 0U &&
+                    g_bridge_inflight_thrs[i].lr_depth == 0U) {
+                    g_bridge_inflight_thrs[i].used = false;
+                }
+                if (g_bridge_inflight_calls > 0U)
+                    g_bridge_inflight_calls--;
+                if (g_bridge_inflight_calls == 0U)
+                    pthread_cond_broadcast(&g_bridge_drain_cond);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+}
+
+__attribute__((visibility("default")))
+int spawnisk_bridge_trampoline_enter(uint64_t slot_token, uintptr_t orig_lr)
+{
+    uint32_t idx = (uint32_t)(slot_token & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)(slot_token >> 32);
+    pthread_t self = pthread_self();
+    int free_idx = -1;
+
+    if (idx >= SPAWNISK_MAX_INLINE_SLOTS || gen == 0U || orig_lr == 0U)
+        return -EINVAL;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    if (g_bridge_closing) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return -ESHUTDOWN;
+    }
+    if (g_slot_live_token[idx] != slot_token) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return -ENOENT;
+    }
+    for (size_t i = 0U; i < SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS; i++) {
+        if (g_bridge_inflight_thrs[i].used && pthread_equal(g_bridge_inflight_thrs[i].tid, self)) {
+            if (g_bridge_inflight_thrs[i].lr_depth >= SPAWNISK_BRIDGE_MAX_NEST_DEPTH) {
+                pthread_mutex_unlock(&g_bridge_drain_lock);
+                return -EOVERFLOW;
+            }
+            g_bridge_inflight_thrs[i].saved_lr[g_bridge_inflight_thrs[i].lr_depth++] = orig_lr;
+            g_bridge_inflight_thrs[i].depth++;
+            g_bridge_inflight_calls++;
+            pthread_mutex_unlock(&g_bridge_drain_lock);
+            return 0;
+        }
+        if (!g_bridge_inflight_thrs[i].used && free_idx < 0)
+            free_idx = (int)i;
+    }
+    if (free_idx < 0) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return -EBUSY;
+    }
+    g_bridge_inflight_thrs[free_idx].used = true;
+    g_bridge_inflight_thrs[free_idx].tid = self;
+    g_bridge_inflight_thrs[free_idx].depth = 1U;
+    g_bridge_inflight_thrs[free_idx].lr_depth = 1U;
+    g_bridge_inflight_thrs[free_idx].saved_lr[0] = orig_lr;
+    g_bridge_inflight_calls++;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    return 0;
+}
+
+static uintptr_t bridge_trampoline_exit_pop_lr_core(void)
+{
+    pthread_t self = pthread_self();
+    uintptr_t orig_lr = 0U;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    for (size_t i = 0U; i < SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS; i++) {
+        if (g_bridge_inflight_thrs[i].used && pthread_equal(g_bridge_inflight_thrs[i].tid, self)) {
+            if (g_bridge_inflight_thrs[i].lr_depth > 0U) {
+                g_bridge_inflight_thrs[i].lr_depth--;
+                orig_lr = g_bridge_inflight_thrs[i].saved_lr[g_bridge_inflight_thrs[i].lr_depth];
+                g_bridge_inflight_thrs[i].saved_lr[g_bridge_inflight_thrs[i].lr_depth] = 0U;
+                if (g_bridge_inflight_thrs[i].depth > 0U)
+                    g_bridge_inflight_thrs[i].depth--;
+                if (g_bridge_inflight_thrs[i].depth == 0U &&
+                    g_bridge_inflight_thrs[i].lr_depth == 0U) {
+                    g_bridge_inflight_thrs[i].used = false;
+                }
+                if (g_bridge_inflight_calls > 0U)
+                    g_bridge_inflight_calls--;
+                if (g_bridge_inflight_calls == 0U)
+                    pthread_cond_broadcast(&g_bridge_drain_cond);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    return orig_lr;
+}
+
+__attribute__((visibility("default")))
+uintptr_t spawnisk_bridge_trampoline_exit_pop_lr(void)
+{
+    return bridge_trampoline_exit_pop_lr_core();
+}
+
+#if defined(__aarch64__)
+__attribute__((visibility("hidden"), used, noinline))
+uintptr_t spawnisk_bridge_trampoline_exit_pop_lr_hidden(void)
+{
+    return bridge_trampoline_exit_pop_lr_core();
+}
+
+/*
+ * Permanent .text exit trampoline shared by all ARM64 guarded inline hooks.
+ * Resident in static library .text (never inside unmappable slot_mem), so
+ * releasing g_bridge_inflight_calls -> 0 and reclaiming slot_mem can never
+ * race with the exiting thread's final return instructions.
+ */
+__asm__(
+    ".pushsection .text.spawnisk_bridge_a64_exit_trampoline,\"ax\",@progbits\n"
+    ".p2align 2\n"
+    ".globl spawnisk_bridge_a64_exit_trampoline\n"
+    ".type spawnisk_bridge_a64_exit_trampoline, %function\n"
+    "spawnisk_bridge_a64_exit_trampoline:\n"
+    "  hint #38\n"                      /* BTI jc (0xD50324DF) */
+    "  sub sp, sp, #0xD0\n"             /* 208-byte 16B-aligned temporary return-save frame */
+    "  stp x29, x30, [sp, #0x00]\n"
+    "  mov x29, sp\n"
+    "  stp x0, x1, [sp, #0x10]\n"       /* preserve all AAPCS64 return registers x0..x7 */
+    "  stp x2, x3, [sp, #0x20]\n"
+    "  stp x4, x5, [sp, #0x30]\n"
+    "  stp x6, x7, [sp, #0x40]\n"
+    "  stp q0, q1, [sp, #0x50]\n"       /* preserve all AAPCS64 FP/SIMD return regs q0..q7 */
+    "  stp q2, q3, [sp, #0x70]\n"
+    "  stp q4, q5, [sp, #0x90]\n"
+    "  stp q6, q7, [sp, #0xB0]\n"
+    "  bl  spawnisk_bridge_trampoline_exit_pop_lr_hidden\n"
+    "  cbz x0, 1f\n"                    /* fail-closed trap if shadow LR stack underflowed */
+    "  mov x30, x0\n"                   /* x30 = popped original caller LR */
+    "  ldp q6, q7, [sp, #0xB0]\n"
+    "  ldp q4, q5, [sp, #0x90]\n"
+    "  ldp q2, q3, [sp, #0x70]\n"
+    "  ldp q0, q1, [sp, #0x50]\n"
+    "  ldp x6, x7, [sp, #0x40]\n"
+    "  ldp x4, x5, [sp, #0x30]\n"
+    "  ldp x2, x3, [sp, #0x20]\n"
+    "  ldp x0, x1, [sp, #0x10]\n"
+    "  ldr x29, [sp, #0x00]\n"          /* restore caller x29 without clobbering x30 */
+    "  add sp, sp, #0xD0\n"             /* restore exact caller SP */
+    "  ret\n"
+    "1:\n"
+    "  brk #0x1\n"
+    ".size spawnisk_bridge_a64_exit_trampoline, . - spawnisk_bridge_a64_exit_trampoline\n"
+    ".popsection\n"
+);
+#endif
+
+__attribute__((visibility("default")))
+uint32_t spawnisk_bridge_inflight_count(void)
+{
+    uint32_t c;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    c = g_bridge_inflight_calls;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    return c;
+}
+
+__attribute__((visibility("default")))
+bool spawnisk_bridge_is_closing(void)
+{
+    bool closing;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    closing = g_bridge_closing;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    return closing;
+}
+
+__attribute__((visibility("default")))
+uint64_t spawnisk_bridge_reclaimed_count(void)
+{
+    return __atomic_load_n(&g_bridge_reclaimed_total, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Production C bridge callback dispatch entrypoint (zero-TLS):
+ *   1. Atomically checks closing state & registers in-flight call via spawnisk_bridge_inflight_enter().
+ *      Rejects concurrent dispatch with -ESHUTDOWN once teardown has started.
+ *   2. Snapshots the active slot's replacement callback and trampoline mapping under g_inline_lock.
+ *   3. Invokes the callback outside locks while the active-call barrier pins trampoline & DSO mappings.
+ *   4. Releases the in-flight barrier via spawnisk_bridge_inflight_exit() on every exit path.
+ */
+__attribute__((visibility("default")))
+int spawnisk_bridge_dispatch(void *target_addr, void *call_ctx, intptr_t *out_ret)
+{
+    spawnisk_bridge_callback_t cb = NULL;
+    void *tramp_addr = NULL;
+    size_t tramp_bytes = 0U;
+    bool found = false;
+    int erc;
+    intptr_t rv;
+
+    if (!target_addr)
+        return -EINVAL;
+
+    erc = spawnisk_bridge_inflight_enter();
+    if (erc != 0)
+        return erc;
+
+    pthread_mutex_lock(&g_inline_lock);
+    for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        if (g_slots[i].active && g_slots[i].target_addr == target_addr) {
+            cb = (spawnisk_bridge_callback_t)(uintptr_t)g_slots[i].new_func;
+            tramp_addr = g_slots[i].tramp_addr;
+            tramp_bytes = g_slots[i].tramp_page_bytes;
+            found = (cb != NULL);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_inline_lock);
+
+    if (!found) {
+        bool closing = spawnisk_bridge_is_closing();
+        spawnisk_bridge_inflight_exit();
+        return closing ? -ESHUTDOWN : -ENOENT;
+    }
+
+    rv = cb(tramp_addr, tramp_bytes, call_ctx);
+    if (out_ret)
+        *out_ret = rv;
+
+    spawnisk_bridge_inflight_exit();
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_bridge_wait_inflight_drain(uint32_t timeout_ms)
+{
+    pthread_t self = pthread_self();
+    struct timespec deadline;
+    int rc = 0;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    for (size_t i = 0U; i < SPAWNISK_BRIDGE_MAX_INFLIGHT_THREADS; i++) {
+        if (g_bridge_inflight_thrs[i].used &&
+            g_bridge_inflight_thrs[i].depth > 0U &&
+            pthread_equal(g_bridge_inflight_thrs[i].tid, self)) {
+            pthread_mutex_unlock(&g_bridge_drain_lock);
+            return -EDEADLK;
+        }
+    }
+    if (g_bridge_inflight_calls == 0U) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return 0;
+    }
+    if (timeout_ms == 0U) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        return -EBUSY;
+    }
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += (time_t)(timeout_ms / 1000U);
+    deadline.tv_nsec += (long)((timeout_ms % 1000U) * 1000000UL);
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    while (g_bridge_inflight_calls > 0U) {
+        int wrc = pthread_cond_timedwait(&g_bridge_drain_cond, &g_bridge_drain_lock, &deadline);
+        if (wrc == ETIMEDOUT) {
+            rc = (g_bridge_inflight_calls == 0U) ? 0 : -EBUSY;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    return rc;
+}
+
+void spawnisk_bridge_test_set_restore_hook(spawnisk_bridge_test_restore_fn_t fn)
+{
+    pthread_mutex_lock(&g_inline_lock);
+    g_bridge_test_restore_hook = fn;
+    pthread_mutex_unlock(&g_inline_lock);
+}
+
+void spawnisk_bridge_test_set_munmap_hook(spawnisk_bridge_test_munmap_fn_t fn)
+{
+    pthread_mutex_lock(&g_inline_lock);
+    g_bridge_test_munmap_hook = fn;
+    pthread_mutex_unlock(&g_inline_lock);
+}
+
+void spawnisk_bridge_test_set_drain_timeout_ms(uint32_t timeout_ms)
+{
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    g_bridge_drain_timeout_ms = timeout_ms;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+}
+
+int spawnisk_bridge_test_install_synthetic_slot(void *target_addr, void *new_func,
+                                                size_t tramp_bytes, void **out_tramp)
+{
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    size_t map_bytes;
+    void *mem;
+    int free_idx = -1;
+
+    if (!target_addr || !new_func || !out_tramp)
+        return -EINVAL;
+    if (page_sz == 0U)
+        page_sz = 4096U;
+    map_bytes = (tramp_bytes == 0U) ? page_sz : ((tramp_bytes + page_sz - 1U) & ~(page_sz - 1U));
+
+    pthread_mutex_lock(&g_inline_lock);
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    if (g_bridge_closing) {
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+        pthread_mutex_unlock(&g_inline_lock);
+        return -ESHUTDOWN;
+    }
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+    size_t active_count = 0U;
+    int cap_rc;
+
+    for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        if (g_slots[i].active) {
+            if (g_slots[i].target_addr == target_addr) {
+                pthread_mutex_unlock(&g_inline_lock);
+                return -EEXIST;
+            }
+            active_count++;
+        } else if (free_idx < 0) {
+            free_idx = (int)i;
+        }
+    }
+    if (free_idx < 0) {
+        pthread_mutex_unlock(&g_inline_lock);
+        return -ENOSPC;
+    }
+    cap_rc = bridge_check_retired_capacity_locked(active_count);
+    if (cap_rc != 0) {
+        pthread_mutex_unlock(&g_inline_lock);
+        return cap_rc;
+    }
+    mem = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        int err = -errno;
+        pthread_mutex_unlock(&g_inline_lock);
+        return err;
+    }
+    memset(&g_slots[free_idx], 0, sizeof(g_slots[free_idx]));
+    {
+        uint32_t gen = ++g_slot_gen_seq;
+        uint64_t slot_token;
+        if (gen == 0U)
+            gen = ++g_slot_gen_seq;
+        slot_token = ((uint64_t)gen << 32) | (uint64_t)(uint32_t)free_idx;
+        g_slots[free_idx].slot_token = slot_token;
+        pthread_mutex_lock(&g_bridge_drain_lock);
+        g_slot_live_token[free_idx] = slot_token;
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+    }
+    g_slots[free_idx].active = true;
+    g_slots[free_idx].target_addr = target_addr;
+    g_slots[free_idx].new_func = new_func;
+    g_slots[free_idx].tramp_addr = mem;
+    g_slots[free_idx].tramp_page_bytes = map_bytes;
+    *out_tramp = mem;
+    pthread_mutex_unlock(&g_inline_lock);
+    return 0;
+}
+
+int spawnisk_bridge_test_get_slot_token(void *target_addr, uint64_t *out_token)
+{
+    if (!target_addr || !out_token)
+        return -EINVAL;
+    pthread_mutex_lock(&g_inline_lock);
+    for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        if (g_slots[i].active && g_slots[i].target_addr == target_addr) {
+            *out_token = g_slots[i].slot_token;
+            pthread_mutex_unlock(&g_inline_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&g_inline_lock);
+    return -ENOENT;
 }
 
 __attribute__((visibility("default")))
@@ -1171,77 +1738,86 @@ int spawnisk_bridge_register(void *target_addr, void *new_func, void **orig_out)
 
 #if defined(__aarch64__)
     {
-        uint32_t detour[SPAWNISK_A64_FAR_DETOUR_INSNS];
-        uint32_t patch_insns = 0U;
-        uint32_t patch_off_insns = 0U;
-        uint32_t atomic_b_insn = 0U;
-        bool use_atomic_near = false;
-        uint32_t orig_copy[SPAWNISK_A64_FAR_DETOUR_INSNS];
-        uint32_t tramp_buf[SPAWNISK_A64_MAX_TRAMP_INSNS];
-        size_t tramp_insns = 0U;
-        struct spawnisk_a64_prologue_info pinfo;
+        struct spawnisk_a64_guarded_hook_plan plan;
         int free_idx = -1;
         uint8_t *slot_mem;
         size_t slot_page_bytes = 0U;
         uint32_t first_insn;
+        uint32_t second_insn;
         bool target_has_bti;
+        bool prefer_near_page;
+        uint32_t gen;
+        uint64_t slot_token;
         int rc;
 
         pthread_mutex_lock(&g_inline_lock);
+        pthread_mutex_lock(&g_bridge_drain_lock);
+        if (g_bridge_closing) {
+            pthread_mutex_unlock(&g_bridge_drain_lock);
+            pthread_mutex_unlock(&g_inline_lock);
+            return -ESHUTDOWN;
+        }
+        pthread_mutex_unlock(&g_bridge_drain_lock);
 
+        size_t active_count = 0U;
         for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
-            if (g_slots[i].active && g_slots[i].target_addr == target_addr) {
-                pthread_mutex_unlock(&g_inline_lock);
-                return -EEXIST;
-            }
-            if (!g_slots[i].active && free_idx < 0)
+            if (g_slots[i].active) {
+                if (g_slots[i].target_addr == target_addr) {
+                    pthread_mutex_unlock(&g_inline_lock);
+                    return -EEXIST;
+                }
+                active_count++;
+            } else if (free_idx < 0) {
                 free_idx = (int)i;
+            }
         }
         if (free_idx < 0) {
             pthread_mutex_unlock(&g_inline_lock);
             return -ENOSPC;
         }
+        rc = bridge_check_retired_capacity_locked(active_count);
+        if (rc != 0) {
+            pthread_mutex_unlock(&g_inline_lock);
+            return rc;
+        }
 
         first_insn = ((const uint32_t *)target_addr)[0];
-        uint32_t second_insn = ((const uint32_t *)target_addr)[1];
+        second_insn = ((const uint32_t *)target_addr)[1];
         target_has_bti = page_has_bti_flag((uintptr_t)target_addr,
                                            spawnisk_a64_is_bti(first_insn) ||
                                            spawnisk_a64_is_pac_sign(first_insn));
 
-        /* Fast Path: single-instruction 32-bit atomic B imm26 (strict ARMv8 B2.2.5 CMODX) */
-        if (spawnisk_a64_build_atomic_near_detour((uint64_t)(uintptr_t)target_addr,
-                                                  (uint64_t)(uintptr_t)new_func,
-                                                  first_insn, second_insn, target_has_bti,
-                                                  &patch_off_insns, &patch_insns,
-                                                  &atomic_b_insn) == 0) {
-            use_atomic_near = true;
-        } else {
-            rc = spawnisk_a64_build_detour((uint64_t)(uintptr_t)target_addr,
-                                           (uint64_t)(uintptr_t)new_func,
-                                           detour, &patch_insns);
-            if (rc != 0) {
-                pthread_mutex_unlock(&g_inline_lock);
-                return rc;
-            }
-        }
+        prefer_near_page = (first_insn == A64_INSN_BTI_C || first_insn == A64_INSN_BTI_JC)
+                               ? spawnisk_a64_is_cmodx_safe(second_insn)
+                               : (!target_has_bti && !spawnisk_a64_is_bti(first_insn) &&
+                                  !spawnisk_a64_is_pac_sign(first_insn) &&
+                                  spawnisk_a64_is_cmodx_safe(first_insn));
 
-        slot_mem = alloc_tramp_page(&slot_page_bytes);
+        slot_mem = alloc_tramp_page_for_target((uintptr_t)target_addr, prefer_near_page,
+                                               &slot_page_bytes);
         if (!slot_mem) {
             rc = -errno;
             pthread_mutex_unlock(&g_inline_lock);
             return rc;
         }
 
-        memset(orig_copy, 0, sizeof(orig_copy));
-        memcpy(orig_copy, target_addr, (size_t)patch_insns * 4U);
-        if (!use_atomic_near && orig_copy[0] == A64_INSN_BTI_JC)
-            detour[0] = A64_INSN_BTI_JC; /* Preserve BTI jc landing compatibility */
+        gen = ++g_slot_gen_seq;
+        if (gen == 0U)
+            gen = ++g_slot_gen_seq;
+        slot_token = ((uint64_t)gen << 32) | (uint64_t)(uint32_t)free_idx;
 
-        rc = spawnisk_a64_build_trampoline(orig_copy, patch_insns,
-                                           (uint64_t)(uintptr_t)target_addr,
-                                           (uint64_t)(uintptr_t)slot_mem,
-                                           tramp_buf, SPAWNISK_A64_MAX_TRAMP_INSNS,
-                                           &tramp_insns, &pinfo);
+        /* Plan both front orig_tramp (0x0) and back guarded_entry_thunk (0x100);
+         * detour ALWAYS branches to guarded_entry_thunk (NEVER directly to new_func). */
+        rc = spawnisk_a64_plan_guarded_hook((uint64_t)(uintptr_t)target_addr,
+                                            (const uint32_t *)target_addr,
+                                            target_has_bti,
+                                            (uint64_t)(uintptr_t)slot_mem,
+                                            slot_page_bytes,
+                                            slot_token,
+                                            (uint64_t)(uintptr_t)&spawnisk_bridge_trampoline_enter,
+                                            (uint64_t)(uintptr_t)new_func,
+                                            (uint64_t)(uintptr_t)&spawnisk_bridge_a64_exit_trampoline,
+                                            &plan);
         if (rc != 0) {
             (void)munmap(slot_mem, slot_page_bytes);
             pthread_mutex_unlock(&g_inline_lock);
@@ -1249,8 +1825,12 @@ int spawnisk_bridge_register(void *target_addr, void *new_func, void **orig_out)
         }
 
         {
-            bool rep_needs_pad = pinfo.has_bti || pinfo.has_pac || target_has_bti ||
-                                 (!use_atomic_near && patch_insns == SPAWNISK_A64_FAR_DETOUR_INSNS);
+            bool rep_needs_pad = plan.pinfo.has_bti || plan.pinfo.has_pac || target_has_bti ||
+                                 page_has_bti_flag((uintptr_t)new_func, false) ||
+                                 (!plan.use_atomic_near &&
+                                  plan.patch_insns == SPAWNISK_A64_FAR_DETOUR_INSNS);
+            size_t total_flush_bytes = (size_t)SPAWNISK_A64_GUARDED_THUNK_OFFSET +
+                                       plan.guarded_thunk_insns * 4U;
 
             /* Strict BTI/PAC hygiene: replacement MUST open with a valid call landing pad */
             if (rep_needs_pad) {
@@ -1262,9 +1842,12 @@ int spawnisk_bridge_register(void *target_addr, void *new_func, void **orig_out)
                 }
             }
 
-            /* Write trampoline once under RW, flush caches, seal one-way to RX(+BTI) (strict W^X) */
-            memcpy(slot_mem, tramp_buf, tramp_insns * 4U);
-            spawnisk_a64_flush_icache(slot_mem, tramp_insns * 4U);
+            /* Write orig_tramp (0x0) + guarded_entry_thunk (0x100) once under RW, flush caches,
+             * and seal one-way to RX(+BTI) (strict W^X) */
+            memcpy(slot_mem, plan.orig_tramp, plan.orig_tramp_insns * 4U);
+            memcpy(slot_mem + SPAWNISK_A64_GUARDED_THUNK_OFFSET,
+                   plan.guarded_thunk, plan.guarded_thunk_insns * 4U);
+            spawnisk_a64_flush_icache(slot_mem, total_flush_bytes);
             rc = set_rx_protect(slot_mem, slot_page_bytes, true);
             if (rc != 0) {
                 (void)munmap(slot_mem, slot_page_bytes);
@@ -1273,26 +1856,32 @@ int spawnisk_bridge_register(void *target_addr, void *new_func, void **orig_out)
             }
             __asm__ __volatile__("isb" : : : "memory");
 
-            /* Publish orig_out with RELEASE BEFORE patching target (never clobber with NULL
-             * across re-hook so in-flight callers from a prior atomic near generation never see NULL) */
+            /* Publish live slot token and orig_out with RELEASE BEFORE patching target */
+            pthread_mutex_lock(&g_bridge_drain_lock);
+            g_slot_live_token[free_idx] = slot_token;
+            pthread_mutex_unlock(&g_bridge_drain_lock);
+
             void *prev_orig = __atomic_load_n(orig_out, __ATOMIC_RELAXED);
             __atomic_store_n(orig_out, (void *)slot_mem, __ATOMIC_RELEASE);
 
-            if (use_atomic_near) {
-                void *patch_word_addr = (void *)((uint32_t *)target_addr + patch_off_insns);
-                rc = patch_single_word_atomic(patch_word_addr, atomic_b_insn, target_has_bti);
+            if (plan.use_atomic_near) {
+                void *patch_word_addr = (void *)((uint32_t *)target_addr + plan.patch_off_insns);
+                rc = patch_single_word_atomic(patch_word_addr, plan.atomic_b_insn, target_has_bti);
                 if (rc != 0) {
                     /* Transparent STW fallback if execmem/atomic write is restricted */
-                    use_atomic_near = false;
-                    rc = patch_target_words_stw_locked(patch_word_addr, &atomic_b_insn, 1U,
+                    plan.use_atomic_near = false;
+                    rc = patch_target_words_stw_locked(patch_word_addr, &plan.atomic_b_insn, 1U,
                                                        target_has_bti, 0U, 0U);
                 }
             } else {
-                rc = patch_target_words_stw_locked(target_addr, detour, patch_insns,
+                rc = patch_target_words_stw_locked(target_addr, plan.detour, plan.patch_insns,
                                                    target_has_bti, 0U, 0U);
             }
 
             if (rc != 0) {
+                pthread_mutex_lock(&g_bridge_drain_lock);
+                g_slot_live_token[free_idx] = 0ULL;
+                pthread_mutex_unlock(&g_bridge_drain_lock);
                 __atomic_store_n(orig_out, prev_orig, __ATOMIC_RELEASE);
                 (void)munmap(slot_mem, slot_page_bytes);
                 pthread_mutex_unlock(&g_inline_lock);
@@ -1301,22 +1890,25 @@ int spawnisk_bridge_register(void *target_addr, void *new_func, void **orig_out)
 
             g_slots[free_idx].active = true;
             g_slots[free_idx].target_has_bti = target_has_bti;
-            g_slots[free_idx].used_atomic_near = use_atomic_near;
+            g_slots[free_idx].used_atomic_near = plan.use_atomic_near;
+            g_slots[free_idx].slot_token = slot_token;
             g_slots[free_idx].target_addr = target_addr;
             g_slots[free_idx].new_func = new_func;
             g_slots[free_idx].tramp_addr = (void *)slot_mem;
+            g_slots[free_idx].guarded_entry_addr = (void *)(uintptr_t)plan.guarded_entry_pc;
             g_slots[free_idx].tramp_page_bytes = slot_page_bytes;
-            g_slots[free_idx].patch_off_insns = patch_off_insns;
-            g_slots[free_idx].patch_insns = patch_insns;
-            memcpy(g_slots[free_idx].orig_insns, orig_copy, (size_t)patch_insns * 4U);
-            g_slots[free_idx].tramp_insns = (uint32_t)tramp_insns;
+            g_slots[free_idx].patch_off_insns = plan.patch_off_insns;
+            g_slots[free_idx].patch_insns = plan.patch_insns;
+            memcpy(g_slots[free_idx].orig_insns, plan.orig_copy, (size_t)plan.patch_insns * 4U);
+            g_slots[free_idx].tramp_insns = (uint32_t)plan.orig_tramp_insns;
+            g_slots[free_idx].guarded_thunk_insns = (uint32_t)plan.guarded_thunk_insns;
         }
 
         pthread_mutex_unlock(&g_inline_lock);
         return 0;
     }
 #else
-    /* Non-AArch64 hosts test instruction analysis/relocation + STW suspension engine directly */
+    /* Non-AArch64 hosts test instruction analysis/relocation/guarded-thunk synthesis + STW directly */
     return -EOPNOTSUPP;
 #endif
 }
@@ -1330,35 +1922,54 @@ int spawnisk_bridge_unregister(void *target_addr)
     pthread_mutex_lock(&g_inline_lock);
     for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
         if (g_slots[i].active && g_slots[i].target_addr == target_addr) {
-#if defined(__aarch64__)
-            int rc;
-            uintptr_t t_start = (uintptr_t)g_slots[i].tramp_addr;
-            uintptr_t t_end = t_start + (size_t)g_slots[i].tramp_insns * 4U;
+            int rrc;
 
-            if (g_slots[i].used_atomic_near) {
-                void *patch_word_addr = (void *)((uint32_t *)g_slots[i].target_addr +
-                                                 g_slots[i].patch_off_insns);
-                uint32_t orig_w = g_slots[i].orig_insns[g_slots[i].patch_off_insns];
-                rc = patch_single_word_atomic(patch_word_addr, orig_w, g_slots[i].target_has_bti);
-                if (rc != 0) {
-                    rc = patch_target_words_stw_locked(patch_word_addr, &orig_w, 1U,
+            /* Reserve retirement room BEFORE patching target or clearing token so ownership is never lost */
+            if (g_slots[i].tramp_addr && g_slots[i].tramp_page_bytes > 0U &&
+                g_retired_count >= SPAWNISK_MAX_RETIRED_TRAMPS) {
+                rrc = try_reclaim_one_retired_locked();
+                if (rrc != 0 || g_retired_count >= SPAWNISK_MAX_RETIRED_TRAMPS) {
+                    pthread_mutex_unlock(&g_inline_lock);
+                    return (rrc < 0) ? rrc : -ENOSPC;
+                }
+            }
+#if defined(__aarch64__)
+            {
+                int rc;
+                uintptr_t t_start = (uintptr_t)g_slots[i].tramp_addr;
+                uintptr_t t_end = t_start + (size_t)g_slots[i].tramp_insns * 4U;
+
+                if (g_slots[i].used_atomic_near) {
+                    void *patch_word_addr = (void *)((uint32_t *)g_slots[i].target_addr +
+                                                     g_slots[i].patch_off_insns);
+                    uint32_t orig_w = g_slots[i].orig_insns[g_slots[i].patch_off_insns];
+                    rc = patch_single_word_atomic(patch_word_addr, orig_w, g_slots[i].target_has_bti);
+                    if (rc != 0) {
+                        rc = patch_target_words_stw_locked(patch_word_addr, &orig_w, 1U,
+                                                           g_slots[i].target_has_bti,
+                                                           t_start, t_end);
+                    }
+                } else {
+                    rc = patch_target_words_stw_locked(g_slots[i].target_addr,
+                                                       g_slots[i].orig_insns,
+                                                       g_slots[i].patch_insns,
                                                        g_slots[i].target_has_bti,
                                                        t_start, t_end);
                 }
-            } else {
-                rc = patch_target_words_stw_locked(g_slots[i].target_addr,
-                                                   g_slots[i].orig_insns,
-                                                   g_slots[i].patch_insns,
-                                                   g_slots[i].target_has_bti,
-                                                   t_start, t_end);
+                if (rc != 0) {
+                    pthread_mutex_unlock(&g_inline_lock);
+                    return rc;
+                }
             }
-            if (rc != 0) {
-                pthread_mutex_unlock(&g_inline_lock);
-                return rc;
-            }
-            /* Defer munmap to retired ring so in-flight callers of orig_fn never fault */
-            retire_trampoline_locked(g_slots[i].tramp_addr, g_slots[i].tramp_page_bytes);
 #endif
+            rrc = retire_trampoline_locked(g_slots[i].tramp_addr, g_slots[i].tramp_page_bytes);
+            if (rrc != 0) {
+                pthread_mutex_unlock(&g_inline_lock);
+                return rrc;
+            }
+            pthread_mutex_lock(&g_bridge_drain_lock);
+            g_slot_live_token[i] = 0ULL;
+            pthread_mutex_unlock(&g_bridge_drain_lock);
             memset(&g_slots[i], 0, sizeof(g_slots[i]));
             pthread_mutex_unlock(&g_inline_lock);
             return 0;
@@ -1368,19 +1979,49 @@ int spawnisk_bridge_unregister(void *target_addr)
     return -ENOENT;
 }
 
-__attribute__((visibility("default")))
-void spawnisk_bridge_unhook_all(void)
+/*
+ * Phase 1 of two-phase bridge teardown (caller MUST hold g_bridge_cleanup_lock):
+ *   1. Atomically sets g_bridge_closing = true so guarded_entry_thunk & dispatch
+ *      immediately stop entering new_func (-ESHUTDOWN -> fallback to orig_tramp).
+ *   2. Restores all active inline hook targets and moves restored trampoline pages
+ *      into the retired ring (failed restores remain active).
+ *   3. NEVER unmaps any retired mapping and NEVER clears g_bridge_closing.
+ */
+static int bridge_unhook_prepare_all_locked(void)
 {
+    int first_err = 0;
+    size_t active_left = 0U;
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    g_bridge_closing = true;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+
     pthread_mutex_lock(&g_inline_lock);
     for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        int urc = 0;
+
         if (!g_slots[i].active)
             continue;
+
+        /* Phase 1 must never unmap retired pages; if queue is already full, retain slot active */
+        if (g_slots[i].tramp_addr && g_slots[i].tramp_page_bytes > 0U &&
+            g_retired_count >= SPAWNISK_MAX_RETIRED_TRAMPS) {
+            if (first_err == 0)
+                first_err = -ENOSPC;
+            active_left++;
+            continue;
+        }
+
+        if (g_bridge_test_restore_hook != NULL) {
+            urc = g_bridge_test_restore_hook(g_slots[i].target_addr,
+                                             g_slots[i].tramp_addr,
+                                             g_slots[i].tramp_page_bytes);
+        } else {
 #if defined(__aarch64__)
-        {
             uintptr_t t_start = (uintptr_t)g_slots[i].tramp_addr;
             uintptr_t t_end = t_start + (size_t)g_slots[i].tramp_insns * 4U;
-            int urc = -EBUSY;
 
+            urc = -EBUSY;
             for (int tries = 0; tries < 8; tries++) {
                 if (g_slots[i].used_atomic_near) {
                     void *patch_word_addr = (void *)((uint32_t *)g_slots[i].target_addr +
@@ -1403,21 +2044,135 @@ void spawnisk_bridge_unhook_all(void)
                     break;
                 spawnisk_sleep_us(200U);
             }
-            if (urc != 0) {
-                /* Fail-safe: NEVER unmap a trampoline or drop slot while target still detours */
+#else
+            urc = 0;
+#endif
+        }
+
+        if (urc != 0) {
+            /* Fail-safe: NEVER unmap a trampoline or drop slot while target still detours */
+            if (first_err == 0)
+                first_err = (urc < 0) ? urc : -EIO;
+            active_left++;
+            continue;
+        }
+
+        /* Defer munmap into retired ring until Phase 2 joint drain confirmation */
+        if (g_slots[i].tramp_addr && g_slots[i].tramp_page_bytes > 0U) {
+            if (!enqueue_retired_tramp_locked(g_slots[i].tramp_addr, g_slots[i].tramp_page_bytes)) {
+                if (first_err == 0)
+                    first_err = -ENOSPC;
+                active_left++;
                 continue;
             }
-            if (safe_munmap_tramp_locked(g_slots[i].tramp_addr, g_slots[i].tramp_page_bytes) != 0)
-                retire_trampoline_locked(g_slots[i].tramp_addr, g_slots[i].tramp_page_bytes);
         }
-#else
-        if (g_slots[i].tramp_addr && g_slots[i].tramp_page_bytes > 0U)
-            (void)munmap(g_slots[i].tramp_addr, g_slots[i].tramp_page_bytes);
-#endif
+        pthread_mutex_lock(&g_bridge_drain_lock);
+        g_slot_live_token[i] = 0ULL;
+        pthread_mutex_unlock(&g_bridge_drain_lock);
         memset(&g_slots[i], 0, sizeof(g_slots[i]));
     }
-    reclaim_all_retired_tramps_locked();
     pthread_mutex_unlock(&g_inline_lock);
+
+    if (first_err != 0 || active_left > 0U)
+        return (first_err < 0) ? first_err : -EBUSY;
+    return 0;
+}
+
+/*
+ * Phase 2 of two-phase bridge teardown (caller MUST hold g_bridge_cleanup_lock):
+ *   Reclaims retired trampoline mappings and clears g_bridge_closing ONLY when
+ *   g_bridge_closing is active, zero active slots remain, and bridge inflight == 0.
+ */
+static int bridge_reclaim_retired_and_reopen_locked(void)
+{
+    int first_err = 0;
+    size_t active_left = 0U;
+    bool drained = false;
+
+    pthread_mutex_lock(&g_inline_lock);
+    for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        if (g_slots[i].active)
+            active_left++;
+    }
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    drained = (g_bridge_inflight_calls == 0U && g_bridge_closing);
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+
+    if (drained && active_left == 0U)
+        first_err = reclaim_all_retired_tramps_locked();
+    else
+        first_err = -EBUSY;
+
+    if (g_retired_count > 0U && first_err == 0)
+        first_err = -EBUSY;
+
+    if (first_err == 0 && active_left == 0U && g_retired_count == 0U) {
+        pthread_mutex_lock(&g_bridge_drain_lock);
+        g_bridge_closing = false;
+        pthread_mutex_unlock(&g_bridge_drain_lock);
+    }
+    pthread_mutex_unlock(&g_inline_lock);
+
+    if (first_err != 0)
+        return first_err;
+    return (active_left > 0U) ? -EBUSY : 0;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_bridge_unhook_prepare_all_checked(void)
+{
+    int rc;
+
+    pthread_mutex_lock(&g_bridge_cleanup_lock);
+    rc = bridge_unhook_prepare_all_locked();
+    pthread_mutex_unlock(&g_bridge_cleanup_lock);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_bridge_reclaim_retired_and_reopen(void)
+{
+    int rc;
+
+    pthread_mutex_lock(&g_bridge_cleanup_lock);
+    rc = bridge_reclaim_retired_and_reopen_locked();
+    pthread_mutex_unlock(&g_bridge_cleanup_lock);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_bridge_unhook_all_checked(void)
+{
+    uint32_t timeout_ms;
+    int rc;
+
+    pthread_mutex_lock(&g_bridge_cleanup_lock);
+    rc = bridge_unhook_prepare_all_locked();
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_bridge_cleanup_lock);
+        return rc;
+    }
+
+    pthread_mutex_lock(&g_bridge_drain_lock);
+    timeout_ms = g_bridge_drain_timeout_ms;
+    pthread_mutex_unlock(&g_bridge_drain_lock);
+
+    rc = spawnisk_bridge_wait_inflight_drain(timeout_ms);
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_bridge_cleanup_lock);
+        return rc;
+    }
+
+    rc = bridge_reclaim_retired_and_reopen_locked();
+    pthread_mutex_unlock(&g_bridge_cleanup_lock);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+void spawnisk_bridge_unhook_all(void)
+{
+    (void)spawnisk_bridge_unhook_all_checked();
 }
 
 __attribute__((visibility("default")))
@@ -1432,6 +2187,97 @@ size_t spawnisk_bridge_active_count(void)
     }
     pthread_mutex_unlock(&g_inline_lock);
     return n;
+}
+
+__attribute__((visibility("default")))
+size_t spawnisk_bridge_retired_count(void)
+{
+    size_t n;
+
+    pthread_mutex_lock(&g_inline_lock);
+    n = g_retired_count;
+    pthread_mutex_unlock(&g_inline_lock);
+    return n;
+}
+
+__attribute__((visibility("default")))
+size_t spawnisk_bridge_retained_count(void)
+{
+    size_t n = 0U;
+
+    pthread_mutex_lock(&g_inline_lock);
+    for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        if (g_slots[i].active)
+            n++;
+    }
+    n += g_retired_count;
+    pthread_mutex_unlock(&g_inline_lock);
+    return n;
+}
+
+struct spw_bridge_dso_ref_ctx {
+    uintptr_t member_addr;
+    uintptr_t candidates[SPAWNISK_MAX_INLINE_SLOTS * 2U];
+    size_t    count;
+    bool      matched;
+};
+
+static bool spw_bridge_phdr_contains(const struct dl_phdr_info *info, uintptr_t addr)
+{
+    uintptr_t base = (uintptr_t)info->dlpi_addr;
+
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type != PT_LOAD)
+            continue;
+        uintptr_t lo = base + info->dlpi_phdr[i].p_vaddr;
+        uintptr_t hi = lo + info->dlpi_phdr[i].p_memsz;
+        if (addr >= lo && addr < hi)
+            return true;
+    }
+    return false;
+}
+
+static int spw_bridge_dso_ref_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct spw_bridge_dso_ref_ctx *c = (struct spw_bridge_dso_ref_ctx *)data;
+    (void)size;
+    if (!info || !info->dlpi_phdr)
+        return 0;
+    if (!spw_bridge_phdr_contains(info, c->member_addr))
+        return 0;
+    for (size_t i = 0U; i < c->count; i++) {
+        if (c->candidates[i] != 0U && spw_bridge_phdr_contains(info, c->candidates[i])) {
+            c->matched = true;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+bool spawnisk_bridge_has_live_refs_in_dso(uintptr_t dso_member_addr)
+{
+    struct spw_bridge_dso_ref_ctx ctx;
+
+    if (dso_member_addr == 0U)
+        return false;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.member_addr = dso_member_addr;
+
+    pthread_mutex_lock(&g_inline_lock);
+    for (size_t i = 0U; i < SPAWNISK_MAX_INLINE_SLOTS; i++) {
+        if (!g_slots[i].active)
+            continue;
+        if (g_slots[i].new_func && ctx.count < SPAWNISK_MAX_INLINE_SLOTS * 2U)
+            ctx.candidates[ctx.count++] = (uintptr_t)g_slots[i].new_func;
+        if (g_slots[i].target_addr && ctx.count < SPAWNISK_MAX_INLINE_SLOTS * 2U)
+            ctx.candidates[ctx.count++] = (uintptr_t)g_slots[i].target_addr;
+    }
+    pthread_mutex_unlock(&g_inline_lock);
+
+    if (ctx.count == 0U)
+        return false;
+    (void)dl_iterate_phdr(spw_bridge_dso_ref_cb, &ctx);
+    return ctx.matched;
 }
 
 __attribute__((destructor))

@@ -98,10 +98,12 @@ def compute_fsverity_44(data: bytes) -> bytes:
 
 def parse_hap_subblocks(hap_bytes: bytes) -> tuple[int, dict[int, bytes]]:
     eocd_off = len(hap_bytes) - 22
-    assert hap_bytes[eocd_off : eocd_off + 4] == b"PK\x05\x06"
+    if not (hap_bytes[eocd_off : eocd_off + 4] == b"PK\x05\x06"):
+        raise AssertionError('Check failed: hap_bytes[eocd_off : eocd_off + 4] == b"PK\\x05\\x06"')
     cd_off = struct.unpack_from("<I", hap_bytes, eocd_off + 16)[0]
     sb_cnt, sb_sz, sb_magic, sb_ver = struct.unpack_from("<IQ16sI", hap_bytes, cd_off - 32)
-    assert sb_magic == b"<hap sign block>" and sb_ver == 3
+    if not (sb_magic == b"<hap sign block>" and sb_ver == 3):
+        raise AssertionError('Check failed: sb_magic == b"<hap sign block>" and sb_ver == 3')
     sb_start = cd_off - sb_sz
     subs: dict[int, bytes] = {}
     for idx in range(sb_cnt):
@@ -112,27 +114,33 @@ def parse_hap_subblocks(hap_bytes: bytes) -> tuple[int, dict[int, bytes]]:
 
 def extract_codesign_cms_blobs(cs_block: bytes) -> tuple[bytes, dict[str, bytes]]:
     tlv_type, csb_len, _ = struct.unpack_from("<III", cs_block, 0)
-    assert tlv_type == 0x30000001 and csb_len == len(cs_block) - 12
+    if not (tlv_type == 0x30000001 and csb_len == len(cs_block) - 12):
+        raise AssertionError('Check failed: tlv_type == 0x30000001 and csb_len == len(cs_block) - 12')
     csb = cs_block[12:]
     magic, ver, total_sz, seg_num, flags, _ = struct.unpack_from("<QIIIIQ", csb, 0)
-    assert magic == 0xE046C8C65389FCCD and ver == 1 and total_sz == csb_len and seg_num == 3
-    assert (flags & 0x2) != 0
+    if not (magic == 0xE046C8C65389FCCD and ver == 1 and total_sz == csb_len and seg_num == 3):
+        raise AssertionError('Check failed: magic == 0xE046C8C65389FCCD and ver == 1 and total_sz == csb_len and seg_num == 3')
+    if not ((flags & 0x2) != 0):
+        raise AssertionError('Check failed: (flags & 0x2) != 0')
     _, s1_off, _ = struct.unpack_from("<III", csb, 44)
     _, s2_off, s2_sz = struct.unpack_from("<III", csb, 56)
 
-    assert struct.unpack_from("<I", csb, s1_off)[0] == 0xC1B5CC66
+    if not (struct.unpack_from("<I", csb, s1_off)[0] == 0xC1B5CC66):
+        raise AssertionError('Check failed: struct.unpack_from("<I", csb, s1_off)[0] == 0xC1B5CC66')
     hap_sig_sz = struct.unpack_from("<I", csb, s1_off + 8)[0]
     hap_cms = csb[s1_off + 64 : s1_off + 64 + hap_sig_sz]
 
     s2 = csb[s2_off : s2_off + s2_sz]
     n_magic, n_sz, n_cnt = struct.unpack_from("<III", s2, 0)
-    assert n_magic == 0x0ED2E720 and n_sz == s2_sz and n_cnt >= 1
+    if not (n_magic == 0x0ED2E720 and n_sz == s2_sz and n_cnt >= 1):
+        raise AssertionError('Check failed: n_magic == 0x0ED2E720 and n_sz == s2_sz and n_cnt >= 1')
     libs_cms: dict[str, bytes] = {}
     for i in range(n_cnt):
         fn_off, fn_sz, si_off, si_sz = struct.unpack_from("<IIII", s2, 12 + i * 16)
         fname = s2[fn_off : fn_off + fn_sz].decode("utf-8")
         so_sig_sz = struct.unpack_from("<I", s2, si_off + 4)[0]
-        assert 60 + so_sig_sz <= si_sz
+        if not (60 + so_sig_sz <= si_sz):
+            raise AssertionError('Check failed: 60 + so_sig_sz <= si_sz')
         libs_cms[fname] = s2[si_off + 60 : si_off + 60 + so_sig_sz]
     return hap_cms, libs_cms
 
@@ -151,7 +159,8 @@ def verify_all_4_cms_with_openssl(
     scratch.mkdir(parents=True, exist_ok=True)
     hap_bytes = hap_path.read_bytes()
     sb_start, subs = parse_hap_subblocks(hap_bytes)
-    assert set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}
+    if not (set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}):
+        raise AssertionError('Check failed: set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}')
 
     with zipfile.ZipFile(hap_path, "r") as zf:
         so_raw = zf.read("libs/arm64-v8a/libunisu_mgr_napi.so")
@@ -165,19 +174,30 @@ def verify_all_4_cms_with_openssl(
         "-CAfile", ca_pem, "-purpose", "any", "-attime", str(attime_epoch), "-out", prof_out,
     ])
     prof_j = json.loads(prof_out.read_text(encoding="utf-8"))
-    assert prof_j["version-code"] == 2 and prof_j["version-name"] == "2.0.0"
-    assert prof_j["bundle-info"]["developer-id"]
-    assert prof_j["bundle-info"]["app-identifier"] == expected_app_id
-    assert "ohos.permission.ACCESS_BIOMETRIC" in prof_j["permissions"]["restricted-permissions"]
-    assert "ohos.permission.ACCESS_BIOMETRIC" in prof_j["acls"]["allowed-acls"]
-    assert prof_j["issuer"]
+    if not (prof_j["version-code"] == 2 and prof_j["version-name"] == "2.0.0"):
+        raise AssertionError('Check failed: prof_j["version-code"] == 2 and prof_j["version-name"] == "2.0.0"')
+    if not (prof_j["bundle-info"]["developer-id"]):
+        raise AssertionError('Check failed: prof_j["bundle-info"]["developer-id"]')
+    if not (prof_j["bundle-info"]["app-identifier"] == expected_app_id):
+        raise AssertionError('Check failed: prof_j["bundle-info"]["app-identifier"] == expected_app_id')
+    if not ("ohos.permission.ACCESS_BIOMETRIC" in prof_j["permissions"]["restricted-permissions"]):
+        raise AssertionError('Check failed: "ohos.permission.ACCESS_BIOMETRIC" in prof_j["permissions"]["restricted-permissions"]')
+    if not ("ohos.permission.ACCESS_BIOMETRIC" in prof_j["acls"]["allowed-acls"]):
+        raise AssertionError('Check failed: "ohos.permission.ACCESS_BIOMETRIC" in prof_j["acls"]["allowed-acls"]')
+    if not (prof_j["issuer"]):
+        raise AssertionError('Check failed: prof_j["issuer"]')
     if expect_debug:
-        assert prof_j["type"] == "debug"
-        assert "development-certificate" in prof_j["bundle-info"]
-        assert "debug-info" in prof_j
+        if not (prof_j["type"] == "debug"):
+            raise AssertionError('Check failed: prof_j["type"] == "debug"')
+        if not ("development-certificate" in prof_j["bundle-info"]):
+            raise AssertionError('Check failed: "development-certificate" in prof_j["bundle-info"]')
+        if not ("debug-info" in prof_j):
+            raise AssertionError('Check failed: "debug-info" in prof_j')
     else:
-        assert prof_j["type"] == "release"
-        assert "distribution-certificate" in prof_j["bundle-info"]
+        if not (prof_j["type"] == "release"):
+            raise AssertionError('Check failed: prof_j["type"] == "release"')
+        if not ("distribution-certificate" in prof_j["bundle-info"]):
+            raise AssertionError('Check failed: "distribution-certificate" in prof_j["bundle-info"]')
 
     app_p = scratch / "cms_appsig.der"
     app_out = scratch / "cms_appsig.bin"
@@ -188,14 +208,18 @@ def verify_all_4_cms_with_openssl(
         "-CAfile", ca_pem, "-purpose", "any", "-attime", str(attime_epoch), "-out", app_out,
     ])
     ec_bin = app_out.read_bytes()
-    assert len(ec_bin) == 52
+    if not (len(ec_bin) == 52):
+        raise AssertionError('Check failed: len(ec_bin) == 52')
     ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen = struct.unpack_from("<IIIII", ec_bin, 0)
-    assert (ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)
+    if not ((ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)):
+        raise AssertionError('Check failed: (ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)')
 
     hap_cs_cms, libs_cs_cms = extract_codesign_cms_blobs(subs[0x20000003])
-    assert "libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms
+    if not ("libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms):
+        raise AssertionError('Check failed: "libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms')
     owner_oid_der = bytes.fromhex("2b060104018f5b028278010401")
-    assert owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"]
+    if not (owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"]):
+        raise AssertionError('Check failed: owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_nap...')
 
     hap_fsv_p = scratch / "hap_fsv.bin"
     hap_fsv_p.write_bytes(compute_fsverity_44(hap_bytes[:sb_start]))
@@ -387,7 +411,8 @@ def main() -> int:
             host_unisu = Path(args.host_unisu).resolve()
         else:
             cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
-            assert cc, "Host C compiler not found"
+            if not (cc):
+                raise AssertionError("Host C compiler not found")
             host_unisu = td / "host_unisu"
             build_host_unisu(repo_root, host_unisu, cc)
 
@@ -417,19 +442,27 @@ def main() -> int:
         hap2, ca2, rep2 = invoke_build("r2")
         h1, h2 = sha256_file(hap1), sha256_file(hap2)
         c1, c2 = sha256_file(ca1), sha256_file(ca2)
-        assert h1 == h2, f"Independent R1 != R2 HAP: {h1} != {h2}"
-        assert c1 == c2, f"Independent R1 != R2 Root CA: {c1} != {c2}"
-        assert rep1["r1_eq_r2"] is True and rep2["r1_eq_r2"] is True
-        assert rep1["abc_compiler"] == "es2abc"
-        assert rep1["resources_compiler"] == "restool"
-        assert rep1["signing"]["subblock_count"] == 3
-        assert rep1["signing"]["econtent_digest_version"] == 2
+        if not (h1 == h2):
+            raise AssertionError(f"Independent R1 != R2 HAP: {h1} != {h2}")
+        if not (c1 == c2):
+            raise AssertionError(f"Independent R1 != R2 Root CA: {c1} != {c2}")
+        if not (rep1["r1_eq_r2"] is True and rep2["r1_eq_r2"] is True):
+            raise AssertionError('Check failed: rep1["r1_eq_r2"] is True and rep2["r1_eq_r2"] is True')
+        if not (rep1["abc_compiler"] == "es2abc"):
+            raise AssertionError('Check failed: rep1["abc_compiler"] == "es2abc"')
+        if not (rep1["resources_compiler"] == "restool"):
+            raise AssertionError('Check failed: rep1["resources_compiler"] == "restool"')
+        if not (rep1["signing"]["subblock_count"] == 3):
+            raise AssertionError('Check failed: rep1["signing"]["subblock_count"] == 3')
+        if not (rep1["signing"]["econtent_digest_version"] == 2):
+            raise AssertionError('Check failed: rep1["signing"]["econtent_digest_version"] == 2')
         print(f"[PASS] Case 1: Independent Clean R1 == R2 HAP v3.2 ({hap1.stat().st_size} B, sha256={h1[:16]})")
 
         # 3. Inspect real ets/modules.abc, bm install structure, restool dump, & HAP v3.2 subblocks
         hap_bytes = hap1.read_bytes()
         with zipfile.ZipFile(hap1, "r") as zf:
-            assert zf.testzip() is None
+            if not (zf.testzip() is None):
+                raise AssertionError('Check failed: zf.testzip() is None')
             names = set(zf.namelist())
             for req in (
                 "ets/modules.abc",
@@ -441,56 +474,87 @@ def main() -> int:
                 "resources/base/media/startIcon.png",
                 "resources/base/profile/main_pages.json",
             ):
-                assert req in names, f"Missing required entry: {req}"
+                if not (req in names):
+                    raise AssertionError(f"Missing required entry: {req}")
 
             abc_raw = zf.read("ets/modules.abc")
             so_raw = zf.read("libs/arm64-v8a/libunisu_mgr_napi.so")
-            assert len(abc_raw) >= 4096, f"ets/modules.abc unexpectedly small ({len(abc_raw)} B)"
-            assert abc_raw[:8] == b"PANDA\x00\x00\x00"
-            assert list(abc_raw[12:16]) == [12, 0, 2, 0]
+            if not (len(abc_raw) >= 4096):
+                raise AssertionError(f"ets/modules.abc unexpectedly small ({len(abc_raw)} B)")
+            if not (abc_raw[:8] == b"PANDA\x00\x00\x00"):
+                raise AssertionError('Check failed: abc_raw[:8] == b"PANDA\\x00\\x00\\x00"')
+            if not (list(abc_raw[12:16]) == [12, 0, 2, 0]):
+                raise AssertionError('Check failed: list(abc_raw[12:16]) == [12, 0, 2, 0]')
             stored_adler, _, hdr_fsz = struct.unpack_from("<I4sI", abc_raw, 8)
-            assert hdr_fsz == len(abc_raw)
-            assert (zlib.adler32(abc_raw[12:]) & 0xFFFFFFFF) == stored_adler
-            assert b"/home/" not in abc_raw
-            assert "napi_so" in rep1 and rep1["napi_so"]["napi_direct_link"] is True
-            assert rep1["napi_so"]["dt_needed"] == ["libace_napi.z.so", "libc.so"]
-            assert rep1["napi_so"]["napi_sym_count"] == 10
-            assert rep1["napi_so"]["sha256"] == hashlib.sha256(so_raw).hexdigest()
-            assert b"libace_napi.z.so\x00" in so_raw and b"napi_module_register\x00" in so_raw
+            if not (hdr_fsz == len(abc_raw)):
+                raise AssertionError('Check failed: hdr_fsz == len(abc_raw)')
+            if not ((zlib.adler32(abc_raw[12:]) & 0xFFFFFFFF) == stored_adler):
+                raise AssertionError('Check failed: (zlib.adler32(abc_raw[12:]) & 0xFFFFFFFF) == stored_adler')
+            if not (b"/home/" not in abc_raw):
+                raise AssertionError('Check failed: b"/home/" not in abc_raw')
+            if not ("napi_so" in rep1 and rep1["napi_so"]["napi_direct_link"] is True):
+                raise AssertionError('Check failed: "napi_so" in rep1 and rep1["napi_so"]["napi_direct_link"] is True')
+            if not (rep1["napi_so"]["dt_needed"] == ["libace_napi.z.so", "libc.so"]):
+                raise AssertionError('Check failed: rep1["napi_so"]["dt_needed"] == ["libace_napi.z.so", "libc.so"]')
+            if not (rep1["napi_so"]["napi_sym_count"] == 10):
+                raise AssertionError('Check failed: rep1["napi_so"]["napi_sym_count"] == 10')
+            if not (rep1["napi_so"]["sha256"] == hashlib.sha256(so_raw).hexdigest()):
+                raise AssertionError('Check failed: rep1["napi_so"]["sha256"] == hashlib.sha256(so_raw).hexdigest()')
+            if not (b"libace_napi.z.so\x00" in so_raw and b"napi_module_register\x00" in so_raw):
+                raise AssertionError('Check failed: b"libace_napi.z.so\\x00" in so_raw and b"napi_module_register\\x00" in so_raw')
 
             mod_j = json.loads(zf.read("module.json").decode("utf-8"))
-            assert mod_j["app"]["bundleName"] == "com.uniohos.unisu"
-            assert mod_j["module"]["mainElement"] == "EntryAbility"
-            assert mod_j["module"]["compileMode"] == "esmodule"
-            assert mod_j["module"]["virtualMachine"] == "ark12.0.2.0"
+            if not (mod_j["app"]["bundleName"] == "com.uniohos.unisu"):
+                raise AssertionError('Check failed: mod_j["app"]["bundleName"] == "com.uniohos.unisu"')
+            if not (mod_j["module"]["mainElement"] == "EntryAbility"):
+                raise AssertionError('Check failed: mod_j["module"]["mainElement"] == "EntryAbility"')
+            if not (mod_j["module"]["compileMode"] == "esmodule"):
+                raise AssertionError('Check failed: mod_j["module"]["compileMode"] == "esmodule"')
+            if not (mod_j["module"]["virtualMachine"] == "ark12.0.2.0"):
+                raise AssertionError('Check failed: mod_j["module"]["virtualMachine"] == "ark12.0.2.0"')
             ab0 = mod_j["module"]["abilities"][0]
-            assert ab0["name"] == "EntryAbility"
-            assert ab0["srcEntry"] == "./ets/entryability/EntryAbility.ets"
-            assert isinstance(mod_j["app"].get("iconId"), int)
-            assert isinstance(mod_j["app"].get("labelId"), int)
-            assert isinstance(ab0.get("startWindowIconId"), int)
-            assert isinstance(ab0.get("startWindowBackgroundId"), int)
-            assert isinstance(mod_j["module"]["requestPermissions"][0].get("reasonId"), int)
+            if not (ab0["name"] == "EntryAbility"):
+                raise AssertionError('Check failed: ab0["name"] == "EntryAbility"')
+            if not (ab0["srcEntry"] == "./ets/entryability/EntryAbility.ets"):
+                raise AssertionError('Check failed: ab0["srcEntry"] == "./ets/entryability/EntryAbility.ets"')
+            if not (isinstance(mod_j["app"].get("iconId"), int)):
+                raise AssertionError('Check failed: isinstance(mod_j["app"].get("iconId"), int)')
+            if not (isinstance(mod_j["app"].get("labelId"), int)):
+                raise AssertionError('Check failed: isinstance(mod_j["app"].get("labelId"), int)')
+            if not (isinstance(ab0.get("startWindowIconId"), int)):
+                raise AssertionError('Check failed: isinstance(ab0.get("startWindowIconId"), int)')
+            if not (isinstance(ab0.get("startWindowBackgroundId"), int)):
+                raise AssertionError('Check failed: isinstance(ab0.get("startWindowBackgroundId"), int)')
+            if not (isinstance(mod_j["module"]["requestPermissions"][0].get("reasonId"), int)):
+                raise AssertionError('Check failed: isinstance(mod_j["module"]["requestPermissions"][0].get("reasonId"), int)')
 
             pi_j = json.loads(zf.read("pack.info").decode("utf-8"))
-            assert pi_j["summary"]["app"]["bundleName"] == "com.uniohos.unisu"
-            assert pi_j["summary"]["modules"][0]["abilities"][0]["visible"] is True
+            if not (pi_j["summary"]["app"]["bundleName"] == "com.uniohos.unisu"):
+                raise AssertionError('Check failed: pi_j["summary"]["app"]["bundleName"] == "com.uniohos.unisu"')
+            if not (pi_j["summary"]["modules"][0]["abilities"][0]["visible"] is True):
+                raise AssertionError('Check failed: pi_j["summary"]["modules"][0]["abilities"][0]["visible"] is True')
 
         # Verify compiled resources.index parses cleanly via official restool dump
         rd_env = dict(os.environ)
         rd_env["LD_LIBRARY_PATH"] = str(restool.parent)
         r_dump = run_cmd([restool, "dump", hap1], env=rd_env)
         dump_j = json.loads(r_dump.stdout)
-        assert dump_j["bundleName"] == "com.uniohos.unisu" and len(dump_j["resource"]) >= 9
+        if not (dump_j["bundleName"] == "com.uniohos.unisu" and len(dump_j["resource"]) >= 9):
+            raise AssertionError('Check failed: dump_j["bundleName"] == "com.uniohos.unisu" and len(dump_j["resource"]) >= 9')
 
         # Verify 3-block HAP v3.2 signing block & mandatory Profile tags
         sb_start, subs = parse_hap_subblocks(hap_bytes)
-        assert set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}
+        if not (set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}):
+            raise AssertionError('Check failed: set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}')
         if ark_disasm is not None:
-            assert rep1["ark_disasm_closure"]["verified"] is True
-            assert rep1["ark_disasm_closure"]["missing_import_count"] == 0
-            assert rep1["ark_disasm_closure"]["missing_napi_lib_count"] == 0
-            assert rep1["ark_disasm_closure"]["module_count"] >= 4
+            if not (rep1["ark_disasm_closure"]["verified"] is True):
+                raise AssertionError('Check failed: rep1["ark_disasm_closure"]["verified"] is True')
+            if not (rep1["ark_disasm_closure"]["missing_import_count"] == 0):
+                raise AssertionError('Check failed: rep1["ark_disasm_closure"]["missing_import_count"] == 0')
+            if not (rep1["ark_disasm_closure"]["missing_napi_lib_count"] == 0):
+                raise AssertionError('Check failed: rep1["ark_disasm_closure"]["missing_napi_lib_count"] == 0')
+            if not (rep1["ark_disasm_closure"]["module_count"] >= 4):
+                raise AssertionError('Check failed: rep1["ark_disasm_closure"]["module_count"] >= 4')
         print(
             f"[PASS] Case 2: Real Panda ets/modules.abc ({len(abc_raw)} B, classes={rep1['abc']['num_classes']}, "
             f"restool dump resources={len(dump_j['resource'])}, blocks=3)"
@@ -505,13 +569,14 @@ def main() -> int:
             "--check-time",
             "--now-epoch", "1796515200",
         ]).stdout.strip()
-        assert (
+        if not (
             "UNISU_HAP_VERIFY=OK" in ok_v
             and "chain_depth=3" in ok_v
             and "merkle=ok" in ok_v
             and "anchor=ok" in ok_v
             and "time=ok" in ok_v
-        ), ok_v
+        ):
+            raise AssertionError(ok_v)
 
         # Missing root CA with --require-root-ca -> fail-closed
         no_ca_env = dict(os.environ)
@@ -521,7 +586,8 @@ def main() -> int:
             env=no_ca_env,
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_noca.returncode != 0
+        if not (r_noca.returncode != 0):
+            raise AssertionError('Check failed: r_noca.returncode != 0')
 
         # Expired wall-clock -> fail-closed
         r_exp = run_cmd(
@@ -533,7 +599,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_exp.returncode != 0
+        if not (r_exp.returncode != 0):
+            raise AssertionError('Check failed: r_exp.returncode != 0')
 
         # Wrong trust anchor (different key seed) -> fail-closed
         wrong_bd = td / "wrong_seed"
@@ -556,7 +623,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_wca.returncode != 0
+        if not (r_wca.returncode != 0):
+            raise AssertionError('Check failed: r_wca.returncode != 0')
         print("[PASS] Case 3: unisu hap-verify --require-root-ca positive + missing/expired/wrong-CA reject")
 
         # 5. Anti-tamper rejection (5 vectors: modules.abc, .so, module.json, CodeSign 0x20000003, trailing bytes)
@@ -578,7 +646,8 @@ def main() -> int:
                     ],
                     allow_rc=tuple(range(1, 256)),
                 )
-                assert rt.returncode != 0, f"Tamper not rejected for {entry_name}"
+                if not (rt.returncode != 0):
+                    raise AssertionError(f"Tamper not rejected for {entry_name}")
                 tamper_count += 1
 
         # Flip 1 byte inside 0x20000003 CodeSign block -> Merkle digest mismatch
@@ -590,7 +659,8 @@ def main() -> int:
             [host_unisu, "hap-verify", "--file", tp_cs, "--require-root-ca", "--root-ca", ca1],
             allow_rc=tuple(range(1, 256)),
         )
-        assert rt_cs.returncode != 0, "CodeSign subblock tamper not rejected"
+        if not (rt_cs.returncode != 0):
+            raise AssertionError("CodeSign subblock tamper not rejected")
         tamper_count += 1
 
         tp_trail = td / "tamper_trailing.hap"
@@ -599,7 +669,8 @@ def main() -> int:
             [host_unisu, "hap-verify", "--file", tp_trail, "--require-root-ca", "--root-ca", ca1],
             allow_rc=tuple(range(1, 256)),
         )
-        assert rt_trail.returncode != 0, "Trailing bytes smuggling not rejected"
+        if not (rt_trail.returncode != 0):
+            raise AssertionError("Trailing bytes smuggling not rejected")
         tamper_count += 1
         print(f"[PASS] Case 4: Anti-tamper verification ({tamper_count}/5 vectors rejected)")
 
@@ -620,7 +691,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc1.returncode != 0 and not (fc_dir / "should_not_exist.hap").exists()
+        if not (r_fc1.returncode != 0 and not (fc_dir / "should_not_exist.hap").exists()):
+            raise AssertionError('Check failed: r_fc1.returncode != 0 and not (fc_dir / "should_not_exist.hap").exists()')
         fc_count += 1
 
         # 6b. Environment override UNISU_ES2ABC pointing to nonexistent path
@@ -639,7 +711,8 @@ def main() -> int:
             env=fc_env,
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc2.returncode != 0 and not (fc_dir2 / "should_not_exist.hap").exists()
+        if not (r_fc2.returncode != 0 and not (fc_dir2 / "should_not_exist.hap").exists()):
+            raise AssertionError('Check failed: r_fc2.returncode != 0 and not (fc_dir2 / "should_not_exist.hap").exists()')
         fc_count += 1
 
         # 6c. Non-executable --es2abc
@@ -672,7 +745,8 @@ def main() -> int:
             cwd=iso_dir,
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc3.returncode != 0 and not (iso_dir / "out.hap").exists()
+        if not (r_fc3.returncode != 0 and not (iso_dir / "out.hap").exists()):
+            raise AssertionError('Check failed: r_fc3.returncode != 0 and not (iso_dir / "out.hap").exists()')
         fc_count += 1
 
         # 6d. Failing executable es2abc stub
@@ -692,7 +766,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc4.returncode != 0 and not (td / "fc4.hap").exists()
+        if not (r_fc4.returncode != 0 and not (td / "fc4.hap").exists()):
+            raise AssertionError('Check failed: r_fc4.returncode != 0 and not (td / "fc4.hap").exists()')
         fc_count += 1
 
         # 6e. Explicit empty --tools-dir
@@ -710,7 +785,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc5.returncode != 0 and not (td / "fc5.hap").exists()
+        if not (r_fc5.returncode != 0 and not (td / "fc5.hap").exists()):
+            raise AssertionError('Check failed: r_fc5.returncode != 0 and not (td / "fc5.hap").exists()')
         fc_count += 1
 
         # 6f. Omitted --es2abc with bare PATH and auto-search disabled
@@ -726,7 +802,8 @@ def main() -> int:
             env=bare_env,
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc6.returncode != 0 and not (td / "fc6.hap").exists()
+        if not (r_fc6.returncode != 0 and not (td / "fc6.hap").exists()):
+            raise AssertionError('Check failed: r_fc6.returncode != 0 and not (td / "fc6.hap").exists()')
         fc_count += 1
 
         # 6g. Fake 1024B valid-header Panda .abc stub lacking UI/auth symbols MUST be rejected
@@ -763,7 +840,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc7.returncode != 0 and not (td / "fc7.hap").exists()
+        if not (r_fc7.returncode != 0 and not (td / "fc7.hap").exists()):
+            raise AssertionError('Check failed: r_fc7.returncode != 0 and not (td / "fc7.hap").exists()')
         fc_count += 1
 
         # 6h. Missing restool MUST fail-closed by default (no silent broken fallback_minimal)
@@ -783,7 +861,8 @@ def main() -> int:
             env=bare_env,
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc8.returncode != 0 and not (td / "fc8.hap").exists()
+        if not (r_fc8.returncode != 0 and not (td / "fc8.hap").exists()):
+            raise AssertionError('Check failed: r_fc8.returncode != 0 and not (td / "fc8.hap").exists()')
         fc_count += 1
 
         # 6i. Duplicate .ets / .ts module record stem collision MUST fail-closed
@@ -803,7 +882,8 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc9.returncode != 0 and not (td / "fc9.hap").exists()
+        if not (r_fc9.returncode != 0 and not (td / "fc9.hap").exists()):
+            raise AssertionError('Check failed: r_fc9.returncode != 0 and not (td / "fc9.hap").exists()')
         fc_count += 1
 
         # 6j. Non-ELF --napi-so MUST fail-closed
@@ -822,13 +902,15 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc10.returncode != 0 and not (td / "fc10.hap").exists()
+        if not (r_fc10.returncode != 0 and not (td / "fc10.hap").exists()):
+            raise AssertionError('Check failed: r_fc10.returncode != 0 and not (td / "fc10.hap").exists()')
         fc_count += 1
 
         # 6k. AArch64 ET_DYN missing DT_NEEDED libace_napi.z.so (legacy dlsym regression) MUST fail-closed
         bad_so_missing_napi = td / "bad_missing_napi.so"
         patched_missing = napi_so.read_bytes().replace(b"libace_napi.z.so\x00", b"libxxx_napi.z.so\x00", 1)
-        assert patched_missing != napi_so.read_bytes() and len(patched_missing) == napi_so.stat().st_size
+        if not (patched_missing != napi_so.read_bytes() and len(patched_missing) == napi_so.stat().st_size):
+            raise AssertionError('Check failed: patched_missing != napi_so.read_bytes() and len(patched_missing) == napi_so.stat().st_size')
         bad_so_missing_napi.write_bytes(patched_missing)
         r_fc11 = run_cmd(
             [
@@ -843,14 +925,17 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc11.returncode != 0 and not (td / "fc11.hap").exists()
-        assert "libace_napi.z.so" in r_fc11.stdout, r_fc11.stdout
+        if not (r_fc11.returncode != 0 and not (td / "fc11.hap").exists()):
+            raise AssertionError('Check failed: r_fc11.returncode != 0 and not (td / "fc11.hap").exists()')
+        if not ("libace_napi.z.so" in r_fc11.stdout):
+            raise AssertionError(r_fc11.stdout)
         fc_count += 1
 
         # 6l. AArch64 ET_DYN missing UND napi_module_register MUST fail-closed
         bad_so_missing_reg = td / "bad_missing_reg.so"
         patched_reg = napi_so.read_bytes().replace(b"napi_module_register\x00", b"napi_module_registeX\x00", 1)
-        assert patched_reg != napi_so.read_bytes() and len(patched_reg) == napi_so.stat().st_size
+        if not (patched_reg != napi_so.read_bytes() and len(patched_reg) == napi_so.stat().st_size):
+            raise AssertionError('Check failed: patched_reg != napi_so.read_bytes() and len(patched_reg) == napi_so.stat().st_size')
         bad_so_missing_reg.write_bytes(patched_reg)
         r_fc12 = run_cmd(
             [
@@ -865,14 +950,17 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc12.returncode != 0 and not (td / "fc12.hap").exists()
-        assert "napi_module_register" in r_fc12.stdout, r_fc12.stdout
+        if not (r_fc12.returncode != 0 and not (td / "fc12.hap").exists()):
+            raise AssertionError('Check failed: r_fc12.returncode != 0 and not (td / "fc12.hap").exists()')
+        if not ("napi_module_register" in r_fc12.stdout):
+            raise AssertionError(r_fc12.stdout)
         fc_count += 1
 
         # 6m. AArch64 ET_DYN carrying forbidden UND dlsym MUST fail-closed
         bad_so_dlsym = td / "bad_dlsym.so"
         patched_dlsym = napi_so.read_bytes().replace(b"strcasecmp\x00", b"dlsym\x00asep\x00", 1)
-        assert patched_dlsym != napi_so.read_bytes() and len(patched_dlsym) == napi_so.stat().st_size
+        if not (patched_dlsym != napi_so.read_bytes() and len(patched_dlsym) == napi_so.stat().st_size):
+            raise AssertionError('Check failed: patched_dlsym != napi_so.read_bytes() and len(patched_dlsym) == napi_so.stat().st_size')
         bad_so_dlsym.write_bytes(patched_dlsym)
         r_fc13 = run_cmd(
             [
@@ -887,8 +975,10 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc13.returncode != 0 and not (td / "fc13.hap").exists()
-        assert "dlsym" in r_fc13.stdout, r_fc13.stdout
+        if not (r_fc13.returncode != 0 and not (td / "fc13.hap").exists()):
+            raise AssertionError('Check failed: r_fc13.returncode != 0 and not (td / "fc13.hap").exists()')
+        if not ("dlsym" in r_fc13.stdout):
+            raise AssertionError(r_fc13.stdout)
         fc_count += 1
 
         # 6n. --resign-in-hap carrying a legacy libunisu_mgr_napi.so without libace_napi.z.so MUST fail-closed
@@ -912,8 +1002,10 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc14.returncode != 0 and not (td / "fc14.hap").exists()
-        assert "libace_napi.z.so" in r_fc14.stdout, r_fc14.stdout
+        if not (r_fc14.returncode != 0 and not (td / "fc14.hap").exists()):
+            raise AssertionError('Check failed: r_fc14.returncode != 0 and not (td / "fc14.hap").exists()')
+        if not ("libace_napi.z.so" in r_fc14.stdout):
+            raise AssertionError(r_fc14.stdout)
         fc_count += 1
 
         # 6o..6ab. Hardened ELF64 Fail-Closed bypass regressions (W+X without R, missing GNU_STACK,
@@ -1012,12 +1104,14 @@ def main() -> int:
         sys.path.insert(0, str(repo_root / "scripts"))
         import build_manager_hap as _bmh_gate
         for mname, mblob, mneedle in extra_elf_muts:
-            assert len(mblob) == len(good_so_bytes), mname
+            if not (len(mblob) == len(good_so_bytes)):
+                raise AssertionError(mname)
             try:
                 _bmh_gate.validate_ohos_napi_so(mblob, "libs/arm64-v8a/libunisu_mgr_napi.so")
                 raise AssertionError(f"Expected validate_ohos_napi_so to reject {mname}")
             except ValueError as ve:
-                assert mneedle in str(ve), f"{mname}: expected {mneedle!r} in {ve}"
+                if not (mneedle in str(ve)):
+                    raise AssertionError(f"{mname}: expected {mneedle!r} in {ve}")
             fc_count += 1
         # Also verify end-to-end CLI rejection on W+X mutation
         bad_wx_so = td / "bad_wx.so"
@@ -1035,8 +1129,10 @@ def main() -> int:
             ],
             allow_rc=tuple(range(1, 256)),
         )
-        assert r_fc_wx.returncode != 0 and not (td / "fc_wx.hap").exists()
-        assert "W+X" in r_fc_wx.stdout, r_fc_wx.stdout
+        if not (r_fc_wx.returncode != 0 and not (td / "fc_wx.hap").exists()):
+            raise AssertionError('Check failed: r_fc_wx.returncode != 0 and not (td / "fc_wx.hap").exists()')
+        if not ("W+X" in r_fc_wx.stdout):
+            raise AssertionError(r_fc_wx.stdout)
         print(f"[PASS] Case 5: Fail-closed compiler/stub/restool/collision/napi-elf gates ({fc_count}/28 rejected, 0 stubs)")
 
         # 7. Cross-validate real es2abc modules.abc with in-repo C arkposed_abc_validate() + unisu_mgr_verify_hap_opts_json()
@@ -1086,7 +1182,8 @@ def main() -> int:
                 "-pthread", "-ldl", "-o", c_chk_bin,
             ])
             r_cx = run_cmd([c_chk_bin, abc_file, hap1, ca1]).stdout.strip()
-            assert "C_CROSS_VERIFY_OK" in r_cx, r_cx
+            if not ("C_CROSS_VERIFY_OK" in r_cx):
+                raise AssertionError(r_cx)
             c_cross_ok = True
             print(f"[PASS] Case 6: In-repo C arkposed_abc_validate() + unisu_mgr_verify_hap_opts_json() ({r_cx})")
 
@@ -1107,12 +1204,18 @@ def main() -> int:
                 "-CAfile", ca_pem, "-attime", "1796515200", "-out", prof_out,
             ])
             prof_j = json.loads(prof_out.read_text(encoding="utf-8"))
-            assert prof_j["version-code"] == 2 and prof_j["version-name"] == "2.0.0"
-            assert prof_j["bundle-info"]["developer-id"]
-            assert prof_j["bundle-info"]["app-identifier"] == rep1["signing"]["app_identifier"]
-            assert "ohos.permission.ACCESS_BIOMETRIC" in prof_j["permissions"]["restricted-permissions"]
-            assert "ohos.permission.ACCESS_BIOMETRIC" in prof_j["acls"]["allowed-acls"]
-            assert prof_j["issuer"]
+            if not (prof_j["version-code"] == 2 and prof_j["version-name"] == "2.0.0"):
+                raise AssertionError('Check failed: prof_j["version-code"] == 2 and prof_j["version-name"] == "2.0.0"')
+            if not (prof_j["bundle-info"]["developer-id"]):
+                raise AssertionError('Check failed: prof_j["bundle-info"]["developer-id"]')
+            if not (prof_j["bundle-info"]["app-identifier"] == rep1["signing"]["app_identifier"]):
+                raise AssertionError('Check failed: prof_j["bundle-info"]["app-identifier"] == rep1["signing"]["app_identifier"]')
+            if not ("ohos.permission.ACCESS_BIOMETRIC" in prof_j["permissions"]["restricted-permissions"]):
+                raise AssertionError('Check failed: "ohos.permission.ACCESS_BIOMETRIC" in prof_j["permissions"]["restricted-permissions"]')
+            if not ("ohos.permission.ACCESS_BIOMETRIC" in prof_j["acls"]["allowed-acls"]):
+                raise AssertionError('Check failed: "ohos.permission.ACCESS_BIOMETRIC" in prof_j["acls"]["allowed-acls"]')
+            if not (prof_j["issuer"]):
+                raise AssertionError('Check failed: prof_j["issuer"]')
 
             # 8b. AppSig (0x20000000) + verify standard 52B ContentDigestBlock v2 header
             app_p = td / "cms_appsig.der"
@@ -1124,15 +1227,19 @@ def main() -> int:
                 "-CAfile", ca_pem, "-attime", "1796515200", "-out", app_out,
             ])
             ec_bin = app_out.read_bytes()
-            assert len(ec_bin) == 52
+            if not (len(ec_bin) == 52):
+                raise AssertionError('Check failed: len(ec_bin) == 52')
             ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen = struct.unpack_from("<IIIII", ec_bin, 0)
-            assert (ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)
+            if not ((ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)):
+                raise AssertionError('Check failed: (ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)')
 
             # 8c. CodeSign (0x20000003) detached CMS signatures for HAP + libunisu_mgr_napi.so
             hap_cs_cms, libs_cs_cms = extract_codesign_cms_blobs(subs[0x20000003])
-            assert "libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms
+            if not ("libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms):
+                raise AssertionError('Check failed: "libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms')
             owner_oid_der = bytes.fromhex("2b060104018f5b028278010401")
-            assert owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"]
+            if not (owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"]):
+                raise AssertionError('Check failed: owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_nap...')
 
             hap_fsv_p = td / "hap_fsv.bin"
             hap_fsv_p.write_bytes(compute_fsverity_44(hap_bytes[:sb_start]))
@@ -1169,9 +1276,11 @@ def main() -> int:
             ])
             v32_line = r_v32.stdout.strip()
             exp_oid = f"owner_id={rep1['signing']['app_identifier']}"
-            assert "VERIFY_OK ver=3 blocks=3" in v32_line and "codesign=1" in v32_line and exp_oid in v32_line, v32_line
+            if not ("VERIFY_OK ver=3 blocks=3" in v32_line and "codesign=1" in v32_line and exp_oid in v32_line):
+                raise AssertionError(v32_line)
             r_cs_s = run_cmd([signer_v32, "--verify-codesign-struct-only", "--in", hap1])
-            assert "VERIFY_CS_STRUCT_OK ver=3 blocks=3" in r_cs_s.stdout
+            if not ("VERIFY_CS_STRUCT_OK ver=3 blocks=3" in r_cs_s.stdout):
+                raise AssertionError('Check failed: "VERIFY_CS_STRUCT_OK ver=3 blocks=3" in r_cs_s.stdout')
             print(f"[PASS] Case 8: External HAP v3.2 verifier passed ({v32_line})")
 
         # 10. Case 9 & 10: device-trusted external key injection, --resign-in-hap parity,
@@ -1229,13 +1338,19 @@ def main() -> int:
                 *(["--ark-disasm", ark_disasm] if ark_disasm is not None else []),
             ])
             dt_h1, dt_h2 = sha256_file(dt_r1_hap), sha256_file(dt_r2_hap)
-            assert dt_h1 == dt_h2, f"device-trusted R1 != R2: {dt_h1} != {dt_h2}"
-            assert dt_h1 != h1, "device-trusted HAP unexpectedly identical to dev-ca HAP"
-            assert sha256_file(dt_r1_ca) == sha256_file(dt_r2_ca)
+            if not (dt_h1 == dt_h2):
+                raise AssertionError(f"device-trusted R1 != R2: {dt_h1} != {dt_h2}")
+            if not (dt_h1 != h1):
+                raise AssertionError("device-trusted HAP unexpectedly identical to dev-ca HAP")
+            if not (sha256_file(dt_r1_ca) == sha256_file(dt_r2_ca)):
+                raise AssertionError('Check failed: sha256_file(dt_r1_ca) == sha256_file(dt_r2_ca)')
             dt_rep = json.loads(dt_r1_rep.read_text(encoding="utf-8"))
-            assert dt_rep["signing_mode"] == "device-trusted"
-            assert dt_rep["signing"]["trust_store_checks"]["trusted_root_ca_json"]["verified"] is True
-            assert dt_rep["signing"]["trust_store_checks"]["trusted_apps_sources_json"]["verified"] is True
+            if not (dt_rep["signing_mode"] == "device-trusted"):
+                raise AssertionError('Check failed: dt_rep["signing_mode"] == "device-trusted"')
+            if not (dt_rep["signing"]["trust_store_checks"]["trusted_root_ca_json"]["verified"] is True):
+                raise AssertionError('Check failed: dt_rep["signing"]["trust_store_checks"]["trusted_root_ca_json"]["verified"] is True')
+            if not (dt_rep["signing"]["trust_store_checks"]["trusted_apps_sources_json"]["verified"] is True):
+                raise AssertionError('Check failed: dt_rep["signing"]["trust_store_checks"]["trusted_apps_sources_json"]["verified"] is True')
 
             # 9b. --resign-in-hap from dev-ca HAP MUST be byte-identical to from-scratch device-trusted build
             dt_rs_hap = td / "dt_resign/UniSUManager_trusted.hap"
@@ -1251,7 +1366,8 @@ def main() -> int:
                 "--out-root-ca", dt_rs_ca,
                 "--work-dir", td / "dt_resign/scratch",
             ])
-            assert sha256_file(dt_rs_hap) == dt_h1, "resign-in-hap output differs from clean device-trusted build"
+            if not (sha256_file(dt_rs_hap) == dt_h1):
+                raise AssertionError("resign-in-hap output differs from clean device-trusted build")
 
             # 9c. host_unisu hap-verify --require-root-ca positive + cross-anchor reject (dev-ca root MUST reject!)
             dt_ok_v = run_cmd([
@@ -1260,12 +1376,14 @@ def main() -> int:
                 "--require-root-ca", "--root-ca", dt_r1_ca,
                 "--check-time", "--now-epoch", str(now_ep),
             ]).stdout.strip()
-            assert "UNISU_HAP_VERIFY=OK" in dt_ok_v and "anchor=ok" in dt_ok_v and "time=ok" in dt_ok_v, dt_ok_v
+            if not ("UNISU_HAP_VERIFY=OK" in dt_ok_v and "anchor=ok" in dt_ok_v and "time=ok" in dt_ok_v):
+                raise AssertionError(dt_ok_v)
             r_xca = run_cmd(
                 [host_unisu, "hap-verify", "--file", dt_r1_hap, "--require-root-ca", "--root-ca", ca1],
                 allow_rc=tuple(range(1, 256)),
             )
-            assert r_xca.returncode != 0, "dev-ca root unexpectedly accepted device-trusted HAP"
+            if not (r_xca.returncode != 0):
+                raise AssertionError("dev-ca root unexpectedly accepted device-trusted HAP")
 
             # 9d. OpenSSL CMS 4/4 verify + preinstall manifest validation + external signer_v32 verify
             verify_all_4_cms_with_openssl(
@@ -1273,12 +1391,18 @@ def main() -> int:
                 str(dt_rep["signing"]["app_identifier"]), now_ep, td / "dt_ossl",
             )
             pre_j = json.loads(dt_r1_pre.read_text(encoding="utf-8"))
-            assert pre_j["target_hap_path"] == "/system/app/UniSUManager/UniSUManager.hap"
-            assert pre_j["install_list_entry"] == {"app_dir": "/system/app/UniSUManager", "removable": False}
-            assert pre_j["target_files"]["install_list_entry"]["json_root_type"] == "object"
-            assert pre_j["target_files"]["install_list_capability_entry"]["json_root_type"] == "object"
-            assert pre_j["target_files"]["install_list_permissions_entry"]["json_root_type"] == "array"
-            assert pre_j["target_files"]["install_list_permissions_entry"]["array_key"] is None
+            if not (pre_j["target_hap_path"] == "/system/app/UniSUManager/UniSUManager.hap"):
+                raise AssertionError('Check failed: pre_j["target_hap_path"] == "/system/app/UniSUManager/UniSUManager.hap"')
+            if not (pre_j["install_list_entry"] == {"app_dir": "/system/app/UniSUManager", "removable": False}):
+                raise AssertionError('Check failed: pre_j["install_list_entry"] == {"app_dir": "/system/app/UniSUManager", "removable": False}')
+            if not (pre_j["target_files"]["install_list_entry"]["json_root_type"] == "object"):
+                raise AssertionError('Check failed: pre_j["target_files"]["install_list_entry"]["json_root_type"] == "object"')
+            if not (pre_j["target_files"]["install_list_capability_entry"]["json_root_type"] == "object"):
+                raise AssertionError('Check failed: pre_j["target_files"]["install_list_capability_entry"]["json_root_type"] == "object"')
+            if not (pre_j["target_files"]["install_list_permissions_entry"]["json_root_type"] == "array"):
+                raise AssertionError('Check failed: pre_j["target_files"]["install_list_permissions_entry"]["json_root_type"] == "array"')
+            if not (pre_j["target_files"]["install_list_permissions_entry"]["array_key"] is None):
+                raise AssertionError('Check failed: pre_j["target_files"]["install_list_permissions_entry"]["array_key"] is None')
             spki_raw = run_cmd([openssl_bin, "x509", "-in", chain_a["app_cert"], "-pubkey", "-noout"]).stdout.encode("ascii")
             spki_der_p = subprocess.check_output([openssl_bin, "pkey", "-pubin", "-outform", "DER"], input=spki_raw)
             leaf_der_p = subprocess.check_output([openssl_bin, "x509", "-in", chain_a["app_cert"], "-outform", "DER"])
@@ -1287,11 +1411,16 @@ def main() -> int:
                 hashlib.sha256(leaf_der_p).hexdigest().upper(),
                 str(dt_rep["signing"]["app_identifier"]),
             ]
-            assert pre_j["install_list_capability_entry"]["app_signature"] == exp_sig
-            assert pre_j["install_list_permissions_entry"]["app_signature"] == exp_sig
-            assert pre_j["install_list_permissions_entry"]["permissions"] == [
+            if not (pre_j["install_list_capability_entry"]["app_signature"] == exp_sig):
+                raise AssertionError('Check failed: pre_j["install_list_capability_entry"]["app_signature"] == exp_sig')
+            if not (pre_j["install_list_permissions_entry"]["app_signature"] == exp_sig):
+                raise AssertionError('Check failed: pre_j["install_list_permissions_entry"]["app_signature"] == exp_sig')
+            if not (
+                pre_j["install_list_permissions_entry"]["permissions"] == [
                 {"name": "ohos.permission.ACCESS_BIOMETRIC", "userCancellable": False}
             ]
+            ):
+                raise AssertionError('Check failed: pre_j["install_list_permissions_entry"]["permissions"] == [ {"name": "ohos.permission.ACCESS_...')
 
             if signer_v32 is not None:
                 dt_v32_dir = td / "dt_v32_ca"
@@ -1301,8 +1430,10 @@ def main() -> int:
                     signer_v32, "--verify-only", "--require-owner-id",
                     "--cert-dir", dt_v32_dir, "--in", dt_r1_hap,
                 ])
-                assert "VERIFY_OK ver=3 blocks=3" in r_dt_v32.stdout
-                assert f"owner_id={dt_rep['signing']['app_identifier']}" in r_dt_v32.stdout
+                if not ("VERIFY_OK ver=3 blocks=3" in r_dt_v32.stdout):
+                    raise AssertionError('Check failed: "VERIFY_OK ver=3 blocks=3" in r_dt_v32.stdout')
+                if not (f"owner_id={dt_rep['signing']['app_identifier']}" in r_dt_v32.stdout):
+                    raise AssertionError('Check failed: f"owner_id={dt_rep[\'signing\'][\'app_identifier\']}" in r_dt_v32.stdout')
 
             # 9e. 1-bit tamper rejection on device-trusted HAP (4 vectors: abc, so, module.json, CodeSign 0x20000003)
             dt_bytes = dt_r1_hap.read_bytes()
@@ -1320,27 +1451,35 @@ def main() -> int:
                         [host_unisu, "hap-verify", "--file", tp, "--require-root-ca", "--root-ca", dt_r1_ca],
                         allow_rc=tuple(range(1, 256)),
                     )
-                    assert rt.returncode != 0, f"1-bit tamper not rejected for {entry_name}"
+                    if not (rt.returncode != 0):
+                        raise AssertionError(f"1-bit tamper not rejected for {entry_name}")
                     if signer_v32 is not None:
                         rv = run_cmd(
                             [signer_v32, "--verify-only", "--require-owner-id", "--cert-dir", dt_v32_dir, "--in", tp],
                             allow_rc=tuple(range(1, 256)),
                         )
-                        assert rv.returncode != 0, f"signer_v32 missed 1-bit tamper for {entry_name}"
+                        if not (rv.returncode != 0):
+                            raise AssertionError(f"signer_v32 missed 1-bit tamper for {entry_name}")
                     onebit_tamper_rejected += 1
             mut_cs1 = bytearray(dt_bytes)
             mut_cs1[dt_sb_start + 36 + 24] ^= 0x01  # strict 1-bit flip inside 0x20000003
             tp_cs1 = td / "dt_1bit_codesign.hap"
             tp_cs1.write_bytes(mut_cs1)
-            assert run_cmd(
+            if not (
+                run_cmd(
                 [host_unisu, "hap-verify", "--file", tp_cs1, "--require-root-ca", "--root-ca", dt_r1_ca],
                 allow_rc=tuple(range(1, 256)),
             ).returncode != 0
+            ):
+                raise AssertionError('Check failed: run_cmd( [host_unisu, "hap-verify", "--file", tp_cs1, "--require-root-ca", "--root-ca", dt_r1...')
             if signer_v32 is not None:
-                assert run_cmd(
+                if not (
+                    run_cmd(
                     [signer_v32, "--verify-only", "--require-owner-id", "--cert-dir", dt_v32_dir, "--in", tp_cs1],
                     allow_rc=tuple(range(1, 256)),
                 ).returncode != 0
+                ):
+                    raise AssertionError('Check failed: run_cmd( [signer_v32, "--verify-only", "--require-owner-id", "--cert-dir", dt_v32_dir, "--in"...')
             onebit_tamper_rejected += 1
 
             # 9f. SEC1 key format + debug profile mode under device-trusted
@@ -1363,11 +1502,14 @@ def main() -> int:
                 openssl_bin, sec1_hap, chain_sec1["root_cert"],
                 str(dt_rep["signing"]["app_identifier"]), now_ep, td / "dt_sec1_ossl", expect_debug=True,
             )
-            assert "UNISU_HAP_VERIFY=OK" in run_cmd([
+            if not (
+                "UNISU_HAP_VERIFY=OK" in run_cmd([
                 host_unisu, "hap-verify", "--file", sec1_hap,
                 "--require-root-ca", "--root-ca", sec1_ca,
                 "--check-time", "--now-epoch", str(now_ep),
             ]).stdout
+            ):
+                raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", sec1_hap, "--require-r...')
 
             # 9g. Explicit --signing-mode dev-ca ignores ambient UNISU_SIGNING_KEY_DIR (zero mixing)
             #     + --out-preinstall-config in dev-ca mode + 2050+ GeneralizedTime E2E
@@ -1394,9 +1536,11 @@ def main() -> int:
                 "--out-preinstall-config", devca_iso_pre,
                 "--work-dir", td / "devca_iso/scratch",
             ], env=amb_devca_env)
-            assert sha256_file(devca_iso_hap) == h1, "explicit dev-ca mixed ambient external key env!"
+            if not (sha256_file(devca_iso_hap) == h1):
+                raise AssertionError("explicit dev-ca mixed ambient external key env!")
             devca_pre_j = json.loads(devca_iso_pre.read_text(encoding="utf-8"))
-            assert devca_pre_j["trust_chain_summary"]["signing_mode"] == "dev-ca"
+            if not (devca_pre_j["trust_chain_summary"]["signing_mode"] == "dev-ca"):
+                raise AssertionError('Check failed: devca_pre_j["trust_chain_summary"]["signing_mode"] == "dev-ca"')
 
             y2050_hap = td / "y2050/UniSUManager.hap"
             y2050_ca = td / "y2050/root.der"
@@ -1411,11 +1555,14 @@ def main() -> int:
                 "--out-root-ca", y2050_ca,
                 "--work-dir", td / "y2050/scratch",
             ], env=clean_env_9g)
-            assert "UNISU_HAP_VERIFY=OK" in run_cmd([
+            if not (
+                "UNISU_HAP_VERIFY=OK" in run_cmd([
                 host_unisu, "hap-verify", "--file", y2050_hap,
                 "--require-root-ca", "--root-ca", y2050_ca,
                 "--check-time", "--now-epoch", "2695464000",
             ]).stdout
+            ):
+                raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", y2050_hap, "--require-...')
 
             print(
                 f"[PASS] Case 9: device-trusted external PEM chain (R1==R2, resign parity, preinstall config, "
@@ -1448,7 +1595,8 @@ def main() -> int:
                     env=env_ov if env_ov is not None else clean_env,
                     allow_rc=tuple(range(1, 256)),
                 )
-                assert r.returncode != 0 and not out_p.exists(), f"Fail-Closed vector {tag} unexpectedly succeeded!"
+                if not (r.returncode != 0 and not out_p.exists()):
+                    raise AssertionError(f"Fail-Closed vector {tag} unexpectedly succeeded!")
                 dev_trusted_fc += 1
                 return r.stdout
 
@@ -1510,7 +1658,8 @@ def main() -> int:
                 f"{enc_hdr}\n{secret_canary}\n{enc_ftr}\n", encoding="utf-8"
             )
             enc_out = assert_fc("encrypted_key", ["--signing-mode", "device-trusted", "--signing-key-dir", enc_dir])
-            assert secret_canary not in enc_out, "Key file contents leaked in error output!"
+            if not (secret_canary not in enc_out):
+                raise AssertionError("Key file contents leaked in error output!")
             # 10.12 Ambiguous multi-prefix directory without --cert-prefix
             amb_dir = td / "bad_ambiguous_prefix"
             shutil.copytree(chain_a["dir"], amb_dir)
@@ -1700,7 +1849,8 @@ def main() -> int:
                 + bmh.der_tlv(0x30, bmh.der_oid(bmh.OID_CN) + bmh.der_tlv(0x0C, b"Bar"))
             ))
             dn_mv, _ = bmh.parse_x509_dn(m_rdn)
-            assert dn_mv == "O=Foo+CN=Bar", f"Multi-valued RDN spoof risk: {dn_mv!r}"
+            if not (dn_mv == "O=Foo+CN=Bar"):
+                raise AssertionError(f"Multi-valued RDN spoof risk: {dn_mv!r}")
             assert_val_err("empty_rdn", lambda: bmh.parse_x509_dn(bmh.der_tlv(0x30, bmh.der_tlv(0x31, b""))))
             dev_trusted_fc += 1
 
@@ -1760,11 +1910,14 @@ def main() -> int:
                     openssl_bin, real_nat_hap, real_ca_pem,
                     str(real_nat_j["signing"]["app_identifier"]), 1796572800, td / "real_nat_ossl",
                 )
-                assert "UNISU_HAP_VERIFY=OK" in run_cmd([
+                if not (
+                    "UNISU_HAP_VERIFY=OK" in run_cmd([
                     host_unisu, "hap-verify", "--file", real_nat_hap,
                     "--require-root-ca", "--root-ca", real_nat_ca,
                     "--check-time", "--now-epoch", "1796572800",
                 ]).stdout
+                ):
+                    raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", real_nat_hap, "--requi...')
 
                 real_ext_sha = ""
                 if signer_v32 is not None:
@@ -1772,7 +1925,8 @@ def main() -> int:
                         signer_v32, "--verify-only", "--require-owner-id",
                         "--cert-dir", real_kdir, "--in", real_nat_hap,
                     ]).stdout.strip()
-                    assert "VERIFY_OK ver=3 blocks=3" in r_rn_v32
+                    if not ("VERIFY_OK ver=3 blocks=3" in r_rn_v32):
+                        raise AssertionError('Check failed: "VERIFY_OK ver=3 blocks=3" in r_rn_v32')
                     real_ext_hap = td / "real_dt_ext/UniSUManager_trusted.hap"
                     real_ext_ca = td / "real_dt_ext/root.der"
                     run_cmd([
@@ -1792,11 +1946,14 @@ def main() -> int:
                         openssl_bin, real_ext_hap, real_ca_pem,
                         str(real_nat_j["signing"]["app_identifier"]), 1796572800, td / "real_ext_ossl",
                     )
-                    assert "UNISU_HAP_VERIFY=OK" in run_cmd([
+                    if not (
+                        "UNISU_HAP_VERIFY=OK" in run_cmd([
                         host_unisu, "hap-verify", "--file", real_ext_hap,
                         "--require-root-ca", "--root-ca", real_ext_ca,
                         "--check-time", "--now-epoch", "1796572800",
                     ]).stdout
+                    ):
+                        raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", real_ext_hap, "--requi...')
                     real_ext_sha = sha256_file(real_ext_hap)
 
                     # Real external signer confused-deputy test (multi-prefix dir with --cert-prefix custom)
@@ -1819,9 +1976,8 @@ def main() -> int:
                             "--out-root-ca", td / "real_ext_cd/should_not_exist.der",
                             "--work-dir", td / "real_ext_cd/scratch",
                         ], env=clean_env, allow_rc=tuple(range(1, 256)))
-                        assert r_cd.returncode != 0 and not cd_out_hap.exists(), (
-                            "Real external signer confused-deputy bypass was NOT rejected!"
-                        )
+                        if not (r_cd.returncode != 0 and not cd_out_hap.exists()):
+                            raise AssertionError("Real external signer confused-deputy bypass was NOT rejected!")
 
                 dev_trusted_summary["real_external_chain"] = {
                     "native_hap_sha256": sha256_file(real_nat_hap),

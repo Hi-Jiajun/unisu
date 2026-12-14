@@ -34,6 +34,7 @@ const mockRt = {
   authThrow: false,
   authStartThrow: false,
   authDefer: false,
+  authNeverResolve: false,
   pendingAuthResolver: null,
   authMissingApi: false,
   authRequests: [],
@@ -41,7 +42,13 @@ const mockRt = {
   hilogLines: [],
   napiCalls: [],
   statusOverrideRaw: null,
+  persistedScopeText: null,
+  persistedScopeErrorCode: 0,
   napiState: {
+    ok: true,
+    status: "ok",
+    error_code: 0,
+    mounts_available: true,
     abi_version: 2,
     kmod_flags: 15,
     active_profiles: 2,
@@ -60,6 +67,7 @@ function resetMocks() {
   mockRt.authThrow = false;
   mockRt.authStartThrow = false;
   mockRt.authDefer = false;
+  mockRt.authNeverResolve = false;
   mockRt.pendingAuthResolver = null;
   mockRt.authMissingApi = false;
   mockRt.authRequests.length = 0;
@@ -67,10 +75,16 @@ function resetMocks() {
   mockRt.hilogLines.length = 0;
   mockRt.napiCalls.length = 0;
   mockRt.statusOverrideRaw = null;
+  mockRt.persistedScopeText = null;
+  mockRt.persistedScopeErrorCode = 0;
   mockRt.staleBridge = false;
   mockRt.partialBridgeVer = null;
   mockRt.napiRc = 0;
   mockRt.napiState = {
+    ok: true,
+    status: "ok",
+    error_code: 0,
+    mounts_available: true,
     abi_version: 2,
     kmod_flags: 15,
     active_profiles: 2,
@@ -198,6 +212,7 @@ globalThis.Text = {
   textOverflow(v) { renderLog.stack.at(-1).props.textOverflow = v; },
   maxFontScale(v) { renderLog.stack.at(-1).props.maxFontScale = v; },
   wordBreak(v) { renderLog.stack.at(-1).props.wordBreak = v; },
+  visibility(v) { renderLog.stack.at(-1).props.visibility = v; },
 };
 
 globalThis.HorizontalAlign = { Start: 0, Center: 1, End: 2 };
@@ -435,15 +450,16 @@ registerHooks({
                 const rt = globalThis.__unisuTestRt;
                 if (rt.authMissingApi) return null;
                 if (rt.authThrow) throw new Error("mock_userauth_throw");
-                const entry = { authParam, widgetParam, offCalled: false };
+                const entry = { authParam, widgetParam, offCalled: false, cancelCalled: false };
                 rt.authRequests.push(entry);
                 let cb = null;
                 return {
                   on(ev, handler) { if (ev === "result") cb = handler; },
                   off(ev) { if (ev === "result") entry.offCalled = true; },
+                  cancel() { entry.cancelCalled = true; },
                   start() {
                     if (rt.authStartThrow) throw new Error("mock_start_throw");
-                    if (rt.authDefer) {
+                    if (rt.authNeverResolve || rt.authDefer) {
                       rt.pendingAuthResolver = () => {
                         if (cb && typeof cb.onResult === "function") cb.onResult({ result: rt.authResultCode });
                       };
@@ -488,7 +504,34 @@ registerHooks({
             function validScopeText(txt) {
               if (!txt || txt.length > 2048) return false;
               const lines = txt.split(/\\r?\\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
-              return lines.length > 0 && lines.every((l) => /^[A-Za-z][A-Za-z0-9._-]{2,120}$/.test(l) && l.includes("."));
+              let hasPos = false;
+              for (const l of lines) {
+                if (l.startsWith("deny_bundle:")) {
+                  const v = l.slice(12);
+                  if (!/^[A-Za-z][A-Za-z0-9._-]{2,120}$/.test(v) || !v.includes(".")) return false;
+                } else if (l.startsWith("deny_uid:")) {
+                  if (!/^\\d+$/.test(l.slice(9))) return false;
+                } else if (l.startsWith("bundle:")) {
+                  const v = l.slice(7);
+                  if (v !== "*" && (!/^[A-Za-z][A-Za-z0-9._-]{2,120}$/.test(v) || !v.includes("."))) return false;
+                  hasPos = true;
+                } else if (l.startsWith("uid:")) {
+                  if (!/^\\d+$/.test(l.slice(4))) return false;
+                  hasPos = true;
+                } else if (l.startsWith("cert_sha256:")) {
+                  if (!/^[0-9a-fA-F]{64}$/.test(l.slice(12))) return false;
+                  hasPos = true;
+                } else if (l.includes(":")) {
+                  return false;
+                } else if (l === "*") {
+                  hasPos = true;
+                } else if (/^[A-Za-z][A-Za-z0-9._-]{2,120}$/.test(l) && l.includes(".")) {
+                  hasPos = true;
+                } else {
+                  return false;
+                }
+              }
+              return hasPos;
             }
             export default {
               get bridgeVersion() {
@@ -521,9 +564,80 @@ registerHooks({
                 rt.napiCalls.push({ fn: "setModuleEnabled", args: [moduleId, enabled] });
                 return rt.napiRc;
               },
+              getModuleScope(moduleId) {
+                rt.napiCalls.push({ fn: "getModuleScope", args: [moduleId] });
+                if (rt.persistedScopeErrorCode !== 0) {
+                  return JSON.stringify({
+                    ok: false,
+                    exists: false,
+                    error_code: rt.persistedScopeErrorCode,
+                    scope_text: ""
+                  });
+                }
+                if (rt.persistedScopeText === null) {
+                  return JSON.stringify({ ok: true, exists: false, error_code: 0, scope_text: "" });
+                }
+                return JSON.stringify({
+                  ok: true,
+                  exists: true,
+                  error_code: 0,
+                  scope_text: rt.persistedScopeText
+                });
+              },
+              mergeModuleScope(moduleId, enableBundles, disableBundles) {
+                rt.napiCalls.push({ fn: "mergeModuleScope", args: [moduleId, enableBundles, disableBundles] });
+                if (rt.persistedScopeErrorCode !== 0) return rt.persistedScopeErrorCode;
+                if (rt.napiRc !== 0) return rt.napiRc;
+                const hardEx = new Set(["init", "samgr", "accesstoken_service", "storage_daemon", "foundation", "ueventd", "param_watcher"]);
+                const parseList = (txt, rejectHard) => {
+                  const out = [];
+                  for (const raw of String(txt || "").split(/\\r?\\n/)) {
+                    const s = raw.trim();
+                    if (!s) continue;
+                    if (!/^[A-Za-z][A-Za-z0-9._-]{2,120}$/.test(s) || !s.includes(".")) return null;
+                    if (rejectHard && hardEx.has(s)) return null;
+                    out.push(s);
+                  }
+                  return out;
+                };
+                const enList = parseList(enableBundles, true);
+                const disList = parseList(disableBundles, false);
+                if (enList === null || disList === null) return -22;
+                const disSet = new Set(disList);
+                const seenSet = new Set();
+                const outLines = [];
+                if (rt.persistedScopeText !== null) {
+                  for (const raw of String(rt.persistedScopeText).split(/\\r?\\n/)) {
+                    const s = raw.trim();
+                    if (!s) continue;
+                    let bn = null;
+                    if (!s.startsWith("#")) {
+                      if (s.startsWith("bundle:") && s !== "bundle:*") bn = s.slice(7).trim();
+                      else if (!s.includes(":") && s !== "*") bn = s;
+                    }
+                    if (bn !== null) {
+                      if (hardEx.has(bn) || disSet.has(bn)) continue;
+                      outLines.push(s);
+                      seenSet.add(bn);
+                    } else {
+                      outLines.push(s);
+                    }
+                  }
+                }
+                for (const b of enList) {
+                  if (disSet.has(b) || seenSet.has(b)) continue;
+                  outLines.push(b);
+                  seenSet.add(b);
+                }
+                const merged = outLines.length > 0 ? (outLines.join("\\n") + "\\n") : "";
+                if (!validScopeText(merged)) return -22;
+                rt.persistedScopeText = merged;
+                return 0;
+              },
               setModuleScope(moduleId, scopeText) {
                 rt.napiCalls.push({ fn: "setModuleScope", args: [moduleId, scopeText] });
                 if (!validScopeText(scopeText)) return -22;
+                if (rt.napiRc === 0) rt.persistedScopeText = scopeText;
                 return rt.napiRc;
               },
               verifyHap(hapPath, rootCaPath, requireRootCa, nowEpoch) {
@@ -551,7 +665,7 @@ const bioMod = await import(pathToFileURL(path.join(ETS_ROOT, "security/Biometri
 const entryMod = await import(pathToFileURL(path.join(ETS_ROOT, "entryability/EntryAbility.ets")).href);
 const indexMod = await import(pathToFileURL(path.join(ETS_ROOT, "pages/Index.ets")).href);
 
-const { BiometricGate } = bioMod;
+const { BiometricGate, AuthCancelToken } = bioMod;
 const EntryAbility = entryMod.default;
 const { Index } = indexMod;
 
@@ -767,16 +881,18 @@ await runCase("TEST_4_INDEX_HDC_GATE_PROFILES_MODULES_SCOPE_AND_ERROR_PRESERVATI
   mockRt.napiCalls.length = 0;
   page.toggleScopeEntry(0); // disable com.uniohos.demo.target -> 0 enabled
   page.syncArkPosedScope();
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
   assert.ok(page.__statusText.get().includes("non-system bundle"));
   page.toggleScopeEntry(0); // re-enable com.uniohos.demo.target
 
-  // ArkPosed scope sync calls setModuleScope and excludes hard-excluded core services
+  // ArkPosed scope sync calls locked mergeModuleScope (never full-overwrite setModuleScope) and excludes core services
   page.scopeData.push({ bundleName: "samgr", enabled: true });
   page.__scopeEnabledObs.push(new globalThis.ObservedPropertySimplePU(true, page, "sTest"));
   page.syncArkPosedScope();
-  const scopeCall = mockRt.napiCalls.find((c) => c.fn === "setModuleScope");
-  assert.ok(scopeCall);
+  const scopeCall = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
+  assert.ok(scopeCall, "syncArkPosedScope must call locked mergeModuleScope");
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0, "UI must not full-overwrite via setModuleScope");
   assert.equal(scopeCall.args[0], "arkposed_core");
   assert.ok(scopeCall.args[1].includes("com.uniohos.demo.target"));
   assert.ok(!scopeCall.args[1].includes("samgr"), "Hard-excluded system service must never enter scope");
@@ -843,12 +959,20 @@ await runCase("TEST_5_BOX_MODEL_LAYOUT_360VP_NARROW_LANDSCAPE_AND_ELDERCARE_175X
 });
 
 await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async () => {
-  // 1. Live native bridge loaded (bridgeVersion="3.0.0") but kernel policy offline ("{}")
+  // 1. Live native bridge loaded (bridgeVersion="3.0.0") but kernel policy offline (error JSON / "{}")
   mockRt.staleBridge = false;
-  mockRt.statusOverrideRaw = "{}";
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -13,
+    error_stage: "open_ctl",
+  });
   const pageOff = new Index(undefined, {});
   pageOff.aboutToAppear();
-  assert.equal(pageOff.__statusText.get(), "Kernel policy node offline or unauthorized");
+  assert.equal(pageOff.__queryErrorText.get(), "Kernel policy node offline or unauthorized");
+  assert.equal(pageOff.__statusText.get(), "Ready", "Query error must not pollute user action feedback");
+  assert.equal(pageOff.__statusState.get(), "error");
+  assert.equal(pageOff.__statusErrorCode.get(), -13);
   assert.equal(pageOff.__bridgeVer.get(), "3.0.0");
   assert.equal(pageOff.__kmodFlags.get(), 0, "offline kernel must not display synthetic kmod_flags 0xf");
   resetRenderLog();
@@ -859,7 +983,11 @@ await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async
     if (n.kind === "Text") textsOff.push(n.text);
     for (const c of (n.children || [])) collect(c);
   })(renderLog.roots[0]);
-  assert.ok(textsOff.some((t) => t.includes("Flags: 0x0 | Bridge: v3.0.0")), `unexpected textsOff: ${textsOff.join(" ; ")}`);
+  assert.ok(textsOff.some((t) => t === "Kernel policy node offline or unauthorized"), `missing query error banner: ${textsOff.join(" ; ")}`);
+  assert.ok(textsOff.some((t) => t.includes("Telemetry: UNAVAILABLE")), `missing unavailable banner: ${textsOff.join(" ; ")}`);
+  assert.ok(textsOff.some((t) => t.includes("Flags: N/A | Bridge: v3.0.0 [UNAVAILABLE]")), `unexpected textsOff: ${textsOff.join(" ; ")}`);
+  assert.ok(textsOff.some((t) => t.includes("Profiles: N/A | Mounts: N/A")), `offline failure silently rendered zeros: ${textsOff.join(" ; ")}`);
+  assert.ok(textsOff.some((t) => t.includes("HDC Direct Root: UNAVAILABLE")), `offline HDC silently rendered OFF: ${textsOff.join(" ; ")}`);
   pageOff.aboutToBeDeleted();
 
   // 2. Stale/mismatched module (e.g. zlib without getStatusJson/bridgeVersion) -> truthful offline version
@@ -867,7 +995,9 @@ await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async
   mockRt.statusOverrideRaw = null;
   const pageStale = new Index(undefined, {});
   pageStale.aboutToAppear();
-  assert.equal(pageStale.__statusText.get(), "Native bridge unavailable");
+  assert.equal(pageStale.__queryErrorText.get(), "Native bridge unavailable");
+  assert.equal(pageStale.__statusText.get(), "Ready");
+  assert.equal(pageStale.__statusState.get(), "error");
   assert.equal(pageStale.__bridgeVer.get(), "unavailable");
   resetRenderLog();
   pageStale.initialRender();
@@ -877,6 +1007,7 @@ await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async
     if (n.kind === "Text") textsStale.push(n.text);
     for (const c of (n.children || [])) collect(c);
   })(renderLog.roots[0]);
+  assert.ok(textsStale.some((t) => t === "Native bridge unavailable"));
   assert.ok(textsStale.some((t) => t.includes("Bridge: offline")), `stale bridge lied about version: ${textsStale.join(" ; ")}`);
   assert.ok(!textsStale.some((t) => t.includes("Bridge: v3.0.0")));
   pageStale.aboutToBeDeleted();
@@ -886,7 +1017,8 @@ await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async
   mockRt.partialBridgeVer = "9.9.9";
   const pagePartial = new Index(undefined, {});
   pagePartial.aboutToAppear();
-  assert.equal(pagePartial.__statusText.get(), "Native bridge unavailable");
+  assert.equal(pagePartial.__queryErrorText.get(), "Native bridge unavailable");
+  assert.equal(pagePartial.__statusText.get(), "Ready");
   assert.equal(pagePartial.__bridgeVer.get(), "unavailable");
   resetRenderLog();
   pagePartial.initialRender();
@@ -900,6 +1032,472 @@ await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async
   assert.ok(!textsPartial.some((t) => t.includes("9.9.9")));
   pagePartial.aboutToBeDeleted();
   mockRt.partialBridgeVer = null;
+});
+
+function collectAllRenderedTexts(root) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.kind === "Text") out.push(n.text);
+    for (const c of (n.children || [])) walk(c);
+  })(root);
+  return out;
+}
+
+await runCase("TEST_7_P1_15_STATUS_ERROR_STALE_CACHE_AND_PARTIAL_MOUNT_FAILURE", async () => {
+  // 1. Initial load succeeds -> LIVE state with genuine values
+  mockRt.napiState = {
+    ok: true,
+    status: "ok",
+    error_code: 0,
+    mounts_available: true,
+    abi_version: 2,
+    kmod_flags: 15,
+    active_profiles: 2,
+    active_mounts: 3,
+    hdc_mode: "ttl",
+    hdc_remaining_ms: 45000,
+    safe_mode: 0,
+    audit_count: 7,
+  };
+  const page = new Index(undefined, {});
+  page.aboutToAppear();
+  assert.equal(page.__statusState.get(), "ok");
+  assert.equal(page.__mountsAvailable.get(), true);
+  assert.equal(page.__queryErrorText.get(), "");
+  // Record an independent user action feedback and verify query failures/recoveries never clobber it
+  page.toggleModule(0, false);
+  const expectedActionMsg = "Module unisu_font_pack: disabled (reboot to apply)";
+  assert.equal(page.__statusText.get(), expectedActionMsg);
+  resetRenderLog();
+  page.initialRender();
+  let texts = collectAllRenderedTexts(renderLog.roots[0]);
+  assert.ok(texts.some((t) => t === "Telemetry: LIVE"));
+  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: 3")));
+  assert.ok(texts.some((t) => t === expectedActionMsg));
+  assert.ok(!texts.some((t) => t.includes("[STALE]")));
+
+  // 2. Subsequent query fails at GET_MOUNT_AT -> transitions to STALE CACHE, never fabricates Mounts: 0
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -5,
+    error_stage: "get_mount_at",
+    abi_version: 2,
+    kmod_flags: 15,
+    active_profiles: 2,
+    active_mounts: null,
+    mounts_available: false,
+    hdc_mode: "ttl",
+    hdc_remaining_ms: 45000,
+    safe_mode: 0,
+    audit_count: 7,
+  });
+  page.refreshStatus();
+  assert.equal(page.__statusState.get(), "stale");
+  assert.equal(page.__statusErrorCode.get(), -5);
+  assert.equal(page.__statusErrorDetail.get(), "get_mount_at");
+  assert.equal(page.__mountsAvailable.get(), false);
+  assert.ok(page.__queryErrorText.get().includes("stale snapshot"));
+  assert.equal(page.__statusText.get(), expectedActionMsg, "Query error must not overwrite user action feedback");
+  resetRenderLog();
+  page.initialRender();
+  texts = collectAllRenderedTexts(renderLog.roots[0]);
+  assert.ok(texts.some((t) => t.includes("Telemetry: STALE CACHE (err -5, get_mount_at)")), `got: ${texts.join(" ; ")}`);
+  assert.ok(texts.some((t) => t.includes("Status query failed (get_mount_at, err -5); showing stale snapshot")));
+  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: N/A") && t.includes("[STALE]")), `got: ${texts.join(" ; ")}`);
+  assert.ok(texts.some((t) => t.includes("HDC Direct Root: TTL") && t.includes("[STALE]")));
+  assert.ok(texts.some((t) => t === expectedActionMsg));
+
+  // 3. Recovery (stale -> ok) with genuine 0 mounts -> returns to LIVE, clears stale error text completely
+  mockRt.statusOverrideRaw = null;
+  mockRt.napiState.active_mounts = 0;
+  page.refreshStatus();
+  assert.equal(page.__statusState.get(), "ok");
+  assert.equal(page.__mountsAvailable.get(), true);
+  assert.equal(page.__queryErrorText.get(), "", "Recovered LIVE status must clear stale query error text");
+  assert.equal(page.__statusText.get(), expectedActionMsg, "Recovery must preserve independent user action feedback");
+  resetRenderLog();
+  page.initialRender();
+  texts = collectAllRenderedTexts(renderLog.roots[0]);
+  assert.ok(texts.some((t) => t === "Telemetry: LIVE"));
+  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: 0") && !t.includes("[STALE]")));
+  assert.ok(texts.some((t) => t === expectedActionMsg));
+  assert.ok(!texts.some((t) => t.includes("stale snapshot")), `Stale error text lingered alongside LIVE: ${texts.join(" ; ")}`);
+  assert.ok(!texts.some((t) => t.includes("Status query failed")), `Query failure lingered alongside LIVE: ${texts.join(" ; ")}`);
+  assert.ok(!texts.some((t) => t.includes("offline") || t.includes("UNAVAILABLE") || t.includes("[STALE]")));
+  page.aboutToBeDeleted();
+
+  // 4. Recovery (error -> ok): start offline/error, verify UNAVAILABLE + offline notice, then recover cleanly
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -13,
+    error_stage: "open_ctl",
+  });
+  const pageRec = new Index(undefined, {});
+  pageRec.aboutToAppear();
+  assert.equal(pageRec.__statusState.get(), "error");
+  assert.equal(pageRec.__queryErrorText.get(), "Kernel policy node offline or unauthorized");
+  assert.equal(pageRec.__statusText.get(), "Ready");
+  pageRec.toggleModule(1, false);
+  const recActionMsg = "Module arkposed_core: disabled (reboot to apply)";
+  assert.equal(pageRec.__statusText.get(), recActionMsg);
+  resetRenderLog();
+  pageRec.initialRender();
+  texts = collectAllRenderedTexts(renderLog.roots[0]);
+  assert.ok(texts.some((t) => t.includes("Telemetry: UNAVAILABLE")));
+  assert.ok(texts.some((t) => t === "Kernel policy node offline or unauthorized"));
+  assert.ok(texts.some((t) => t === recActionMsg));
+
+  mockRt.statusOverrideRaw = null;
+  mockRt.napiState.active_mounts = 4;
+  pageRec.refreshStatus();
+  assert.equal(pageRec.__statusState.get(), "ok");
+  assert.equal(pageRec.__queryErrorText.get(), "", "error -> ok recovery must clear offline query error text");
+  assert.equal(pageRec.__statusText.get(), recActionMsg);
+  resetRenderLog();
+  pageRec.initialRender();
+  texts = collectAllRenderedTexts(renderLog.roots[0]);
+  assert.ok(texts.some((t) => t === "Telemetry: LIVE"));
+  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: 4") && !t.includes("[STALE]")));
+  assert.ok(texts.some((t) => t === recActionMsg));
+  assert.ok(!texts.some((t) => t.includes("Kernel policy node offline")), `Offline error lingered with LIVE: ${texts.join(" ; ")}`);
+  assert.ok(!texts.some((t) => t.includes("UNAVAILABLE") || t.includes("offline") || t.includes("stale snapshot")));
+  pageRec.aboutToBeDeleted();
+});
+
+await runCase("TEST_8_P1_16_SCOPE_LOAD_AND_DIFFERENTIAL_MERGE_PRESERVES_EXTRA_RULES", async () => {
+  // Pre-seed persisted spawnisk/scope.conf with rich extra entries NOT present in UI static sample list
+  mockRt.persistedScopeText = [
+    "# custom user scope",
+    "bundle:com.vendor.extra",
+    "uid:20020999",
+    "deny_bundle:com.vendor.bank",
+    "com.custom.keep.app",
+    "",
+  ].join("\n");
+
+  const page = new Index(undefined, {});
+  page.aboutToAppear();
+
+  // Sample entry com.uniohos.demo.target is NOT in persisted file, so UI MUST sync it to false
+  assert.equal(page.__scopeEnabledObs[0].get(), false);
+  assert.equal(page.__scopeEnabledObs[1].get(), false);
+  assert.equal(page.__extraScopeCount.get(), 4, "4 external persisted rules must be tracked");
+
+  // User edits ONLY 1 entry (enables com.example.cleanapp) and saves via locked mergeModuleScope
+  mockRt.napiCalls.length = 0;
+  page.toggleScopeEntry(1);
+  assert.equal(page.__scopeEnabledObs[1].get(), true);
+  page.syncArkPosedScope();
+
+  const save1 = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
+  assert.ok(save1, "mergeModuleScope must be invoked");
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0, "Must never call full-overwrite setModuleScope");
+  assert.equal(save1.args[0], "arkposed_core");
+  assert.equal(save1.args[1], "com.example.cleanapp\n");
+  assert.equal(save1.args[2], "");
+  const written1 = mockRt.persistedScopeText;
+  assert.ok(written1.includes("# custom user scope\n"), "Comment rule lost");
+  assert.ok(written1.includes("bundle:com.vendor.extra\n"), "Extra bundle: rule lost");
+  assert.ok(written1.includes("uid:20020999\n"), "Extra uid: rule lost");
+  assert.ok(written1.includes("deny_bundle:com.vendor.bank\n"), "Extra deny_bundle: rule lost");
+  assert.ok(written1.includes("com.custom.keep.app\n"), "Extra bare bundle lost");
+  assert.ok(written1.includes("com.example.cleanapp\n"), "Edited bundle not added");
+  assert.ok(!written1.includes("com.uniohos.demo.target"), "Unedited static sample bundle leaked into config");
+
+  // User disables com.example.cleanapp again -> all extra rules MUST remain 100% intact
+  mockRt.napiCalls.length = 0;
+  page.toggleScopeEntry(1);
+  page.syncArkPosedScope();
+  const save2 = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
+  assert.ok(save2);
+  assert.equal(save2.args[1], "");
+  assert.equal(save2.args[2], "com.example.cleanapp\n");
+  const written2 = mockRt.persistedScopeText;
+  assert.ok(written2.includes("bundle:com.vendor.extra\n"));
+  assert.ok(written2.includes("uid:20020999\n"));
+  assert.ok(written2.includes("deny_bundle:com.vendor.bank\n"));
+  assert.ok(written2.includes("com.custom.keep.app\n"));
+  assert.ok(!written2.includes("com.example.cleanapp"));
+
+  // Concurrent Client A & Client B interleaved UI updates MUST preserve BOTH clients' edits
+  const pageA = new Index(undefined, {});
+  const pageB = new Index(undefined, {});
+  pageA.aboutToAppear();
+  pageB.aboutToAppear();
+  mockRt.napiCalls.length = 0;
+  pageA.toggleScopeEntry(0); // Client A enables com.uniohos.demo.target
+  pageB.toggleScopeEntry(1); // Client B enables com.example.cleanapp
+  pageA.syncArkPosedScope();
+  pageB.syncArkPosedScope(); // Client B saves WITHOUT reloading first -> locked native merge preserves A's edit!
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 2);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
+  const mergedConc = mockRt.persistedScopeText;
+  assert.ok(mergedConc.includes("# custom user scope\n"));
+  assert.ok(mergedConc.includes("bundle:com.vendor.extra\n"));
+  assert.ok(mergedConc.includes("uid:20020999\n"));
+  assert.ok(mergedConc.includes("deny_bundle:com.vendor.bank\n"));
+  assert.ok(mergedConc.includes("com.custom.keep.app\n"));
+  assert.ok(mergedConc.includes("com.uniohos.demo.target\n"), "Client A edit was clobbered by Client B");
+  assert.ok(mergedConc.includes("com.example.cleanapp\n"), "Client B edit missing");
+  // Client B refreshed from persisted state after merge -> now sees Client A's edit too
+  assert.equal(pageB.__scopeEnabledObs[0].get(), true);
+  assert.equal(pageB.__scopeEnabledObs[1].get(), true);
+  pageA.aboutToBeDeleted();
+  pageB.aboutToBeDeleted();
+
+  // Fail-closed: if native merge fails reading persisted scope (-13), file stays untouched and UI surfaces error
+  const beforeFail = mockRt.persistedScopeText;
+  mockRt.napiCalls.length = 0;
+  mockRt.persistedScopeErrorCode = -13;
+  page.toggleScopeEntry(0);
+  page.syncArkPosedScope();
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
+  assert.equal(mockRt.persistedScopeText, beforeFail);
+  assert.ok(page.__statusText.get().includes("ArkPosed scope error: -13"));
+
+  page.aboutToBeDeleted();
+});
+
+await runCase("TEST_9_P1_17_BIOMETRIC_TIMEOUT_DISAPPEAR_CLEANUP_AND_REENTRANCY", async () => {
+  // 1. Direct BiometricGate bounded timeout cleans timer, cancels native auth, detaches listener
+  mockRt.authNeverResolve = true;
+  let observedStatus = "";
+  const t0 = Date.now();
+  const timedOutOk = await BiometricGate.authenticateForPrivilegedAction("Timeout Check", {
+    timeoutMs: 35,
+    onStatus: (st) => { observedStatus = st; },
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(timedOutOk, false);
+  assert.equal(observedStatus, "timeout");
+  assert.ok(elapsed >= 20 && elapsed < 2000, `Unexpected timeout duration: ${elapsed}ms`);
+  assert.equal(mockRt.authRequests.length, 1);
+  assert.equal(mockRt.authRequests[0].cancelCalled, true, "Timeout must cancel native userAuth instance");
+  assert.equal(mockRt.authRequests[0].offCalled, true, "Timeout must detach result listener");
+  // Late callback after timeout MUST be safely ignored
+  mockRt.authResultCode = 12500000;
+  if (mockRt.pendingAuthResolver) mockRt.pendingAuthResolver();
+
+  // 2. Pre-canceled AuthCancelToken short-circuits without creating userAuth instance
+  mockRt.authRequests.length = 0;
+  const preTok = new AuthCancelToken();
+  preTok.cancel();
+  let preStatus = "";
+  assert.equal(
+    await BiometricGate.authenticateForPrivilegedAction("Pre-canceled", {
+      cancelToken: preTok,
+      onStatus: (st) => { preStatus = st; },
+    }),
+    false
+  );
+  assert.equal(preStatus, "disposed");
+  assert.equal(mockRt.authRequests.length, 0);
+
+  // 3. Index timeout converges __authBusy back to false and prevents stuck UI
+  const page = new Index(undefined, {});
+  page.aboutToAppear();
+  page.setAuthTimeoutMs(35);
+  mockRt.napiCalls.length = 0;
+  mockRt.authNeverResolve = true;
+  await page.switchHdcMode(3, 0, "PERMANENT");
+  assert.equal(page.__authBusy.get(), false, "__authBusy must reset after timeout");
+  assert.equal(page.__statusText.get(), "Biometric ATL3 check timed out");
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 0);
+
+  // 4. Reentrancy guard: duplicate triggers during in-flight auth only issue 1 userAuth & 1 IPC
+  mockRt.authNeverResolve = false;
+  mockRt.authDefer = true;
+  mockRt.authResultCode = 12500000;
+  mockRt.authRequests.length = 0;
+  mockRt.napiCalls.length = 0;
+  page.setAuthTimeoutMs(5000);
+  const p1 = page.switchHdcMode(2, 0, "BOOT");
+  const p2 = page.switchHdcMode(3, 0, "PERMANENT");
+  const p3 = page.applyProfile(0);
+  assert.equal(mockRt.authRequests.length, 1, "Concurrent duplicate triggers must not spawn multiple prompts");
+  assert.equal(page.__authBusy.get(), true);
+  mockRt.pendingAuthResolver();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(page.__authBusy.get(), false);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 1);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "upsertProfile").length, 0);
+
+  // 5. aboutToDisappear() during in-flight auth cancels auth, detaches listeners, & ignores late SUCCESS
+  mockRt.authDefer = true;
+  mockRt.authRequests.length = 0;
+  mockRt.napiCalls.length = 0;
+  const statusBeforeDisappear = page.__statusText.get();
+  const pDisappear = page.switchHdcMode(3, 0, "PERMANENT");
+  assert.equal(mockRt.authRequests.length, 1);
+  assert.equal(page.__authBusy.get(), true);
+  const lateResolve1 = mockRt.pendingAuthResolver;
+
+  page.aboutToDisappear();
+  assert.equal(mockRt.authRequests[0].cancelCalled, true, "aboutToDisappear must cancel active auth");
+  assert.equal(mockRt.authRequests[0].offCalled, true, "aboutToDisappear must detach auth listener");
+  assert.equal(page.__authBusy.get(), false, "aboutToDisappear must clear __authBusy");
+
+  // SafeArea / DarkMode broadcasts after disappear must not mutate disappeared page
+  const topBefore = page.__safeTopVp.get();
+  safeBus.updateSafeArea(99, 99, 0, 0);
+  assert.equal(page.__safeTopVp.get(), topBefore);
+
+  // Late SUCCESS callback after disappear MUST NOT invoke setHdcMode or mutate status
+  mockRt.authResultCode = 12500000;
+  if (lateResolve1) lateResolve1();
+  await pDisappear;
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 0);
+  assert.equal(page.__statusText.get(), statusBeforeDisappear);
+
+  // 6. Re-appear works cleanly, then aboutToBeDeleted() blocks ALL post-destruction state mutations
+  page.aboutToAppear();
+  mockRt.authRequests.length = 0;
+  mockRt.napiCalls.length = 0;
+  const pDel = page.applyProfile(0);
+  assert.equal(mockRt.authRequests.length, 1);
+  const lateResolve2 = mockRt.pendingAuthResolver;
+  page.aboutToBeDeleted();
+
+  let postDeleteMutations = 0;
+  for (const obs of page.obsList) {
+    obs.set = () => { postDeleteMutations += 1; };
+  }
+  if (lateResolve2) lateResolve2();
+  await pDel;
+  assert.equal(mockRt.authRequests[0].cancelCalled, true);
+  assert.equal(mockRt.authRequests[0].offCalled, true);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "upsertProfile").length, 0);
+  assert.equal(postDeleteMutations, 0, "Destroyed page received state mutation from dangling auth Promise");
+});
+
+await runCase("TEST_10_P1_16_FIRST_LOAD_FAILURE_RECOVERY_NO_DEFAULT_CLOBBER", async () => {
+  // Initial scope read fails (-13 EACCES) -> page enters explicit 'load_failed' state
+  mockRt.persistedScopeText = null;
+  mockRt.persistedScopeErrorCode = -13;
+
+  const pageB = new Index(undefined, {});
+  pageB.aboutToAppear();
+  assert.equal(pageB.__scopeLoadState.get(), "load_failed", "Failed initial load must enter load_failed state");
+  assert.ok(
+    pageB.__scopeLoadErrorText.get().includes("load failed") &&
+    pageB.__scopeLoadErrorText.get().includes("-13"),
+    `Missing explicit scope load error banner: ${pageB.__scopeLoadErrorText.get()}`
+  );
+
+  // Render ArkPosed tab and verify load failure error is visible on page
+  pageB.__currentTab.set(3);
+  resetRenderLog();
+  pageB.initialRender();
+  const failTexts = collectAllRenderedTexts(renderLog.roots[0]);
+  assert.ok(failTexts.some((t) => t.includes("ArkPosed scope load failed (err -13)")));
+
+  // Direct save while load_failed MUST be rejected without invoking mergeModuleScope/setModuleScope
+  mockRt.napiCalls.length = 0;
+  pageB.syncArkPosedScope();
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
+  assert.equal(mockRt.persistedScopeText, null, "Unedited default com.uniohos.demo.target must never be written on load_failed");
+  assert.ok(pageB.__statusText.get().includes("reload before saving"));
+
+  // Even after user edits another bundle while load_failed, save MUST stay blocked until reload succeeds
+  pageB.toggleScopeEntry(1); // enable com.example.cleanapp
+  mockRt.napiCalls.length = 0;
+  pageB.syncArkPosedScope();
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
+  assert.equal(mockRt.persistedScopeText, null);
+
+  // Concurrent client creates spawnisk/scope.conf WITHOUT com.uniohos.demo.target, and I/O recovers
+  mockRt.persistedScopeErrorCode = 0;
+  mockRt.persistedScopeText = [
+    "# peer client config",
+    "uid:20020777",
+    "bundle:com.peer.trusted.app",
+    "",
+  ].join("\n");
+
+  // Page B reloads to recover -> transitions to 'loaded', clears load error, syncs unedited default to false,
+  // while preserving user's explicit edit on com.example.cleanapp
+  assert.equal(pageB.loadArkPosedScope(), true);
+  assert.equal(pageB.__scopeLoadState.get(), "loaded");
+  assert.equal(pageB.__scopeLoadErrorText.get(), "");
+  assert.equal(pageB.__scopeEnabledObs[0].get(), false, "Unedited default entry must reflect disk absence");
+  assert.equal(pageB.__scopeEnabledObs[1].get(), true, "Explicit user edit must be preserved across reload recovery");
+
+  // Saving after reload submits ONLY the explicit user edit (com.example.cleanapp)
+  mockRt.napiCalls.length = 0;
+  pageB.syncArkPosedScope();
+  const mergeCall = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
+  assert.ok(mergeCall, "Recovered save must use locked mergeModuleScope");
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
+  assert.equal(mergeCall.args[1], "com.example.cleanapp\n");
+  assert.equal(mergeCall.args[2], "");
+
+  // Disk preserves concurrent client's config + Page B's edit, and NEVER writes com.uniohos.demo.target
+  const finalDisk = mockRt.persistedScopeText;
+  assert.ok(finalDisk.includes("# peer client config\n"));
+  assert.ok(finalDisk.includes("uid:20020777\n"));
+  assert.ok(finalDisk.includes("bundle:com.peer.trusted.app\n"));
+  assert.ok(finalDisk.includes("com.example.cleanapp\n"));
+  assert.ok(!finalDisk.includes("com.uniohos.demo.target"), "Unedited default leaked after load failure recovery");
+
+  pageB.aboutToBeDeleted();
+});
+
+await runCase("TEST_11_P1_16_ABSENT_CONCURRENT_CREATION_NO_DEFAULT_WRITEBACK", async () => {
+  // Page B loads when spawnisk/scope.conf is confirmed absent (-ENOENT -> ok:true, exists:false)
+  mockRt.persistedScopeText = null;
+  mockRt.persistedScopeErrorCode = 0;
+
+  const pageB = new Index(undefined, {});
+  pageB.aboutToAppear();
+  assert.equal(pageB.__scopeLoadState.get(), "absent", "Confirmed ENOENT must enter explicit absent state");
+  assert.equal(pageB.__scopeLoadErrorText.get(), "");
+
+  // Saving with zero user edits in absent state must NOT write unedited default com.uniohos.demo.target
+  mockRt.napiCalls.length = 0;
+  pageB.syncArkPosedScope();
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
+  assert.equal(mockRt.persistedScopeText, null);
+
+  // Concurrent client now creates spawnisk/scope.conf EXCLUDING com.uniohos.demo.target
+  mockRt.persistedScopeText = [
+    "# created concurrently by client A",
+    "deny_bundle:com.vendor.bank",
+    "com.peer.concurrent.app",
+    "",
+  ].join("\n");
+
+  // Page B edits ONLY com.example.cleanapp (never touching com.uniohos.demo.target) and saves
+  mockRt.napiCalls.length = 0;
+  pageB.toggleScopeEntry(1);
+  pageB.syncArkPosedScope();
+  const mergeCall = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
+  assert.ok(mergeCall, "Absent-state save must invoke locked mergeModuleScope");
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
+  assert.equal(mergeCall.args[0], "arkposed_core");
+  assert.equal(mergeCall.args[1], "com.example.cleanapp\n", "Only user-edited bundle may be enabled");
+  assert.equal(mergeCall.args[2], "");
+
+  // Native merge preserves concurrent client's config + Page B's edit and NEVER re-injects com.uniohos.demo.target
+  const finalDisk = mockRt.persistedScopeText;
+  assert.ok(finalDisk.includes("# created concurrently by client A\n"));
+  assert.ok(finalDisk.includes("deny_bundle:com.vendor.bank\n"));
+  assert.ok(finalDisk.includes("com.peer.concurrent.app\n"));
+  assert.ok(finalDisk.includes("com.example.cleanapp\n"));
+  assert.ok(
+    !finalDisk.includes("com.uniohos.demo.target"),
+    `Unedited default com.uniohos.demo.target was written back over concurrent creation:\n${finalDisk}`
+  );
+  // After reload, Page B transitions to 'loaded' and accurately reflects disk state
+  assert.equal(pageB.__scopeLoadState.get(), "loaded");
+  assert.equal(pageB.__scopeEnabledObs[0].get(), false);
+  assert.equal(pageB.__scopeEnabledObs[1].get(), true);
+
+  pageB.aboutToBeDeleted();
 });
 
 console.log(`UNISU_MANAGER_ARKTS_UI_TESTS_PASS=${passed}`);
