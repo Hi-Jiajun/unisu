@@ -68,6 +68,47 @@ int unisu_stage_is_mounted(const char *mountpoint,
                            size_t dev_cap,
                            bool *out_is_ro_erofs);
 
+enum unisu_stage_rollback_state {
+    UNISU_STAGE_RB_NONE = 0,
+    UNISU_STAGE_RB_CLEANED = 1,
+    UNISU_STAGE_RB_INDETERMINATE = 2,
+    UNISU_STAGE_RB_RESIDUAL = 3,
+};
+
+enum unisu_stage_failure_reason {
+    UNISU_STAGE_FAIL_NONE = 0,
+    UNISU_STAGE_FAIL_PRECHECK = 1,
+    UNISU_STAGE_FAIL_MOUNTINFO_READ = 2,
+    UNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED = 3,
+    UNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP = 4,
+    UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT = 5,
+    UNISU_STAGE_FAIL_NON_RO_EROFS = 6,
+    UNISU_STAGE_FAIL_CTL_REGISTER = 7,
+};
+
+struct unisu_stage_mount_status {
+    int primary_rc;
+    int rollback_rc;
+    enum unisu_stage_rollback_state rollback_state;
+    enum unisu_stage_failure_reason fail_reason;
+    int observed_mount_count;
+    bool mount_attempted;
+    bool rollback_umount_attempted;
+    bool foreign_top_mount;
+    char expected_dev[64];
+    char observed_top_dev[128];
+};
+
+const char *unisu_stage_rollback_state_name(enum unisu_stage_rollback_state state);
+
+int unisu_stage_erofs_mount_ex(const char *img_path,
+                               const char *manifest_path,
+                               const char *hmac_key_path,
+                               const char *mountpoint,
+                               const char *ctl_path,
+                               bool require_strict_ro_mode,
+                               struct unisu_stage_mount_status *out_status);
+
 int unisu_stage_erofs_mount(const char *img_path,
                             const char *manifest_path,
                             const char *hmac_key_path,
@@ -80,6 +121,19 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
                                  bool allow_detach_fallback);
 
 int unisu_stage_erofs_umount(const char *mountpoint, bool allow_detach_fallback);
+
+struct unisu_stage_test_ops {
+    int (*flock_fn)(int fd, int op);
+    int (*setup_loop_fn)(int img_fd, uint64_t image_size, char out_loop_dev[64], int *out_loop_fd);
+    int (*mount_fn)(const char *src, const char *target, const char *fstype,
+                    unsigned long flags, const void *data);
+    int (*umount2_fn)(const char *target, int flags);
+    int (*count_mounts_fn)(const char *mountpoint, char *out_dev, size_t dev_cap,
+                           bool *out_is_ro_erofs);
+    int (*ctl_reg_fn)(const char *ctl_path, const char *mountpoint, bool add);
+};
+
+void unisu_stage_test_set_ops(const struct unisu_stage_test_ops *ops);
 
 #ifdef __cplusplus
 }

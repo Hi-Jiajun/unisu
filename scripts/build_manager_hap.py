@@ -110,7 +110,8 @@ REQUIRED_UI_DISASM_MARKERS = (
     "setHdcMode",
     "upsertProfile",
     "setModuleEnabled",
-    "setModuleScope",
+    "getModuleScope",
+    "mergeModuleScope",
 )
 
 LIT_HDR_RE = re.compile(r"^\d+\s+(0x[0-9a-fA-F]+)\s+\{\s*\d+\s*\[")
@@ -155,7 +156,8 @@ def _ec_mul(k: int, pt: tuple[int, int] = (P256_GX, P256_GY)) -> tuple[int, int]
             res = _ec_add(res, addend)
         addend = _ec_add(addend, addend)
         n >>= 1
-    assert res is not None
+    if res is None:
+        raise ValueError("EC scalar multiplication produced point at infinity")
     return res
 
 
@@ -195,9 +197,11 @@ def ecdsa_p256_sign_der(priv_d: int, msg_bytes: bytes) -> bytes:
     k = _rfc6979_k(priv_d, h)
     rx, _ = _ec_mul(k)
     r = rx % P256_N
-    assert r != 0
+    if r == 0:
+        raise RuntimeError("ECDSA P-256 signing produced invalid zero r")
     s = (pow(k, P256_N - 2, P256_N) * (z + r * priv_d)) % P256_N
-    assert s != 0
+    if s == 0:
+        raise RuntimeError("ECDSA P-256 signing produced invalid zero s")
     if s > P256_N // 2:
         s = P256_N - s
     return der_tlv(0x30, der_int(r) + der_int(s))
@@ -215,7 +219,8 @@ def der_tlv(tag: int, val: bytes) -> bytes:
 
 
 def der_int(val: int) -> bytes:
-    assert val >= 0
+    if val < 0:
+        raise ValueError(f"DER integer must be non-negative, got {val}")
     if val == 0:
         return der_tlv(0x02, b"\x00")
     b = val.to_bytes((val.bit_length() + 7) // 8, "big")
@@ -2319,7 +2324,8 @@ def build_deterministic_unsigned_hap(
                 zi.extra = make_alignment_extra(cur_pos, fn_bytes, align)
             data_off = cur_pos + 30 + len(fn_bytes) + len(zi.extra)
             if align > 1:
-                assert data_off % align == 0, f"Alignment failure for {fname}: {data_off} % {align}"
+                if data_off % align != 0:
+                    raise RuntimeError(f"Alignment failure for {fname}: {data_off} % {align}")
             data_offsets[fname] = data_off
             zout.writestr(zi, payload, compress_type=ctype, compresslevel=9 if ctype == zipfile.ZIP_DEFLATED else None)
 
@@ -2645,7 +2651,10 @@ def _assemble_hap_v32_container(
     sb_total_len = tbl_len + len(cs_bytes) + len(prof_cms) + len(app_cms) + 32
     sb_hdr = struct.pack("<IQ16sI", 3, sb_total_len, b"<hap sign block>", 3)
     sb_bytes = sb_table + cs_bytes + prof_cms + app_cms + sb_hdr
-    assert len(sb_bytes) == sb_total_len
+    if len(sb_bytes) != sb_total_len:
+        raise RuntimeError(
+            f"HAP signing block length mismatch: actual={len(sb_bytes)} expected={sb_total_len}"
+        )
 
     final_eocd = bytearray(unsigned_hap_bytes[eocd_off:])
     struct.pack_into("<I", final_eocd, 16, cd_off + sb_total_len)
@@ -2795,8 +2804,10 @@ def sign_hap_v3_with_external_chain(
     sub_cert = chain_bundle["sub"]
     app_cert = chain_bundle["app"]
     prof_cert = chain_bundle["profile"]
-    assert isinstance(root_cert, dict) and isinstance(sub_cert, dict)
-    assert isinstance(app_cert, dict) and isinstance(prof_cert, dict)
+    if not (isinstance(root_cert, dict) and isinstance(sub_cert, dict)):
+        raise TypeError("chain_bundle root/sub entries must be dicts")
+    if not (isinstance(app_cert, dict) and isinstance(prof_cert, dict)):
+        raise TypeError("chain_bundle app/profile entries must be dicts")
 
     eff_issuer = profile_issuer
     if not eff_issuer:
@@ -3129,8 +3140,10 @@ def sign_hap_v3_with_external_signer(
     sub_cert = chain_bundle["sub"]
     app_cert = chain_bundle["app"]
     prof_cert = chain_bundle["profile"]
-    assert isinstance(root_cert, dict) and isinstance(sub_cert, dict)
-    assert isinstance(app_cert, dict) and isinstance(prof_cert, dict)
+    if not (isinstance(root_cert, dict) and isinstance(sub_cert, dict)):
+        raise TypeError("chain_bundle root/sub entries must be dicts")
+    if not (isinstance(app_cert, dict) and isinstance(prof_cert, dict)):
+        raise TypeError("chain_bundle app/profile entries must be dicts")
 
     sign_meta: dict[str, object] = {
         "signing_mode": "device-trusted",
@@ -3435,7 +3448,8 @@ def build_and_sign_once(
                 abc_bytes, ark_disasm_path, hap_so_entries, 1, work_dir
             )
     else:
-        assert manager_app_dir is not None and napi_so is not None and es2abc_path is not None
+        if manager_app_dir is None or napi_so is None or es2abc_path is None:
+            raise ValueError("manager_app_dir, napi_so, and es2abc_path are required in full build mode")
         _, build_meta = build_deterministic_unsigned_hap(
             manager_app_dir,
             napi_so,
@@ -3477,9 +3491,11 @@ def build_and_sign_once(
         )
         signed_p.write_bytes(signed_bytes)
     elif signing_mode == "device-trusted":
-        assert chain_bundle is not None
+        if chain_bundle is None:
+            raise ValueError("chain_bundle is required for device-trusted signing mode")
         if external_signer is not None:
-            assert external_cert_dir is not None
+            if external_cert_dir is None:
+                raise ValueError("external_cert_dir is required when external_signer is configured")
             signed_bytes, root_der, leaf_sha, sign_meta = sign_hap_v3_with_external_signer(
                 unsigned_p,
                 signed_p,
@@ -3858,9 +3874,12 @@ def main() -> int:
 
         sha1 = hashlib.sha256(hap1).hexdigest()
         sha2 = hashlib.sha256(hap2).hexdigest()
-        assert sha1 == sha2 and hap1 == hap2, f"Clean R1 != R2 for UniSUManager.hap: {sha1} vs {sha2}"
-        assert ca1 == ca2 and leaf1 == leaf2, "Root CA or leaf cert non-deterministic!"
-        assert meta1["abc"] == meta2["abc"], "Compiled ets/modules.abc non-deterministic between R1 and R2!"
+        if sha1 != sha2 or hap1 != hap2:
+            raise RuntimeError(f"Clean R1 != R2 for UniSUManager.hap: {sha1} vs {sha2}")
+        if ca1 != ca2 or leaf1 != leaf2:
+            raise RuntimeError("Root CA or leaf cert non-deterministic!")
+        if meta1["abc"] != meta2["abc"]:
+            raise RuntimeError("Compiled ets/modules.abc non-deterministic between R1 and R2!")
 
         out_hap.parent.mkdir(parents=True, exist_ok=True)
         out_ca.parent.mkdir(parents=True, exist_ok=True)
@@ -3870,7 +3889,8 @@ def main() -> int:
         out_ca.chmod(0o644)
 
         if signing_mode == "device-trusted":
-            assert chain_bundle is not None
+            if chain_bundle is None:
+                raise ValueError("chain_bundle is required for device-trusted report generation")
             rep_nb = str(chain_bundle["app"]["not_before_str"])
             rep_na = str(chain_bundle["app"]["not_after_str"])
             app_cert_info_for_pre = chain_bundle["app"]
@@ -3905,7 +3925,8 @@ def main() -> int:
                 leaf_pem = bi.get("distribution-certificate") or bi.get("development-certificate")
                 _, leaf_der_bytes = pem_to_der(leaf_pem, ("CERTIFICATE",), "profile_leaf_cert")
                 app_cert_info_for_pre = parse_x509_cert_der(leaf_der_bytes, "profile_leaf_cert")
-            assert isinstance(app_cert_info_for_pre, dict) and isinstance(root_cert_info_for_pre, dict)
+            if not (isinstance(app_cert_info_for_pre, dict) and isinstance(root_cert_info_for_pre, dict)):
+                raise TypeError("Preinstall config requires parsed app and root certificate dicts")
             pre_cfg = build_preinstall_config(
                 str(meta2["bundle_name"]),
                 app_cert_info_for_pre,

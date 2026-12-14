@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
  * unisu_ondevice_test.c - Live 6-Suite On-Device Verification Runner
- * for unisu_kmod.ko + unisu / unisud on HarmonyOS NEXT musl + Linux 6.18.32-4k.
+ * for unisu_kmod.ko + unisu / unisud on HarmonyOS NEXT musl + Linux 6.18.
  *
  * Verifies:
  *   1. Unauthorized UID (20010001) /dev/unisu_ctl open EACCES + Shell (2000) admin ioctl EPERM
@@ -519,7 +519,7 @@ static int suite1_stealth_prctl_anon_fd_and_binding(void)
                 close(sfd);
                 _exit(5);
             }
-            if (ioctl(sfd, UNISU_IOC_DETACH_SELF_MOUNTS) != 0) {
+            if (ioctl(sfd, UNISU_IOC_DETACH_SELF_MOUNTS) == 0 || errno != EOPNOTSUPP) {
                 close(sfd);
                 _exit(6);
             }

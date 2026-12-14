@@ -27,6 +27,13 @@ extern int napi_create_function(arkposed_napi_env_t env,
                                 void *data,
                                 arkposed_napi_value_t *result);
 
+extern int napi_get_cb_info(arkposed_napi_env_t env,
+                            arkposed_napi_cb_info_t cbinfo,
+                            size_t *argc,
+                            arkposed_napi_value_t *argv,
+                            arkposed_napi_value_t *this_arg,
+                            void **data);
+
 extern void *_ZN5panda11FunctionRef11CallForNapiEPKNS_10ecmascript6EcmaVMEPNS_10JSValueRefEPKS6_i(
     void *self_fnref, const void *vm, void *this_obj, void *const *argv, int32_t argc);
 
@@ -62,6 +69,17 @@ int ark_demo_rt_create_func(arkposed_napi_env_t env,
                             arkposed_napi_value_t *out)
 {
     return napi_create_function(env, name, len, cb, data, out);
+}
+
+__attribute__((visibility("default"), noinline))
+int ark_demo_rt_get_cb_info(arkposed_napi_env_t env,
+                            arkposed_napi_cb_info_t cbinfo,
+                            size_t *argc,
+                            arkposed_napi_value_t *argv,
+                            arkposed_napi_value_t *this_arg,
+                            void **data)
+{
+    return napi_get_cb_info(env, cbinfo, argc, argv, this_arg, data);
 }
 
 __attribute__((visibility("default"), noinline))

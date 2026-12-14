@@ -40,7 +40,7 @@ void unisu_store_get_bin_path(char *out, size_t cap);
 void unisu_store_record_audit(u64 now_ns, u32 pid, u32 caller_uid,
                               u32 target_uid, s32 err, const char *comm,
                               const char *detail);
-int unisu_store_pop_audit(struct unisu_audit_record *out);
+int unisu_store_pop_audit_user(struct unisu_audit_record __user *uarg);
 
 int unisu_store_add_mount(const struct unisu_mount_entry_req *req);
 int unisu_store_del_mount(const struct unisu_mount_entry_req *req);

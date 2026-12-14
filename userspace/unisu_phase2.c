@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -28,28 +29,11 @@
 #include "unisu_ohos_param.h"
 #include "unisu_phase2_ops.h"
 
-#define UNISU_MAX_MODULES 64U
+#define UNISU_MAX_MODULES UNISU_P2_MAX_MODULES
 
-static void p2_mkdir_p(const char *dir_path, mode_t mode)
+static int p2_mkdir_p(const char *dir_path, mode_t mode)
 {
-    char tmp[320];
-    size_t len;
-    size_t i;
-
-    if (!dir_path)
-        return;
-    len = strlen(dir_path);
-    if (len == 0U || len >= sizeof(tmp))
-        return;
-    memcpy(tmp, dir_path, len + 1U);
-    for (i = 1U; i < len; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            (void)mkdir(tmp, mode);
-            tmp[i] = '/';
-        }
-    }
-    (void)mkdir(tmp, mode);
+    return p2_mkdir_p_checked(dir_path, mode);
 }
 
 static int p2_write_atomic(const char *path, const void *data, size_t len, mode_t mode)
@@ -73,28 +57,7 @@ static uint32_t p2_read_u32_file(const char *path)
 
 static int p2_remove_tree_safe(const char *dir_path)
 {
-    DIR *dp = opendir(dir_path);
-    struct dirent *de;
-
-    if (!dp)
-        return -errno;
-    while ((de = readdir(dp)) != NULL) {
-        char child[384];
-        struct stat st;
-
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        if (snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name) >= (int)sizeof(child))
-            continue;
-        if (lstat(child, &st) != 0)
-            continue;
-        if (S_ISDIR(st.st_mode))
-            (void)p2_remove_tree_safe(child);
-        else
-            (void)unlink(child);
-    }
-    closedir(dp);
-    return rmdir(dir_path);
+    return p2_remove_tree_safe_checked(dir_path);
 }
 
 /* Detach all registered Systemless mounts in reverse order inside isolated CLONE_NEWNS */
@@ -125,314 +88,16 @@ int unisu_detach_registered_mounts(const char *ctl_path)
     return 0;
 }
 
-static int p2_register_mount(int ctl_fd, const char *logical_path, uint32_t kind)
+static int p2_open_ctl_real_cb(const char *ctl_path, uint32_t role, void *udata)
 {
-    struct unisu_mount_entry_req req;
+    int fd;
 
-    if (ctl_fd < 0)
-        return 0;
-    memset(&req, 0, sizeof(req));
-    req.mount_kind = kind;
-    snprintf(req.target_path, sizeof(req.target_path), "%s", logical_path);
-    return (ioctl(ctl_fd, UNISU_IOC_ADD_MOUNT_PATH, &req) == 0) ? 0 : -errno;
-}
-
-struct p2_mod_ctx {
-    size_t mod_count;
-    char   mod_paths[UNISU_MAX_MODULES][256];
-    char   sys_root[128];   /* "" for real "/", or prefix like "/mnt/test_sysroot" */
-    char   stage_root[256]; /* Clean staging area for .replace masked directories */
-    int    ctl_fd;
-    uint32_t bind_count;
-    uint32_t ovl_count;
-    uint32_t replace_seq;
-};
-
-static int p2_copy_entry_no_replace(const char *src_dir, const char *dst_dir)
-{
-    DIR *dp = opendir(src_dir);
-    struct dirent *de;
-    mode_t old_mask;
-
-    if (!dp)
-        return -errno;
-    /*
-     * Preserve exact source mode bits (0755/0644/0444/0600) for .replace staged
-     * system overlays without calling chmod()/fchmod(), even when the single-threaded
-     * unisu CLI runs under a restrictive umask such as 0077.
-     */
-    old_mask = umask(0);
-    p2_mkdir_p(dst_dir, 0755);
-
-    while ((de = readdir(dp)) != NULL) {
-        char sp[448];
-        char dp_out[448];
-        struct stat st;
-
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
-            strcmp(de->d_name, ".replace") == 0)
-            continue;
-        if (snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name) >= (int)sizeof(sp) ||
-            snprintf(dp_out, sizeof(dp_out), "%s/%s", dst_dir, de->d_name) >= (int)sizeof(dp_out))
-            continue;
-        if (lstat(sp, &st) != 0)
-            continue;
-
-        if (S_ISDIR(st.st_mode)) {
-            (void)p2_copy_entry_no_replace(sp, dp_out);
-        } else if (S_ISLNK(st.st_mode)) {
-            char lbuf[384];
-            ssize_t ln = readlink(sp, lbuf, sizeof(lbuf) - 1U);
-            if (ln > 0) {
-                lbuf[ln] = '\0';
-                (void)unlink(dp_out);
-                if (symlink(lbuf, dp_out) != 0) {
-                    /* Best-effort overlay symlink staging; continue remaining entries. */
-                }
-            }
-        } else if (S_ISREG(st.st_mode)) {
-            int sfd = open(sp, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-            struct stat fst;
-            int dfd;
-            char buf[4096];
-            ssize_t r;
-            bool copy_ok = true;
-            if (sfd < 0)
-                continue;
-            if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
-                close(sfd);
-                continue;
-            }
-            (void)unlink(dp_out);
-            dfd = open(dp_out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                       fst.st_mode & (mode_t)0777);
-            if (dfd >= 0) {
-                while ((r = read(sfd, buf, sizeof(buf))) != 0) {
-                    size_t off = 0U;
-                    if (r < 0) {
-                        if (errno == EINTR)
-                            continue;
-                        copy_ok = false;
-                        break;
-                    }
-                    while (off < (size_t)r) {
-                        ssize_t w = write(dfd, buf + off, (size_t)r - off);
-                        if (w <= 0) {
-                            if (w < 0 && errno == EINTR)
-                                continue;
-                            copy_ok = false;
-                            break;
-                        }
-                        off += (size_t)w;
-                    }
-                    if (!copy_ok)
-                        break;
-                }
-                close(dfd);
-                if (!copy_ok)
-                    (void)unlink(dp_out);
-            }
-            close(sfd);
-        }
-    }
-    closedir(dp);
-    (void)umask(old_mask);
-    return 0;
-}
-
-static void p2_join_sys(const struct p2_mod_ctx *ctx, const char *logical_path,
-                        char *out, size_t cap)
-{
-    if (ctx->sys_root[0] == '\0' || strcmp(ctx->sys_root, "/") == 0)
-        snprintf(out, cap, "%s", logical_path);
-    else
-        snprintf(out, cap, "%s%s", ctx->sys_root, logical_path);
-}
-
-static bool p2_dir_needs_leaf_overlay(const struct p2_mod_ctx *ctx, const char *rel_no_slash,
-                                      bool *out_has_replace)
-{
-    char real_target_dir[384];
-    char logical[256];
-    bool need_ovl = false;
-
-    *out_has_replace = false;
-    snprintf(logical, sizeof(logical), "/%s", rel_no_slash);
-    p2_join_sys(ctx, logical, real_target_dir, sizeof(real_target_dir));
-
-    for (size_t m = 0U; m < ctx->mod_count; m++) {
-        char mdir[384];
-        char rep_flag[400];
-        DIR *dp;
-        struct dirent *de;
-
-        if (snprintf(mdir, sizeof(mdir), "%s/%s", ctx->mod_paths[m], rel_no_slash) >= (int)sizeof(mdir))
-            continue;
-        dp = opendir(mdir);
-        if (!dp)
-            continue;
-
-        if (snprintf(rep_flag, sizeof(rep_flag), "%s/.replace", mdir) < (int)sizeof(rep_flag) &&
-            access(rep_flag, F_OK) == 0) {
-            *out_has_replace = true;
-            need_ovl = true;
-            closedir(dp);
-            return true;
-        }
-
-        while ((de = readdir(dp)) != NULL) {
-            char mchild[448];
-            char orig_child[448];
-            struct stat mst;
-            struct stat ost;
-
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                continue;
-            if (snprintf(mchild, sizeof(mchild), "%s/%s", mdir, de->d_name) < (int)sizeof(mchild) &&
-                lstat(mchild, &mst) == 0 && S_ISLNK(mst.st_mode)) {
-                need_ovl = true;
-                break;
-            }
-            if (snprintf(orig_child, sizeof(orig_child), "%s/%s", real_target_dir, de->d_name) < (int)sizeof(orig_child)) {
-                if (lstat(orig_child, &ost) != 0 || S_ISLNK(ost.st_mode)) {
-                    need_ovl = true;
-                    break;
-                }
-            }
-        }
-        closedir(dp);
-        if (need_ovl)
-            return true;
-    }
-    return false;
-}
-
-static int p2_mount_subtree(struct p2_mod_ctx *ctx, const char *rel_no_slash)
-{
-    char logical[256];
-    char real_target[384];
-    bool has_replace = false;
-
-    if (snprintf(logical, sizeof(logical), "/%s", rel_no_slash) >= (int)sizeof(logical))
-        return -ENAMETOOLONG;
-    p2_join_sys(ctx, logical, real_target, sizeof(real_target));
-
-    /* Check if this directory requires a leaf OverlayFS (new filenames, symlinks, or .replace) */
-    if (p2_dir_needs_leaf_overlay(ctx, rel_no_slash, &has_replace)) {
-        char mdirs[UNISU_MAX_MODULES][384];
-        const char *mod_ptrs[UNISU_MAX_MODULES];
-        size_t layers = 0U;
-
-        /* Enforce : never mount OverlayFS on top-level roots or Tier-0 64KB hot library dirs */
-        if (unisu_validate_mount_target(logical, sizeof(logical), UNISU_MNT_OVERLAY_DIR) != 0) {
-            fprintf(stderr, "unisu post-fs-data: skipped forbidden Tier-0/top-level overlay on %s\n", logical);
-            return 0;
-        }
-
-        /* Higher-index modules take precedence; stop collecting once a .replace layer is reached */
-        for (size_t r = ctx->mod_count; r > 0U; r--) {
-            struct stat st;
-            char rep_flag[400];
-            if (snprintf(mdirs[layers], sizeof(mdirs[layers]), "%s/%s",
-                         ctx->mod_paths[r - 1U], rel_no_slash) < (int)sizeof(mdirs[layers]) &&
-                stat(mdirs[layers], &st) == 0 && S_ISDIR(st.st_mode)) {
-                mod_ptrs[layers] = mdirs[layers];
-                layers++;
-                if (has_replace &&
-                    snprintf(rep_flag, sizeof(rep_flag), "%s/.replace", mdirs[layers - 1U]) < (int)sizeof(rep_flag) &&
-                    access(rep_flag, F_OK) == 0)
-                    break;
-            }
-        }
-        if (layers == 0U)
-            return 0;
-
-        if (has_replace) {
-            /* Mask original real_target and hide .replace sentinel via clean read-only staged dir */
-            char stage_dir[320];
-            if (snprintf(stage_dir, sizeof(stage_dir), "%s/rep_%u",
-                         ctx->stage_root, ctx->replace_seq++) >= (int)sizeof(stage_dir))
-                return -ENAMETOOLONG;
-            (void)p2_remove_tree_safe(stage_dir);
-            {
-                mode_t stg_old_mask = umask(0022);
-                p2_mkdir_p(stage_dir, 0755);
-                (void)umask(stg_old_mask);
-            }
-            for (size_t k = layers; k > 0U; k--)
-                (void)p2_copy_entry_no_replace(mod_ptrs[k - 1U], stage_dir);
-            if (mount(stage_dir, real_target, NULL, MS_BIND, NULL) == 0) {
-                (void)mount(NULL, real_target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
-                (void)p2_register_mount(ctx->ctl_fd, logical, UNISU_MNT_OVERLAY_DIR);
-                ctx->ovl_count++;
-            }
-            return 0;
-        }
-
-        {
-            char lower_opt[2048];
-            if (unisu_build_overlay_lowerdir(lower_opt, sizeof(lower_opt),
-                                             mod_ptrs, layers, real_target, false) != 0)
-                return -ENAMETOOLONG;
-            if (mount("overlay", real_target, "overlay", MS_RDONLY, lower_opt) == 0) {
-                (void)p2_register_mount(ctx->ctl_fd, logical, UNISU_MNT_OVERLAY_DIR);
-                ctx->ovl_count++;
-            }
-        }
-        return 0;
-    }
-
-    /* Otherwise all module entries already exist in real_target:
-     * bind-mount modified regular files individually and recurse into subdirectories! */
-    {
-        DIR *tdp = opendir(real_target);
-        struct dirent *tde;
-        if (!tdp)
-            return 0;
-
-        while ((tde = readdir(tdp)) != NULL) {
-            char child_rel[320];
-            char child_real[448];
-            char child_logical[256];
-            struct stat tst;
-            int winner = -1;
-
-            if (strcmp(tde->d_name, ".") == 0 || strcmp(tde->d_name, "..") == 0)
-                continue;
-            if (snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_no_slash, tde->d_name) >= (int)sizeof(child_rel))
-                continue;
-            if (snprintf(child_logical, sizeof(child_logical), "/%s", child_rel) >= (int)sizeof(child_logical))
-                continue;
-            p2_join_sys(ctx, child_logical, child_real, sizeof(child_real));
-            if (lstat(child_real, &tst) != 0)
-                continue;
-
-            for (size_t m = 0U; m < ctx->mod_count; m++) {
-                char mc[448];
-                if (snprintf(mc, sizeof(mc), "%s/%s", ctx->mod_paths[m], child_rel) < (int)sizeof(mc) &&
-                    access(mc, F_OK) == 0)
-                    winner = (int)m;
-            }
-            if (winner < 0)
-                continue;
-
-            if (S_ISDIR(tst.st_mode)) {
-                (void)p2_mount_subtree(ctx, child_rel);
-            } else if (S_ISREG(tst.st_mode)) {
-                char win_file[448];
-                if (unisu_validate_mount_target(child_logical, sizeof(child_logical), UNISU_MNT_BIND_FILE) != 0)
-                    continue;
-                snprintf(win_file, sizeof(win_file), "%s/%s", ctx->mod_paths[winner], child_rel);
-                if (mount(win_file, child_real, NULL, MS_BIND, NULL) == 0) {
-                    (void)mount(NULL, child_real, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
-                    (void)p2_register_mount(ctx->ctl_fd, child_logical, UNISU_MNT_BIND_FILE);
-                    ctx->bind_count++;
-                }
-            }
-        }
-        closedir(tdp);
-    }
-    return 0;
+    (void)udata;
+    errno = 0;
+    fd = unisu_open_ctl_fd(ctl_path, role);
+    if (fd >= 0)
+        return fd;
+    return (errno != 0) ? -errno : -EACCES;
 }
 
 static int cmp_str_ptr(const void *a, const void *b)
@@ -442,7 +107,6 @@ static int cmp_str_ptr(const void *a, const void *b)
 
 int unisu_cmd_post_fs_data(int argc, char **argv)
 {
-    static const char *const part_roots[] = { "system", "vendor", "sys_prod", "chip_prod" };
     const char *ctl_path = "/dev/unisu_ctl";
     const char *root_dir = UNISU_DEFAULT_ROOT_DIR;
     const char *mod_dir = UNISU_DEFAULT_MODULES_DIR;
@@ -451,15 +115,22 @@ int unisu_cmd_post_fs_data(int argc, char **argv)
     char safe_flag_path[320];
     char disable_all_path[320];
     uint32_t prev_attempts;
+    bool safe_exists = false;
+    bool disable_all_exists = false;
     bool manual_safe;
     struct p2_mod_ctx *ctx;
     DIR *mdp;
     struct dirent *de;
 
+    bool explicit_dev = false;
+    int mount_rc = 0;
+    int ctl_rc;
+
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
             ctl_path = argv[++i];
-        else if (strcmp(argv[i], "--root-dir") == 0 && i + 1 < argc)
+            explicit_dev = true;
+        } else if (strcmp(argv[i], "--root-dir") == 0 && i + 1 < argc)
             root_dir = argv[++i];
         else if (strcmp(argv[i], "--modules-dir") == 0 && i + 1 < argc)
             mod_dir = argv[++i];
@@ -467,29 +138,59 @@ int unisu_cmd_post_fs_data(int argc, char **argv)
             sys_root = argv[++i];
     }
 
-    p2_mkdir_p(root_dir, 0700);
-    p2_mkdir_p(mod_dir, 0755);
-    snprintf(boot_cnt_path, sizeof(boot_cnt_path), "%s/boot_attempt", root_dir);
-    snprintf(safe_flag_path, sizeof(safe_flag_path), "%s/.safe_mode", root_dir);
-    snprintf(disable_all_path, sizeof(disable_all_path), "%s/.disable_all", mod_dir);
+    if (p2_mkdir_p(root_dir, 0700) != 0 || p2_mkdir_p(mod_dir, 0755) != 0) {
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=mkdir\n");
+        return 1;
+    }
+    if (snprintf(boot_cnt_path, sizeof(boot_cnt_path), "%s/boot_attempt", root_dir) >= (int)sizeof(boot_cnt_path) ||
+        snprintf(safe_flag_path, sizeof(safe_flag_path), "%s/.safe_mode", root_dir) >= (int)sizeof(safe_flag_path) ||
+        snprintf(disable_all_path, sizeof(disable_all_path), "%s/.disable_all", mod_dir) >= (int)sizeof(disable_all_path)) {
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=path_len\n");
+        return 1;
+    }
 
     prev_attempts = p2_read_u32_file(boot_cnt_path);
     {
         char cbuf[32];
         int clen = snprintf(cbuf, sizeof(cbuf), "%u\n", prev_attempts + 1U);
-        if (clen > 0)
-            (void)p2_write_atomic(boot_cnt_path, cbuf, (size_t)clen, 0600);
+        if (clen <= 0 || p2_write_atomic(boot_cnt_path, cbuf, (size_t)clen, 0600) != 0) {
+            fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=boot_cnt\n");
+            return 1;
+        }
     }
 
-    manual_safe = (access(safe_flag_path, F_OK) == 0) || (access(disable_all_path, F_OK) == 0);
+    {
+        int frc = p2_ops_access_exists_checked(NULL, safe_flag_path, &safe_exists);
+        if (frc == 0)
+            frc = p2_ops_access_exists_checked(NULL, disable_all_path, &disable_all_exists);
+        if (frc != 0) {
+            fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=safe_flag rc=%d\n", frc);
+            return 1;
+        }
+        manual_safe = safe_exists || disable_all_exists;
+    }
     ctx = calloc(1U, sizeof(*ctx));
     if (!ctx)
         return 1;
-    snprintf(ctx->sys_root, sizeof(ctx->sys_root), "%s", sys_root);
-    snprintf(ctx->stage_root, sizeof(ctx->stage_root), "%s/.replace_stage", root_dir);
-    ctx->ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
-    if (ctx->ctl_fd >= 0)
-        (void)ioctl(ctx->ctl_fd, UNISU_IOC_CLEAR_MOUNTS);
+    ctx->ctl_fd = -1;
+    if (unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) != 0 ||
+        snprintf(ctx->stage_root, sizeof(ctx->stage_root), "%s/.replace_stage", root_dir) >= (int)sizeof(ctx->stage_root)) {
+        free(ctx);
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=ctx_path\n");
+        return 1;
+    }
+    ctl_rc = p2_open_ctl_checked(ctl_path, explicit_dev, p2_open_ctl_real_cb, NULL, &ctx->ctl_fd);
+    if (ctl_rc != 0) {
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=open_ctl rc=%d\n", ctl_rc);
+        free(ctx);
+        return 1;
+    }
+    if (ctx->ctl_fd >= 0 && ioctl(ctx->ctl_fd, UNISU_IOC_CLEAR_MOUNTS) != 0) {
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=clear_mounts errno=%d\n", errno);
+        close(ctx->ctl_fd);
+        free(ctx);
+        return 1;
+    }
 
     if (unisu_should_trigger_boot_fuse(prev_attempts, manual_safe)) {
         uint32_t sm_one = 1U;
@@ -521,52 +222,104 @@ int unisu_cmd_post_fs_data(int argc, char **argv)
     }
 
     mdp = opendir(mod_dir);
-    if (mdp) {
-        while ((de = readdir(mdp)) != NULL && ctx->mod_count < UNISU_MAX_MODULES) {
-            char mp[256];
-            char flag_p[300];
-            struct stat st;
+    if (!mdp) {
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=opendir_modules errno=%d\n", errno);
+        if (ctx->ctl_fd >= 0)
+            close(ctx->ctl_fd);
+        free(ctx);
+        return 1;
+    }
+    for (;;) {
+        char mp[320];
+        char flag_p[384];
+        struct stat st;
 
-            if (de->d_name[0] == '.')
-                continue;
-            if (snprintf(mp, sizeof(mp), "%s/%s", mod_dir, de->d_name) >= (int)sizeof(mp))
-                continue;
-            if (lstat(mp, &st) != 0 || !S_ISDIR(st.st_mode))
-                continue;
+        errno = 0;
+        de = readdir(mdp);
+        if (!de) {
+            if (errno != 0)
+                mount_rc = -errno;
+            break;
+        }
+        if (de->d_name[0] == '.')
+            continue;
+        if (snprintf(mp, sizeof(mp), "%s/%s", mod_dir, de->d_name) >= (int)sizeof(mp)) {
+            mount_rc = -ENAMETOOLONG;
+            break;
+        }
+        if (lstat(mp, &st) != 0) {
+            mount_rc = -errno;
+            break;
+        }
+        if (!S_ISDIR(st.st_mode))
+            continue;
 
-            snprintf(flag_p, sizeof(flag_p), "%s/remove", mp);
-            if (access(flag_p, F_OK) == 0) {
-                (void)p2_remove_tree_safe(mp);
+        {
+            bool flag_exists = false;
+            if (snprintf(flag_p, sizeof(flag_p), "%s/remove", mp) >= (int)sizeof(flag_p)) {
+                mount_rc = -ENAMETOOLONG;
+                break;
+            }
+            mount_rc = p2_ops_access_exists_checked(ctx, flag_p, &flag_exists);
+            if (mount_rc != 0)
+                break;
+            if (flag_exists) {
+                mount_rc = p2_remove_tree_safe(mp);
+                if (mount_rc != 0)
+                    break;
                 continue;
             }
-            snprintf(flag_p, sizeof(flag_p), "%s/disable", mp);
-            if (access(flag_p, F_OK) == 0)
+            if (snprintf(flag_p, sizeof(flag_p), "%s/disable", mp) >= (int)sizeof(flag_p)) {
+                mount_rc = -ENAMETOOLONG;
+                break;
+            }
+            mount_rc = p2_ops_access_exists_checked(ctx, flag_p, &flag_exists);
+            if (mount_rc != 0)
+                break;
+            if (flag_exists)
                 continue;
-            snprintf(flag_p, sizeof(flag_p), "%s/skip_mount", mp);
-            if (access(flag_p, F_OK) == 0)
+            if (snprintf(flag_p, sizeof(flag_p), "%s/skip_mount", mp) >= (int)sizeof(flag_p)) {
+                mount_rc = -ENAMETOOLONG;
+                break;
+            }
+            mount_rc = p2_ops_access_exists_checked(ctx, flag_p, &flag_exists);
+            if (mount_rc != 0)
+                break;
+            if (flag_exists)
                 continue;
-
-            snprintf(ctx->mod_paths[ctx->mod_count++], sizeof(ctx->mod_paths[0]), "%s", mp);
         }
-        closedir(mdp);
+
+        if (ctx->mod_count >= UNISU_MAX_MODULES) {
+            mount_rc = -ENOSPC;
+            break;
+        }
+        snprintf(ctx->mod_paths[ctx->mod_count++], sizeof(ctx->mod_paths[0]), "%s", mp);
+    }
+    closedir(mdp);
+    if (mount_rc != 0) {
+        fprintf(stderr, "UNISU_POST_FS_DATA_FAIL stage=scan_modules rc=%d\n", mount_rc);
+        if (ctx->ctl_fd >= 0)
+            close(ctx->ctl_fd);
+        free(ctx);
+        return 1;
     }
 
     if (ctx->mod_count > 1U)
         qsort(ctx->mod_paths, ctx->mod_count, sizeof(ctx->mod_paths[0]), cmp_str_ptr);
 
-    for (size_t p = 0U; p < sizeof(part_roots) / sizeof(part_roots[0]); p++) {
-        bool any_has = false;
-        for (size_t m = 0U; m < ctx->mod_count; m++) {
-            char sub[320];
-            struct stat st;
-            if (snprintf(sub, sizeof(sub), "%s/%s", ctx->mod_paths[m], part_roots[p]) < (int)sizeof(sub) &&
-                stat(sub, &st) == 0 && S_ISDIR(st.st_mode)) {
-                any_has = true;
-                break;
-            }
-        }
-        if (any_has)
-            (void)p2_mount_subtree(ctx, part_roots[p]);
+    mount_rc = p2_apply_part_roots_checked(ctx);
+    if (mount_rc != 0) {
+        struct p2_rollback_result rb;
+        (void)p2_rollback_applied_mounts_ex(ctx, mount_rc, &rb);
+        fprintf(stderr,
+                "UNISU_POST_FS_DATA_FAIL rc=%d rollback_rc=%d rolled_back=%zu "
+                "residual=%zu residual_mounts=%zu residual_stage_dirs=%zu\n",
+                rb.primary_rc, rb.first_rollback_rc, rb.actual_rolled_back,
+                rb.residual_count, rb.residual_mounts, rb.residual_stage_dirs);
+        if (ctx->ctl_fd >= 0)
+            close(ctx->ctl_fd);
+        free(ctx);
+        return 1;
     }
 
     printf("UNISU_POST_FS_DATA_OK modules=%zu bind_files=%u overlay_dirs=%u\n",
@@ -612,34 +365,62 @@ int unisu_cmd_boot_completed(int argc, char **argv)
     return 0;
 }
 
+static int p2_flock_ex(int fd)
+{
+    for (;;) {
+        if (flock(fd, LOCK_EX) == 0)
+            return 0;
+        if (errno == EINTR)
+            continue;
+        return -errno;
+    }
+}
+
 static int p2_rw_single_ws(const char *ws_file, const char *key, const char *val,
                            bool create_if_missing, char *out_val, size_t out_cap)
 {
     struct stat st;
     void *mem;
-    int fd = open(ws_file, (val ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    int fd = open(ws_file, (val ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
     int rc;
 
     if (fd < 0)
         return -errno;
-    if (fstat(fd, &st) != 0 || st.st_size <= (off_t)sizeof(struct unisu_ohos_trie_hdr)) {
+    if (val) {
+        rc = p2_flock_ex(fd);
+        if (rc != 0) {
+            close(fd);
+            return rc;
+        }
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= (off_t)sizeof(struct unisu_ohos_trie_hdr)) {
+        if (val)
+            (void)flock(fd, LOCK_UN);
         close(fd);
         return -EINVAL;
     }
     mem = mmap(NULL, (size_t)st.st_size, val ? (PROT_READ | PROT_WRITE) : PROT_READ,
                MAP_SHARED, fd, 0);
-    close(fd);
-    if (mem == MAP_FAILED)
-        return -errno;
+    if (mem == MAP_FAILED) {
+        rc = -errno;
+        if (val)
+            (void)flock(fd, LOCK_UN);
+        close(fd);
+        return rc;
+    }
 
     if (val) {
         rc = unisu_param_ws_set(mem, (size_t)st.st_size, key, val, create_if_missing);
-        if (rc == 0)
-            (void)msync(mem, (size_t)st.st_size, MS_SYNC);
+        if (rc == 0 && msync(mem, (size_t)st.st_size, MS_SYNC) != 0)
+            rc = -errno;
     } else {
         rc = unisu_param_ws_get(mem, (size_t)st.st_size, key, out_val, out_cap);
     }
     (void)munmap(mem, (size_t)st.st_size);
+    if (val)
+        (void)flock(fd, LOCK_UN);
+    close(fd);
     return rc;
 }
 
@@ -670,25 +451,35 @@ int unisu_cmd_resetprop(int argc, char **argv)
     if (init_ws) {
         void *mem;
         int fd;
-        p2_mkdir_p(ws_dir, 0755);
-        fd = open(init_ws, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int rc = 0;
+
+        if (p2_mkdir_p(ws_dir, 0755) != 0)
+            return 1;
+        fd = open(init_ws, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd < 0)
             return 1;
+        if (p2_flock_ex(fd) != 0) {
+            close(fd);
+            return 1;
+        }
         if (ftruncate(fd, (off_t)init_sz) != 0) {
+            (void)flock(fd, LOCK_UN);
             close(fd);
             return 1;
         }
         mem = mmap(NULL, init_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (mem == MAP_FAILED)
-            return 1;
-        if (unisu_param_ws_init(mem, init_sz) != 0) {
-            (void)munmap(mem, init_sz);
+        if (mem == MAP_FAILED) {
+            (void)flock(fd, LOCK_UN);
+            close(fd);
             return 1;
         }
-        (void)msync(mem, init_sz, MS_SYNC);
+        rc = unisu_param_ws_init(mem, init_sz);
+        if (rc == 0 && msync(mem, init_sz, MS_SYNC) != 0)
+            rc = -errno;
         (void)munmap(mem, init_sz);
-        return 0;
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        return (rc == 0) ? 0 : 1;
     }
 
     if (npos < 1) {

@@ -52,7 +52,6 @@
 #define UNISU_DEFAULT_SOCK_PATH "/dev/unix/socket/unisu_sock"
 #define UNISU_DEFAULT_PID_PATH  "/data/uniohos/unisu/unisu.pid"
 #define UNISU_CONF_MAGIC        0x554E535543464731ULL /* "UNSUCFG1" */
-#define UNISU_WIRE_MAGIC        0x554E535557495231ULL /* "UNSUWIR1" */
 
 /* Linux capability v3 UAPI layout (ABI frozen in linux/capability.h) */
 #define UNISU_LINUX_CAP_V3      0x20080522U
@@ -85,28 +84,6 @@ struct unisu_persisted_hdc {
     uint32_t permanent_enabled; /* 1 only when UNISU_HDC_MODE_PERMANENT is active */
     uint64_t fnv1a_tag;
 };
-
-struct unisu_wire_req {
-    uint64_t magic;
-    uint32_t is_hdc_daemon;
-    uint32_t has_cmd;
-    char     cwd[256];
-    char     cmd[512];
-};
-
-struct unisu_wire_resp {
-    uint64_t magic;
-    int32_t  decision_errno;
-    int32_t  exit_code;
-};
-
-static volatile sig_atomic_t g_daemon_stop = 0;
-
-static void on_sigterm(int sig)
-{
-    (void)sig;
-    g_daemon_stop = 1;
-}
 
 static const char *hdc_mode_name(uint32_t mode)
 {
@@ -157,78 +134,87 @@ static int load_hdc_config(const char *conf_path, bool *out_permanent)
     return unisu_hdc_conf_load(conf_path, NULL, out_permanent);
 }
 
-static int persist_profile_upsert(const char *prof_conf, const struct unisu_app_profile *prof)
+static int cli_prof_get_kernel(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
 {
-    struct unisu_app_profile *arr = calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
-    uint32_t count = 0U;
-    bool replaced = false;
-    int rc;
+    int fd = *(const int *)udata;
+    struct unisu_app_profile req;
 
-    if (!arr)
-        return -ENOMEM;
-    rc = unisu_profiles_conf_load(prof_conf, NULL, arr, UNISU_MAX_PERSIST_PROFS, &count);
-    if (rc != 0)
-        count = 0U; /* Recover cleanly if config did not exist or was corrupted */
-
-    for (uint32_t i = 0U; i < count; i++) {
-        if (arr[i].app_uid == prof->app_uid) {
-            arr[i] = *prof;
-            replaced = true;
-            break;
-        }
-    }
-    if (!replaced) {
-        if (count >= UNISU_MAX_PERSIST_PROFS) {
-            free(arr);
-            return -ENOSPC;
-        }
-        arr[count++] = *prof;
-    }
-    rc = unisu_profiles_conf_save(prof_conf, NULL, arr, count);
-    free(arr);
-    return rc;
+    memset(&req, 0, sizeof(req));
+    req.app_uid = app_uid;
+    if (ioctl(fd, UNISU_IOC_GET_PROFILE, &req) != 0)
+        return -errno;
+    if (out_prof)
+        *out_prof = req;
+    return 0;
 }
 
-static int persist_profile_delete(const char *prof_conf, uint32_t app_uid)
+static int cli_prof_get_manager_uid(uint32_t *out_mgr_uid, void *udata)
 {
-    struct unisu_app_profile *arr = calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
-    uint32_t count = 0U;
-    uint32_t out_n = 0U;
-    int rc;
+    int fd = *(const int *)udata;
+    struct unisu_info_resp info;
 
-    if (!arr)
-        return -ENOMEM;
-    rc = unisu_profiles_conf_load(prof_conf, NULL, arr, UNISU_MAX_PERSIST_PROFS, &count);
-    if (rc != 0) {
-        free(arr);
-        return 0;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(fd, UNISU_IOC_GET_INFO, &info) != 0)
+        return -errno;
+    if (out_mgr_uid)
+        *out_mgr_uid = info.manager_uid;
+    return 0;
+}
+
+static int cli_prof_upsert_kernel(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+{
+    int fd = *(const int *)udata;
+    struct unisu_app_profile copy = *prof;
+    unsigned long ic = is_manager ? UNISU_IOC_SET_MANAGER : UNISU_IOC_UPSERT_PROFILE;
+
+    if (ioctl(fd, ic, &copy) != 0)
+        return -errno;
+    return 0;
+}
+
+static int cli_prof_delete_kernel(uint32_t app_uid, void *udata)
+{
+    int fd = *(const int *)udata;
+    uint32_t uid_arg = app_uid;
+
+    if (ioctl(fd, UNISU_IOC_DELETE_PROFILE, &uid_arg) != 0)
+        return -errno;
+    return 0;
+}
+
+static const char *prof_tx_sync_name(enum unisu_profile_tx_sync_state st)
+{
+    switch (st) {
+    case UNISU_PROF_TX_SYNCED:      return "synced";
+    case UNISU_PROF_TX_ROLLED_BACK: return "rolled_back";
+    case UNISU_PROF_TX_DESYNCED:    return "desynced";
+    default:                        return "unknown";
     }
-    for (uint32_t i = 0U; i < count; i++) {
-        if (arr[i].app_uid != app_uid)
-            arr[out_n++] = arr[i];
-    }
-    rc = unisu_profiles_conf_save(prof_conf, NULL, arr, out_n);
-    free(arr);
-    return rc;
 }
 
 static int apply_persisted_profiles(int ctl_fd, const char *prof_conf)
 {
-    struct unisu_app_profile *arr = calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
-    uint32_t count = 0U;
-    int rc;
+    struct unisu_profile_tx_ops tx_ops = {
+        .get_kernel_fn = NULL,
+        .get_manager_uid_fn = NULL,
+        .upsert_kernel_fn = cli_prof_upsert_kernel,
+        .delete_kernel_fn = NULL,
+        .save_conf_fn = NULL,
+        .udata = &ctl_fd,
+    };
+    struct unisu_profile_restore_result rres;
+    int rc = unisu_profile_tx_restore(prof_conf, NULL, &tx_ops, &rres);
 
-    if (!arr)
-        return -ENOMEM;
-    rc = unisu_profiles_conf_load(prof_conf, NULL, arr, UNISU_MAX_PERSIST_PROFS, &count);
     if (rc != 0) {
-        free(arr);
-        return rc;
+        if (rres.failed_during_replay) {
+            fprintf(stderr, "unisu: failed to restore profile uid=%u: %s\n",
+                    rres.failed_uid, strerror(-rc));
+        } else if (!rres.lock_acquired) {
+            fprintf(stderr, "unisu: failed to lock profile config (%s): %s\n",
+                    prof_conf, strerror(-rc));
+        }
     }
-    for (uint32_t i = 0U; i < count; i++)
-        (void)ioctl(ctl_fd, UNISU_IOC_UPSERT_PROFILE, &arr[i]);
-    free(arr);
-    return 0;
+    return rc;
 }
 
 static int apply_4d_profile_in_child(const struct unisu_app_profile *prof)
@@ -324,83 +310,13 @@ static int apply_4d_profile_in_child(const struct unisu_app_profile *prof)
 
 static int send_req_with_stdio(int sock_fd, const struct unisu_wire_req *req)
 {
-    struct msghdr msg;
-    struct iovec iov;
-    union {
-        struct cmsghdr align;
-        char buf[CMSG_SPACE(sizeof(int) * 3)];
-    } cmsg_u;
-    struct cmsghdr *cmsg;
     int fds[3] = { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO };
-
-    memset(&msg, 0, sizeof(msg));
-    memset(&cmsg_u, 0, sizeof(cmsg_u));
-    iov.iov_base = (void *)req;
-    iov.iov_len = sizeof(*req);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_u.buf;
-    msg.msg_controllen = sizeof(cmsg_u.buf);
-
-    cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
-    memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
-
-    if (sendmsg(sock_fd, &msg, MSG_NOSIGNAL) != (ssize_t)sizeof(*req))
-        return -errno;
-    return 0;
+    return unisu_wire_send_req_with_fds(sock_fd, req, fds);
 }
 
 static int recv_req_with_stdio(int client_fd, struct unisu_wire_req *out_req, int out_fds[3])
 {
-    struct msghdr msg;
-    struct iovec iov;
-    union {
-        struct cmsghdr align;
-        char buf[CMSG_SPACE(sizeof(int) * 3)];
-    } cmsg_u;
-    struct cmsghdr *cmsg;
-    ssize_t n;
-
-    out_fds[0] = -1;
-    out_fds[1] = -1;
-    out_fds[2] = -1;
-    memset(&msg, 0, sizeof(msg));
-    memset(&cmsg_u, 0, sizeof(cmsg_u));
-    iov.iov_base = out_req;
-    iov.iov_len = sizeof(*out_req);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_u.buf;
-    msg.msg_controllen = sizeof(cmsg_u.buf);
-
-    n = recvmsg(client_fd, &msg, MSG_CMSG_CLOEXEC);
-    cmsg = (n > 0) ? CMSG_FIRSTHDR(&msg) : NULL;
-    if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-        cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-        size_t rx_n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        int tmp_fds[3] = { -1, -1, -1 };
-        size_t copy_n = (rx_n > 3U) ? 3U : rx_n;
-        memcpy(tmp_fds, CMSG_DATA(cmsg), copy_n * sizeof(int));
-        if (n != (ssize_t)sizeof(*out_req) || out_req->magic != UNISU_WIRE_MAGIC || rx_n < 3U) {
-            for (size_t k = 0U; k < copy_n; k++) {
-                if (tmp_fds[k] >= 0)
-                    close(tmp_fds[k]);
-            }
-            if (n != (ssize_t)sizeof(*out_req))
-                return -EIO;
-            return (out_req->magic != UNISU_WIRE_MAGIC) ? -EBADMSG : -EINVAL;
-        }
-        memcpy(out_fds, tmp_fds, sizeof(int) * 3);
-        return 0;
-    }
-    if (n != (ssize_t)sizeof(*out_req))
-        return -EIO;
-    if (out_req->magic != UNISU_WIRE_MAGIC)
-        return -EBADMSG;
-    return -EINVAL;
+    return unisu_wire_recv_req_with_fds(client_fd, out_req, out_fds);
 }
 
 static void handle_broker_client(const char *ctl_path, int client_fd)
@@ -420,7 +336,7 @@ static void handle_broker_client(const char *ctl_path, int client_fd)
     if (getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0) {
         wresp.decision_errno = -EACCES;
         wresp.exit_code = 13;
-        (void)send(client_fd, &wresp, sizeof(wresp), MSG_NOSIGNAL);
+        (void)unisu_wire_send_all(client_fd, &wresp, sizeof(wresp));
         return;
     }
 
@@ -428,7 +344,7 @@ static void handle_broker_client(const char *ctl_path, int client_fd)
     if (rc != 0) {
         wresp.decision_errno = rc;
         wresp.exit_code = 1;
-        (void)send(client_fd, &wresp, sizeof(wresp), MSG_NOSIGNAL);
+        (void)unisu_wire_send_all(client_fd, &wresp, sizeof(wresp));
         return;
     }
 
@@ -463,22 +379,23 @@ static void handle_broker_client(const char *ctl_path, int client_fd)
 
                 (void)setpgid(0, 0);
                 close(client_fd);
-                (void)dup2(stdio_fds[0], STDIN_FILENO);
-                (void)dup2(stdio_fds[1], STDOUT_FILENO);
-                (void)dup2(stdio_fds[2], STDERR_FILENO);
+                if (dup2(stdio_fds[0], STDIN_FILENO) < 0 ||
+                    dup2(stdio_fds[1], STDOUT_FILENO) < 0 ||
+                    dup2(stdio_fds[2], STDERR_FILENO) < 0)
+                    _exit(126);
                 if (stdio_fds[0] > 2) close(stdio_fds[0]);
                 if (stdio_fds[1] > 2) close(stdio_fds[1]);
                 if (stdio_fds[2] > 2) close(stdio_fds[2]);
 
-                if (wreq.cwd[0] == '/')
-                    (void)chdir(wreq.cwd);
+                if (wreq.cwd[0] == '/' && chdir(wreq.cwd) != 0) {
+                    if (chdir("/") != 0)
+                        _exit(126);
+                }
 
                 if (apply_4d_profile_in_child(&eval.resolved_profile) != 0)
                     _exit(126);
 
                 if (wreq.has_cmd) {
-                    /* Support direct binary execution when cmd has no shell metacharacters/spaces,
-                     * plus standard /bin/sh -c when available. */
                     if (access(sh_bin, X_OK) == 0) {
                         char *const argv_sh[] = { (char *)sh_bin, (char *)"-c", wreq.cmd, NULL };
                         execv(sh_bin, argv_sh);
@@ -492,6 +409,8 @@ static void handle_broker_client(const char *ctl_path, int client_fd)
                             argv_direct[idx++] = tok;
                             tok = strtok_r(NULL, " \t", &save);
                         }
+                        if (tok != NULL)
+                            _exit(126); /* Reject oversized argument vector rather than truncating */
                         argv_direct[idx] = NULL;
                         if (idx > 0U)
                             execv(argv_direct[0], argv_direct);
@@ -517,6 +436,8 @@ static void handle_broker_client(const char *ctl_path, int client_fd)
                         break;
                     }
                     if (wr < 0) {
+                        if (errno == EINTR)
+                            continue;
                         wresp.decision_errno = -ECHILD;
                         wresp.exit_code = 1;
                         reaped = true;
@@ -553,7 +474,28 @@ static void handle_broker_client(const char *ctl_path, int client_fd)
     if (stdio_fds[0] >= 0) close(stdio_fds[0]);
     if (stdio_fds[1] >= 0) close(stdio_fds[1]);
     if (stdio_fds[2] >= 0) close(stdio_fds[2]);
-    (void)send(client_fd, &wresp, sizeof(wresp), MSG_NOSIGNAL);
+    (void)unisu_wire_send_all(client_fd, &wresp, sizeof(wresp));
+}
+
+struct daemon_accept_ctx {
+    const char *ctl_path;
+    int srv_fd;
+};
+
+static int daemon_on_client_accept(int cfd, struct unisu_sig_reaper *reaper, void *udata)
+{
+    const struct daemon_accept_ctx *dctx = (const struct daemon_accept_ctx *)udata;
+    pid_t worker = fork();
+
+    if (worker == 0) {
+        unisu_reaper_after_fork_child(reaper);
+        close(dctx->srv_fd);
+        handle_broker_client(dctx->ctl_path, cfd);
+        close(cfd);
+        _exit(0);
+    }
+    close(cfd);
+    return (worker < 0) ? -errno : 0;
 }
 
 static int cmd_daemon(int argc, char **argv)
@@ -566,24 +508,38 @@ static int cmd_daemon(int argc, char **argv)
     bool background = false;
     bool perm_hdc = false;
     struct sockaddr_un addr;
-    struct sigaction sa;
+    struct unisu_sig_reaper reaper;
     int ctl_fd;
     int srv_fd;
     int i;
 
     for (i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--dev") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisud: missing value for --dev\n"); return 2; }
             ctl_path = argv[++i];
-        else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc)
+        } else if (strcmp(argv[i], "--sock") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisud: missing value for --sock\n"); return 2; }
             sock_path = argv[++i];
-        else if (strcmp(argv[i], "--pidfile") == 0 && i + 1 < argc)
+        } else if (strcmp(argv[i], "--pidfile") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisud: missing value for --pidfile\n"); return 2; }
             pid_path = argv[++i];
-        else if (strcmp(argv[i], "--hdc-conf") == 0 && i + 1 < argc)
+        } else if (strcmp(argv[i], "--hdc-conf") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisud: missing value for --hdc-conf\n"); return 2; }
             hdc_conf = argv[++i];
-        else if (strcmp(argv[i], "--prof-conf") == 0 && i + 1 < argc)
+        } else if (strcmp(argv[i], "--prof-conf") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "unisud: missing value for --prof-conf\n"); return 2; }
             prof_conf = argv[++i];
-        else if (strcmp(argv[i], "--background") == 0)
+        } else if (strcmp(argv[i], "--background") == 0) {
             background = true;
+        }
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (unisu_copy_cstr_exact(addr.sun_path, sizeof(addr.sun_path), sock_path) != 0) {
+        fprintf(stderr, "unisud: socket path too long (%zu >= %zu)\n",
+                strlen(sock_path), sizeof(addr.sun_path));
+        return 2;
     }
 
     mkdir_parents(hdc_conf, 0700);
@@ -608,28 +564,45 @@ static int cmd_daemon(int argc, char **argv)
         return 1;
     }
 
-    /* Restore HMAC-SHA256 verified persisted App Profiles & Permanent HDC mode */
-    (void)apply_persisted_profiles(ctl_fd, prof_conf);
-    if (load_hdc_config(hdc_conf, &perm_hdc) == 0 && perm_hdc) {
-        struct unisu_hdc_mode_req hreq = {
-            .mode = UNISU_HDC_MODE_PERMANENT,
-            .ttl_seconds = 0U,
-            .max_sessions = 0U,
-            .persist_flag = 1U,
-        };
-        (void)ioctl(ctl_fd, UNISU_IOC_SET_HDC_MODE, &hreq);
+    /* Restore HMAC-SHA256 verified persisted App Profiles & Permanent HDC mode fail-closed */
+    {
+        int rrc = apply_persisted_profiles(ctl_fd, prof_conf);
+        if (rrc != 0) {
+            fprintf(stderr, "unisud: failed to restore persisted profiles (%s): %s\n",
+                    prof_conf, strerror(-rrc));
+            close(ctl_fd);
+            return 1;
+        }
+        rrc = load_hdc_config(hdc_conf, &perm_hdc);
+        if (rrc != 0) {
+            fprintf(stderr, "unisud: failed to load persisted hdc config (%s): %s\n",
+                    hdc_conf, strerror(-rrc));
+            close(ctl_fd);
+            return 1;
+        }
+        if (perm_hdc) {
+            struct unisu_hdc_mode_req hreq = {
+                .mode = UNISU_HDC_MODE_PERMANENT,
+                .ttl_seconds = 0U,
+                .max_sessions = 0U,
+                .persist_flag = 1U,
+            };
+            if (ioctl(ctl_fd, UNISU_IOC_SET_HDC_MODE, &hreq) != 0) {
+                fprintf(stderr, "unisud: failed to apply persisted permanent hdc mode: %s\n",
+                        strerror(errno));
+                close(ctl_fd);
+                return 1;
+            }
+        }
     }
     /* Close initial PID-bound anon_inode FD before daemon fork; workers open fresh per-PID FDs */
     close(ctl_fd);
     ctl_fd = -1;
 
-    srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (srv_fd < 0)
         return 1;
 
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1U);
     (void)unlink(sock_path);
     {
         /*
@@ -689,39 +662,25 @@ static int cmd_daemon(int argc, char **argv)
             (void)write_atomic_file(pid_path, pbuf, (size_t)plen, 0600);
     }
 
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_sigterm;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; /* No SA_RESTART so accept4 wakes immediately on SIGTERM */
-    (void)sigaction(SIGTERM, &sa, NULL);
-    (void)sigaction(SIGINT, &sa, NULL);
+    if (unisu_reaper_init(&reaper) != 0) {
+        fprintf(stderr, "unisud: failed to initialize SIGCHLD self-pipe reaper: %s\n", strerror(errno));
+        close(srv_fd);
+        (void)unlink(sock_path);
+        (void)unlink(pid_path);
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
 
-    while (!g_daemon_stop) {
-        int cfd;
-        pid_t worker;
-
-        while (waitpid(-1, NULL, WNOHANG) > 0) { }
-        cfd = accept4(srv_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (cfd < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        worker = fork();
-        if (worker == 0) {
-            close(srv_fd);
-            handle_broker_client(ctl_path, cfd);
-            close(cfd);
-            _exit(0);
-        }
-        close(cfd);
-        if (worker < 0)
-            continue;
+    {
+        struct daemon_accept_ctx dctx = {
+            .ctl_path = ctl_path,
+            .srv_fd = srv_fd,
+        };
+        (void)unisu_daemon_run_loop(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX,
+                                    daemon_on_client_accept, &dctx, NULL);
     }
 
-    while (waitpid(-1, NULL, WNOHANG) > 0) { }
-
+    unisu_reaper_destroy(&reaper);
     close(srv_fd);
     (void)unlink(sock_path);
     (void)unlink(pid_path);
@@ -744,26 +703,47 @@ static int cmd_client_session(int argc, char **argv, bool is_hdc_daemon, int sta
     memset(&req, 0, sizeof(req));
     req.magic = UNISU_WIRE_MAGIC;
     req.is_hdc_daemon = is_hdc_daemon ? 1U : 0U;
-    if (!getcwd(req.cwd, sizeof(req.cwd)))
+    if (!getcwd(req.cwd, sizeof(req.cwd))) {
+        if (errno == ERANGE) {
+            fprintf(stderr, "unisu: current working directory path exceeds %zu bytes\n",
+                    sizeof(req.cwd) - 1U);
+            return 2;
+        }
         strcpy(req.cwd, "/");
+    }
 
     for (i = start_idx; i < argc; i++) {
-        if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--sock") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "unisu: missing value for --sock\n");
+                return 2;
+            }
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--strict") == 0) {
             strict_hdc = true;
-        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-c") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "unisu: missing value for -c\n");
+                return 2;
+            }
             req.has_cmd = 1U;
-            snprintf(req.cmd, sizeof(req.cmd), "%s", argv[++i]);
+            if (unisu_copy_cstr_exact(req.cmd, sizeof(req.cmd), argv[++i]) != 0) {
+                fprintf(stderr, "unisu: command exceeds maximum %zu bytes\n", sizeof(req.cmd) - 1U);
+                return 2;
+            }
         }
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (unisu_copy_cstr_exact(addr.sun_path, sizeof(addr.sun_path), sock_path) != 0) {
+        fprintf(stderr, "unisu: socket path exceeds maximum %zu bytes\n", sizeof(addr.sun_path) - 1U);
+        return 2;
     }
 
     sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd < 0)
         return 1;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1U);
 
     if (connect(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(sfd);
@@ -774,7 +754,7 @@ static int cmd_client_session(int argc, char **argv, bool is_hdc_daemon, int sta
     }
 
     if (send_req_with_stdio(sfd, &req) != 0 ||
-        recv(sfd, &resp, sizeof(resp), 0) != (ssize_t)sizeof(resp) ||
+        unisu_wire_recv_all(sfd, &resp, sizeof(resp)) != 0 ||
         resp.magic != UNISU_WIRE_MAGIC) {
         close(sfd);
         return 1;
@@ -1204,10 +1184,16 @@ static int cmd_profile(int argc, char **argv)
             prof.capabilities = (uint64_t)v;
         } else if (strcmp(argv[i], "--bundle") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --bundle\n"); return 2; }
-            snprintf(prof.bundle_name, sizeof(prof.bundle_name), "%s", argv[++i]);
+            if (unisu_copy_cstr_exact(prof.bundle_name, sizeof(prof.bundle_name), argv[++i]) != 0) {
+                fprintf(stderr, "unisu profile: --bundle exceeds maximum length\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--domain") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --domain\n"); return 2; }
-            snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", argv[++i]);
+            if (unisu_copy_cstr_exact(prof.selinux_domain, sizeof(prof.selinux_domain), argv[++i]) != 0) {
+                fprintf(stderr, "unisu profile: --domain exceeds maximum length\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--allow-su") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "unisu profile: missing value for --allow-su\n"); return 2; }
             if (atoi(argv[++i]) == 0)
@@ -1271,6 +1257,10 @@ static int cmd_profile(int argc, char **argv)
         if (fd < 0)
             return 1;
         rc = apply_persisted_profiles(fd, prof_conf);
+        if (rc != 0) {
+            fprintf(stderr, "unisu profile apply-persist: failed (%s): %s\n",
+                    prof_conf, strerror(-rc));
+        }
         close(fd);
         return (rc == 0) ? 0 : 1;
     }
@@ -1283,18 +1273,43 @@ static int cmd_profile(int argc, char **argv)
         return 1;
 
     if (strcmp(op, "set") == 0) {
-        unsigned long ic = set_mgr ? UNISU_IOC_SET_MANAGER : UNISU_IOC_UPSERT_PROFILE;
-        if (ioctl(fd, ic, &prof) != 0) {
+        struct unisu_profile_tx_ops tx_ops = {
+            .get_kernel_fn = cli_prof_get_kernel,
+            .get_manager_uid_fn = cli_prof_get_manager_uid,
+            .upsert_kernel_fn = cli_prof_upsert_kernel,
+            .delete_kernel_fn = cli_prof_delete_kernel,
+            .save_conf_fn = NULL,
+            .udata = &fd,
+        };
+        struct unisu_profile_tx_result tx_res;
+        int trc = unisu_profile_tx_set(prof_conf, NULL, &prof, set_mgr, &tx_ops, &tx_res);
+        if (trc != 0) {
+            fprintf(stderr,
+                    "unisu profile set: failed (%s) rc=%d sync=%s rollback_rc=%d\n",
+                    prof_conf, trc, prof_tx_sync_name(tx_res.sync_state), tx_res.rollback_rc);
             close(fd);
             return 1;
         }
-        (void)persist_profile_upsert(prof_conf, &prof);
     } else if (strcmp(op, "del") == 0) {
-        if (ioctl(fd, UNISU_IOC_DELETE_PROFILE, &prof.app_uid) != 0) {
+        struct unisu_profile_tx_ops tx_ops = {
+            .get_kernel_fn = cli_prof_get_kernel,
+            .get_manager_uid_fn = cli_prof_get_manager_uid,
+            .upsert_kernel_fn = cli_prof_upsert_kernel,
+            .delete_kernel_fn = cli_prof_delete_kernel,
+            .save_conf_fn = NULL,
+            .udata = &fd,
+        };
+        struct unisu_profile_tx_result tx_res;
+        int trc = unisu_profile_tx_delete(prof_conf, NULL, prof.app_uid, &tx_ops, &tx_res);
+        if (trc != 0) {
+            fprintf(stderr,
+                    "unisu profile del: failed (%s) rc=%d sync=%s rollback_rc=%d "
+                    "kernel_absent=%d disk_had_entry=%d\n",
+                    prof_conf, trc, prof_tx_sync_name(tx_res.sync_state), tx_res.rollback_rc,
+                    tx_res.kernel_already_absent ? 1 : 0, tx_res.disk_had_entry ? 1 : 0);
             close(fd);
             return 1;
         }
-        (void)persist_profile_delete(prof_conf, prof.app_uid);
     } else if (strcmp(op, "get") == 0) {
         if (ioctl(fd, UNISU_IOC_GET_PROFILE, &prof) != 0) {
             close(fd);
@@ -1444,10 +1459,17 @@ static int cmd_stage_libs(int argc, char **argv)
         return 0;
     }
     if (strcmp(op, "mount") == 0) {
-        int rc = unisu_stage_erofs_mount(img_path, manifest_path, hmac_key,
-                                         mountpoint, ctl_path, strict_ro);
+        struct unisu_stage_mount_status mst;
+        int rc = unisu_stage_erofs_mount_ex(img_path, manifest_path, hmac_key,
+                                            mountpoint, ctl_path, strict_ro, &mst);
         if (rc != 0) {
-            fprintf(stderr, "unisu stage-libs mount failed: rc=%d\n", rc);
+            fprintf(stderr,
+                    "unisu stage-libs mount failed: rc=%d rollback_rc=%d state=%s "
+                    "reason=%u mcnt=%d foreign_top=%d\n",
+                    mst.primary_rc, mst.rollback_rc,
+                    unisu_stage_rollback_state_name(mst.rollback_state),
+                    (unsigned)mst.fail_reason, mst.observed_mount_count,
+                    mst.foreign_top_mount ? 1 : 0);
             return 1;
         }
         printf("UNISU_STAGE_LIBS_MOUNT=OK target=%s\n", mountpoint);
@@ -1668,7 +1690,11 @@ static int cmd_sepolicy(int argc, char **argv)
             return 2;
         }
         req.cmd = UNISU_SEPOL_CMD_CHECK_DOMAIN;
-        snprintf(req.src_domain, sizeof(req.src_domain), "%s", pos[0]);
+        if (unisu_copy_cstr_exact(req.src_domain, sizeof(req.src_domain), pos[0]) != 0) {
+            fprintf(stderr, "unisu sepolicy: domain exceeds maximum length\n");
+            close(fd);
+            return 2;
+        }
         if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &req) != 0) {
             fprintf(stderr, "unisu sepolicy: domain '%s' not live (errno=%d)\n", pos[0], errno);
             close(fd);
@@ -1686,10 +1712,14 @@ static int cmd_sepolicy(int argc, char **argv)
         }
         req.cmd = (strcmp(op, "add") == 0) ? UNISU_SEPOL_CMD_ADD_RULE : UNISU_SEPOL_CMD_DEL_RULE;
         req.rule_op = UNISU_SEPOL_RULE_ALLOW;
-        snprintf(req.src_domain, sizeof(req.src_domain), "%s", pos[0]);
-        snprintf(req.tgt_type, sizeof(req.tgt_type), "%s", pos[1]);
-        snprintf(req.tclass, sizeof(req.tclass), "%s", pos[2]);
-        snprintf(req.perm, sizeof(req.perm), "%s", pos[3]);
+        if (unisu_copy_cstr_exact(req.src_domain, sizeof(req.src_domain), pos[0]) != 0 ||
+            unisu_copy_cstr_exact(req.tgt_type, sizeof(req.tgt_type), pos[1]) != 0 ||
+            unisu_copy_cstr_exact(req.tclass, sizeof(req.tclass), pos[2]) != 0 ||
+            unisu_copy_cstr_exact(req.perm, sizeof(req.perm), pos[3]) != 0) {
+            fprintf(stderr, "unisu sepolicy %s: argument exceeds maximum length\n", op);
+            close(fd);
+            return 2;
+        }
         if (ioctl(fd, UNISU_IOC_SEPOLICY_OP, &req) != 0) {
             fprintf(stderr, "unisu sepolicy %s failed: errno=%d\n", op, errno);
             close(fd);

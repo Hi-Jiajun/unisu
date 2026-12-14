@@ -4,7 +4,7 @@
  * anon_inode_getfd Control Channel, 4-Mode HDC Session Gate, SELinux Context
  * Inspector, and Audit Ring Companion Module.
  *
- * Uses exported Linux 6.18.32-4k GKI KMI symbols plus a zero-offset one-shot
+ * Uses exported Linux 6.18 GKI KMI symbols plus a zero-offset one-shot
  * kprobe(__nocfi) resolver for security_secctx_to_secid in unisu_sepolicy.c
  * (zero GOT relocations, zero hardcoded struct offsets, full KCFI/BTI/PAC).
  *
@@ -28,22 +28,35 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#ifndef CONFIG_UNISU_PRCTL_HOOK
 #include <linux/kprobes.h>
+#endif
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#ifndef CONFIG_UNISU_PRCTL_HOOK
+#include <linux/sched/signal.h>
+#endif
 #include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#ifndef CONFIG_UNISU_PRCTL_HOOK
 #include <linux/task_work.h>
+#endif
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
+#ifndef CONFIG_UNISU_PRCTL_HOOK
 #include <linux/wait.h>
+#endif
 
 #include "unisu_internal.h"
 
+static atomic_t g_prctl_shutting_down = ATOMIC_INIT(0);
+static atomic_t g_active_anon_fds = ATOMIC_INIT(0);
+
+#ifndef CONFIG_UNISU_PRCTL_HOOK
 struct unisu_prctl_work {
 	struct callback_head twork;
 	void __user *ureq;
@@ -51,11 +64,10 @@ struct unisu_prctl_work {
 	u32 caller_uid;
 };
 
-static atomic_t g_prctl_shutting_down = ATOMIC_INIT(0);
 static atomic_t g_prctl_inflight = ATOMIC_INIT(0);
-static atomic_t g_active_anon_fds = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(g_prctl_drain_wq);
 static bool g_prctl_kp_registered;
+#endif
 
 static void unisu_fill_caller_identity(struct unisu_caller_identity *cid)
 {
@@ -270,17 +282,8 @@ static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			return -EFAULT;
 		return unisu_store_set_hdc_mode(&req, now_ns);
 	}
-	case UNISU_IOC_POP_AUDIT: {
-		struct unisu_audit_record rec;
-		int rc;
-
-		rc = unisu_store_pop_audit(&rec);
-		if (rc != 0)
-			return rc;
-		if (copy_to_user(uarg, &rec, sizeof(rec)) != 0UL)
-			return -EFAULT;
-		return 0;
-	}
+	case UNISU_IOC_POP_AUDIT:
+		return unisu_store_pop_audit_user((struct unisu_audit_record __user *)uarg);
 	case UNISU_IOC_SET_SAFE_MODE: {
 		u32 sm = 0U;
 
@@ -365,7 +368,7 @@ static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		return rc;
 	}
 	case UNISU_IOC_DETACH_SELF_MOUNTS:
-		return 0;
+		return -EOPNOTSUPP;
 
 	case UNISU_IOC_VERIFY_MANAGER_CERT: {
 		struct unisu_cert_verify_req *creq;
@@ -558,6 +561,7 @@ static int unisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
 	}
 }
 
+#ifndef CONFIG_UNISU_PRCTL_HOOK
 static void unisu_prctl_task_work(struct callback_head *cb)
 {
 	struct unisu_prctl_work *work =
@@ -668,12 +672,7 @@ static struct kprobe g_prctl_kp = {
 	.symbol_name = "security_task_prctl",
 	.pre_handler = unisu_prctl_kprobe_pre,
 };
-
-#ifdef CONFIG_UNISU_PRCTL_HOOK
-extern int unisu_register_prctl_hook(int (*fn)(int, unsigned long, unsigned long,
-					       unsigned long, unsigned long));
-extern void unisu_unregister_prctl_hook(void);
-
+#else
 static int unisu_direct_prctl_hook(int option, unsigned long arg2, unsigned long arg3,
 				   unsigned long arg4, unsigned long arg5)
 {
@@ -681,6 +680,8 @@ static int unisu_direct_prctl_hook(int option, unsigned long arg2, unsigned long
 	u32 mgr_uid;
 
 	if ((u32)option != UNISU_PRCTL_OPTION)
+		return -ENOSYS;
+	if (unlikely(atomic_read(&g_prctl_shutting_down) != 0))
 		return -ENOSYS;
 	if (unlikely((current->flags & (PF_KTHREAD | PF_EXITING)) ||
 		     !current->mm || !current->files))
@@ -705,9 +706,11 @@ static int __init unisu_kmod_init(void)
 	int rc;
 
 	atomic_set(&g_prctl_shutting_down, 0);
-	atomic_set(&g_prctl_inflight, 0);
 	atomic_set(&g_active_anon_fds, 0);
+#ifndef CONFIG_UNISU_PRCTL_HOOK
+	atomic_set(&g_prctl_inflight, 0);
 	g_prctl_kp_registered = false;
+#endif
 	unisu_store_init();
 	unisu_sepol_init();
 
@@ -749,9 +752,9 @@ static void __exit unisu_kmod_exit(void)
 		unregister_kprobe(&g_prctl_kp);
 		g_prctl_kp_registered = false;
 	}
+	wait_event(g_prctl_drain_wq, atomic_read(&g_prctl_inflight) == 0);
 #endif
 
-	wait_event(g_prctl_drain_wq, atomic_read(&g_prctl_inflight) == 0);
 	synchronize_rcu();
 	unisu_sepol_cleanup();
 	unisu_store_cleanup();

@@ -40,6 +40,46 @@
 #define LOOP_CONFIGURE 0x4C0A
 #endif
 
+static const struct unisu_stage_test_ops *g_stage_test_ops = NULL;
+
+void unisu_stage_test_set_ops(const struct unisu_stage_test_ops *ops)
+{
+    g_stage_test_ops = ops;
+}
+
+static int stage_call_flock(int fd, int op)
+{
+    if (g_stage_test_ops && g_stage_test_ops->flock_fn)
+        return g_stage_test_ops->flock_fn(fd, op);
+    return flock(fd, op);
+}
+
+static int stage_flock_ex(int fd)
+{
+    for (;;) {
+        if (stage_call_flock(fd, LOCK_EX) == 0)
+            return 0;
+        if (errno == EINTR)
+            continue;
+        return -errno;
+    }
+}
+
+static int stage_call_mount(const char *src, const char *target, const char *fstype,
+                            unsigned long flags, const void *data)
+{
+    if (g_stage_test_ops && g_stage_test_ops->mount_fn)
+        return g_stage_test_ops->mount_fn(src, target, fstype, flags, data);
+    return mount(src, target, fstype, flags, data);
+}
+
+static int stage_call_umount2(const char *target, int flags)
+{
+    if (g_stage_test_ops && g_stage_test_ops->umount2_fn)
+        return g_stage_test_ops->umount2_fn(target, flags);
+    return umount2(target, flags);
+}
+
 static bool path_has_prefix_boundary(const char *path, const char *prefix)
 {
     size_t plen = strlen(prefix);
@@ -440,8 +480,22 @@ static int stage_count_mounts(const char *mountpoint,
         /* Keep scanning so the top-most mount at mountpoint wins */
     }
 
+    if (ferror(fp)) {
+        fclose(fp);
+        return -EIO;
+    }
     fclose(fp);
     return found;
+}
+
+static int stage_call_count_mounts(const char *mountpoint,
+                                   char *out_dev,
+                                   size_t dev_cap,
+                                   bool *out_is_ro_erofs)
+{
+    if (g_stage_test_ops && g_stage_test_ops->count_mounts_fn)
+        return g_stage_test_ops->count_mounts_fn(mountpoint, out_dev, dev_cap, out_is_ro_erofs);
+    return stage_count_mounts(mountpoint, out_dev, dev_cap, out_is_ro_erofs);
 }
 
 int unisu_stage_is_mounted(const char *mountpoint,
@@ -449,7 +503,7 @@ int unisu_stage_is_mounted(const char *mountpoint,
                            size_t dev_cap,
                            bool *out_is_ro_erofs)
 {
-    int cnt = stage_count_mounts(mountpoint, out_dev, dev_cap, out_is_ro_erofs);
+    int cnt = stage_call_count_mounts(mountpoint, out_dev, dev_cap, out_is_ro_erofs);
     if (cnt < 0)
         return cnt;
     return (cnt > 0) ? 1 : 0;
@@ -554,15 +608,193 @@ static int setup_ro_autoclear_loop(int img_fd, uint64_t image_size,
     return last_err;
 }
 
-int unisu_stage_erofs_mount(const char *img_path,
-                            const char *manifest_path,
-                            const char *hmac_key_path,
-                            const char *mountpoint,
-                            const char *ctl_path,
-                            bool require_strict_ro_mode)
+static void stage_clear_loop_if_stage(const char *dev_path)
 {
+    if (!dev_path)
+        return;
+    if (strncmp(dev_path, "/dev/loop", 9U) != 0 && strncmp(dev_path, "/dev/block/loop", 15U) != 0)
+        return;
+
+    const char *loop_name = strrchr(dev_path, '/');
+    bool need_clr = false;
+    bool sysfs_checked = false;
+
+    if (loop_name && loop_name[1] != '\0') {
+        char sys_blk[128];
+        char sys_bf[160];
+        loop_name++;
+        if (snprintf(sys_blk, sizeof(sys_blk), "/sys/block/%s", loop_name) < (int)sizeof(sys_blk) &&
+            access(sys_blk, F_OK) == 0) {
+            sysfs_checked = true;
+            if (snprintf(sys_bf, sizeof(sys_bf), "/sys/block/%s/loop/backing_file", loop_name) < (int)sizeof(sys_bf)) {
+                int bfd = open(sys_bf, O_RDONLY | O_CLOEXEC);
+                if (bfd >= 0) {
+                    char bbuf[256] = { 0 };
+                    ssize_t br = read(bfd, bbuf, sizeof(bbuf) - 1U);
+                    close(bfd);
+                    if (br > 0 && strstr(bbuf, "stage_libs") != NULL)
+                        need_clr = true;
+                }
+            }
+        }
+    }
+
+    if (need_clr) {
+        int lfd = open(dev_path, O_RDONLY | O_CLOEXEC);
+        if (lfd >= 0) {
+            (void)ioctl(lfd, LOOP_CLR_FD, 0);
+            close(lfd);
+        }
+    } else if (!sysfs_checked) {
+        int lfd = open(dev_path, O_RDONLY | O_CLOEXEC);
+        if (lfd >= 0) {
+            struct loop_info64 li;
+            memset(&li, 0, sizeof(li));
+            if (ioctl(lfd, LOOP_GET_STATUS64, &li) == 0) {
+                li.lo_file_name[LO_NAME_SIZE - 1] = '\0';
+                if (strcmp((const char *)li.lo_file_name, "unisu_stage_libs.erofs") == 0)
+                    (void)ioctl(lfd, LOOP_CLR_FD, 0);
+            }
+            close(lfd);
+        }
+    }
+}
+
+const char *unisu_stage_rollback_state_name(enum unisu_stage_rollback_state state)
+{
+    switch (state) {
+    case UNISU_STAGE_RB_NONE:          return "NONE";
+    case UNISU_STAGE_RB_CLEANED:       return "CLEANED";
+    case UNISU_STAGE_RB_INDETERMINATE: return "INDETERMINATE";
+    case UNISU_STAGE_RB_RESIDUAL:      return "RESIDUAL";
+    default:                           return "UNKNOWN";
+    }
+}
+
+static int stage_rollback_unmount_checked(const char *mountpoint, const char *loop_dev)
+{
+    int rc = 0;
+
+    if (stage_call_umount2(mountpoint, 0) != 0) {
+        int err0 = (errno != 0) ? errno : EIO;
+        if (err0 == EBUSY) {
+            if (stage_call_umount2(mountpoint, MNT_DETACH) != 0) {
+                int err1 = (errno != 0) ? errno : EIO;
+                rc = -err1;
+            }
+        } else {
+            rc = -err0;
+        }
+    }
+    if (rc == 0 && !g_stage_test_ops)
+        stage_clear_loop_if_stage(loop_dev);
+    return rc;
+}
+
+static void stage_verify_rollback_outcome(const char *mountpoint,
+                                          const char *loop_dev,
+                                          int prev_mcnt,
+                                          int umount_rc,
+                                          struct unisu_stage_mount_status *st)
+{
+    char after_dev[128] = { 0 };
+    int after_cnt;
+
+    st->rollback_umount_attempted = true;
+    st->rollback_rc = umount_rc;
+
+    if (umount_rc != 0) {
+        /*
+         * Never clear a non-zero umount2() error or mark CLEANED when rollback
+         * umount2() itself failed. For -EINVAL, re-check mountinfo only to
+         * distinguish a confirmed remaining mount (>0 -> RESIDUAL) from
+         * unverifiable absence or unreadable mountinfo (<=0 -> INDETERMINATE),
+         * strictly preserving rollback_rc == -EINVAL alongside primary_rc.
+         * Any other umount error (EPERM/EACCES/EBUSY/EIO) confirms RESIDUAL.
+         */
+        if (umount_rc == -EINVAL) {
+            after_cnt = stage_call_count_mounts(mountpoint, after_dev, sizeof(after_dev), NULL);
+            if (after_cnt > 0)
+                st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+            else
+                st->rollback_state = UNISU_STAGE_RB_INDETERMINATE;
+        } else {
+            st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+        }
+        return;
+    }
+
+    after_cnt = stage_call_count_mounts(mountpoint, after_dev, sizeof(after_dev), NULL);
+    if (after_cnt < 0) {
+        st->rollback_rc = after_cnt;
+        st->rollback_state = UNISU_STAGE_RB_INDETERMINATE;
+        return;
+    }
+    if (prev_mcnt > 1) {
+        /* Top mount was our loop_dev; expect stack depth to drop and top_dev != loop_dev */
+        if (after_cnt < prev_mcnt && strcmp(after_dev, loop_dev) != 0) {
+            st->rollback_state = UNISU_STAGE_RB_CLEANED;
+        } else {
+            st->rollback_rc = -EBUSY;
+            st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+        }
+        return;
+    }
+    if (after_cnt == 0) {
+        st->rollback_state = UNISU_STAGE_RB_CLEANED;
+    } else {
+        st->rollback_rc = -EBUSY;
+        st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+    }
+}
+
+static int stage_ctl_register_mount(const char *ctl_path, const char *mountpoint, bool add)
+{
+    bool explicit_ctl = (ctl_path != NULL && ctl_path[0] != '\0');
+    int ctl_fd;
+    struct unisu_mount_entry_req mreq;
+
+    if (g_stage_test_ops && g_stage_test_ops->ctl_reg_fn)
+        return g_stage_test_ops->ctl_reg_fn(ctl_path, mountpoint, add);
+
+    ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
+    if (ctl_fd < 0) {
+        int err = (errno != 0) ? -errno : -EACCES;
+        if (!explicit_ctl && (err == -ENOSYS || err == -ENOENT || err == -EINVAL))
+            return 0; /* Standalone host/offline environment without kmod loaded */
+        return err;
+    }
+
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.mount_kind = UNISU_MNT_STAGE_EROFS;
+    if (snprintf(mreq.target_path, sizeof(mreq.target_path), "%s", mountpoint) >=
+        (int)sizeof(mreq.target_path)) {
+        close(ctl_fd);
+        return -ENAMETOOLONG;
+    }
+    if (ioctl(ctl_fd, add ? UNISU_IOC_ADD_MOUNT_PATH : UNISU_IOC_DEL_MOUNT_PATH, &mreq) != 0) {
+        int err = -errno;
+        close(ctl_fd);
+        if (!add && err == -ENOENT)
+            return 0; /* Already deregistered */
+        return err;
+    }
+    close(ctl_fd);
+    return 0;
+}
+
+int unisu_stage_erofs_mount_ex(const char *img_path,
+                               const char *manifest_path,
+                               const char *hmac_key_path,
+                               const char *mountpoint,
+                               const char *ctl_path,
+                               bool require_strict_ro_mode,
+                               struct unisu_stage_mount_status *out_status)
+{
+    struct unisu_stage_mount_status st;
     struct unisu_stage_manifest_v1 manifest;
     struct stat mp_st;
+    struct stat lock_st;
     char loop_dev[64];
     int lock_fd = -1;
     int img_fd = -1;
@@ -570,128 +802,248 @@ int unisu_stage_erofs_mount(const char *img_path,
     int mnt_check;
     int rc;
 
-    if (!img_path || !manifest_path || !mountpoint)
-        return -EINVAL;
+    memset(&st, 0, sizeof(st));
+    st.rollback_state = UNISU_STAGE_RB_NONE;
+    st.fail_reason = UNISU_STAGE_FAIL_NONE;
+
+    if (!img_path || !manifest_path || !mountpoint) {
+        rc = -EINVAL;
+        goto fail_precheck;
+    }
     if (unisu_stage_path_is_forbidden_tmp(img_path) ||
-        unisu_stage_path_is_forbidden_tmp(manifest_path))
-        return -EPERM;
+        unisu_stage_path_is_forbidden_tmp(manifest_path)) {
+        rc = -EPERM;
+        goto fail_precheck;
+    }
     rc = unisu_stage_validate_mountpoint(mountpoint);
     if (rc != 0)
-        return rc;
+        goto fail_precheck;
 
-    if (lstat(mountpoint, &mp_st) != 0)
-        return -errno;
-    if (!S_ISDIR(mp_st.st_mode))
-        return -ENOTDIR;
+    if (lstat(mountpoint, &mp_st) != 0) {
+        rc = -errno;
+        goto fail_precheck;
+    }
+    if (!S_ISDIR(mp_st.st_mode)) {
+        rc = -ENOTDIR;
+        goto fail_precheck;
+    }
 
-    /* Serialize concurrent mounts on a dedicated manifest FD never retained by loop driver */
+    /* Serialize concurrent mount + verify + kernel registration transactions under manifest flock */
     lock_fd = open(manifest_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (lock_fd < 0)
-        return -errno;
-    while (flock(lock_fd, LOCK_EX) != 0 && errno == EINTR) { }
+    if (lock_fd < 0) {
+        rc = -errno;
+        goto fail_precheck;
+    }
+    if (fstat(lock_fd, &lock_st) != 0 || !S_ISREG(lock_st.st_mode)) {
+        close(lock_fd);
+        rc = -EBADMSG;
+        goto fail_precheck;
+    }
+    rc = stage_flock_ex(lock_fd);
+    if (rc != 0) {
+        close(lock_fd);
+        goto fail_precheck;
+    }
 
     mnt_check = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
     if (mnt_check < 0) {
-        (void)flock(lock_fd, LOCK_UN);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
-        return mnt_check;
+        rc = mnt_check;
+        goto fail_precheck;
     }
     if (mnt_check > 0) {
-        (void)flock(lock_fd, LOCK_UN);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
-        return -EBUSY;
+        rc = -EBUSY;
+        goto fail_precheck;
     }
 
     rc = unisu_stage_manifest_load(manifest_path, hmac_key_path, &manifest);
     if (rc != 0) {
-        (void)flock(lock_fd, LOCK_UN);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
-        return rc;
+        goto fail_precheck;
     }
 
     /* Single-FD TOCTOU-free open -> verify -> loop bind */
     img_fd = open(img_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (img_fd < 0) {
-        int err = -errno;
-        (void)flock(lock_fd, LOCK_UN);
+        rc = -errno;
+        (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
-        return err;
+        goto fail_precheck;
     }
 
     rc = unisu_stage_verify_image_fd(img_fd, &manifest, require_strict_ro_mode, NULL);
     if (rc != 0) {
         close(img_fd);
-        (void)flock(lock_fd, LOCK_UN);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
-        return rc;
+        goto fail_precheck;
     }
 
-    rc = setup_ro_autoclear_loop(img_fd, manifest.image_size, loop_dev, &loop_fd);
+    if (g_stage_test_ops && g_stage_test_ops->setup_loop_fn)
+        rc = g_stage_test_ops->setup_loop_fn(img_fd, manifest.image_size, loop_dev, &loop_fd);
+    else
+        rc = setup_ro_autoclear_loop(img_fd, manifest.image_size, loop_dev, &loop_fd);
     if (rc != 0) {
         close(img_fd);
-        (void)flock(lock_fd, LOCK_UN);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
+        goto fail_precheck;
+    }
+    snprintf(st.expected_dev, sizeof(st.expected_dev), "%s", loop_dev);
+
+    /* Mount read-only EROFS with MS_RDONLY | MS_NODEV | MS_NOSUID */
+    if (stage_call_mount(loop_dev, mountpoint, "erofs", MS_RDONLY | MS_NODEV | MS_NOSUID, NULL) != 0) {
+        rc = -errno;
+        if (loop_fd >= 0) {
+            (void)ioctl(loop_fd, LOOP_CLR_FD, 0);
+            close(loop_fd);
+        }
+        close(img_fd);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        goto fail_precheck;
+    }
+    st.mount_attempted = true;
+
+    /* Decouple immediately: LO_FLAGS_AUTOCLEAR keeps loop alive until umount, zero FD held! */
+    if (loop_fd >= 0)
+        close(loop_fd);
+    close(img_fd);
+
+    /*
+     * Post-mount verification with honest 3-state compensation semantics:
+     *   CLEANED       - rollback umount succeeded and mountinfo confirmed removal
+     *   INDETERMINATE - mountinfo unreadable, mount unobserved, or rollback umount
+     *                   returned -EINVAL without a remaining mount (cannot confirm clean)
+     *   RESIDUAL      - rollback umount failed with remaining mount or non-EINVAL error,
+     *                   mount remained after umount, or foreign top mount preserved
+     */
+    {
+        char top_dev[128] = { 0 };
+        bool top_ro_erofs = false;
+        int mcnt = stage_call_count_mounts(mountpoint, top_dev, sizeof(top_dev), &top_ro_erofs);
+
+        st.observed_mount_count = mcnt;
+        snprintf(st.observed_top_dev, sizeof(st.observed_top_dev), "%s", top_dev);
+
+        if (mcnt < 0) {
+            int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
+            st.primary_rc = mcnt;
+            st.fail_reason = UNISU_STAGE_FAIL_MOUNTINFO_READ;
+            stage_verify_rollback_outcome(mountpoint, loop_dev, mcnt, um_rc, &st);
+            (void)stage_call_flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+            if (out_status)
+                *out_status = st;
+            return mcnt;
+        }
+        if (mcnt == 0) {
+            if (!g_stage_test_ops)
+                stage_clear_loop_if_stage(loop_dev);
+            st.primary_rc = -EIO;
+            st.rollback_rc = 0;
+            st.rollback_umount_attempted = false;
+            st.fail_reason = UNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED;
+            st.rollback_state = UNISU_STAGE_RB_INDETERMINATE;
+            (void)stage_call_flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+            if (out_status)
+                *out_status = st;
+            return -EIO;
+        }
+        if (mcnt > 1) {
+            st.primary_rc = -EBUSY;
+            if (strcmp(top_dev, loop_dev) == 0) {
+                int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
+                st.fail_reason = UNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP;
+                stage_verify_rollback_outcome(mountpoint, loop_dev, mcnt, um_rc, &st);
+            } else {
+                /* Refuse blind umount2() so we never detach an unrelated top-most mount */
+                st.foreign_top_mount = true;
+                st.rollback_umount_attempted = false;
+                st.rollback_rc = -EPERM;
+                st.fail_reason = UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT;
+                st.rollback_state = UNISU_STAGE_RB_RESIDUAL;
+            }
+            (void)stage_call_flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+            if (out_status)
+                *out_status = st;
+            return -EBUSY;
+        }
+        if (strcmp(top_dev, loop_dev) != 0) {
+            /* Single mount observed but belongs to another device: never blind-umount */
+            st.primary_rc = -EIO;
+            st.foreign_top_mount = true;
+            st.rollback_umount_attempted = false;
+            st.rollback_rc = -EPERM;
+            st.fail_reason = UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT;
+            st.rollback_state = UNISU_STAGE_RB_RESIDUAL;
+            (void)stage_call_flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+            if (out_status)
+                *out_status = st;
+            return -EIO;
+        }
+        if (!top_ro_erofs) {
+            int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
+            st.primary_rc = -EPERM;
+            st.fail_reason = UNISU_STAGE_FAIL_NON_RO_EROFS;
+            stage_verify_rollback_outcome(mountpoint, loop_dev, mcnt, um_rc, &st);
+            (void)stage_call_flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+            if (out_status)
+                *out_status = st;
+            return -EPERM;
+        }
+    }
+
+    /* Register in kernel RCU mount registry BEFORE releasing serialization lock; check rollback on error */
+    rc = stage_ctl_register_mount(ctl_path, mountpoint, true);
+    if (rc != 0) {
+        int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
+        st.primary_rc = rc;
+        st.fail_reason = UNISU_STAGE_FAIL_CTL_REGISTER;
+        stage_verify_rollback_outcome(mountpoint, loop_dev, 1, um_rc, &st);
+        (void)stage_call_flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        if (out_status)
+            *out_status = st;
         return rc;
     }
 
-    /* Mount read-only EROFS with MS_RDONLY | MS_NODEV | MS_NOSUID */
-    if (mount(loop_dev, mountpoint, "erofs", MS_RDONLY | MS_NODEV | MS_NOSUID, NULL) != 0) {
-        int err = -errno;
-        (void)ioctl(loop_fd, LOOP_CLR_FD, 0);
-        close(loop_fd);
-        close(img_fd);
-        (void)flock(lock_fd, LOCK_UN);
-        close(lock_fd);
-        return err;
-    }
-
-    /* Decouple immediately: LO_FLAGS_AUTOCLEAR keeps loop alive until umount, zero FD held! */
-    close(loop_fd);
-    close(img_fd);
-
-    /* Lock-free anti-overmount guard: even if flock() was denied by SELinux, never leave a stacked mount */
-    {
-        char top_dev[128] = { 0 };
-        int mcnt = stage_count_mounts(mountpoint, top_dev, sizeof(top_dev), NULL);
-        if (mcnt > 1 && strcmp(top_dev, loop_dev) == 0) {
-            if (umount2(mountpoint, 0) != 0 && errno == EBUSY)
-                (void)umount2(mountpoint, MNT_DETACH);
-            (void)flock(lock_fd, LOCK_UN);
-            close(lock_fd);
-            return -EBUSY;
-        }
-    }
-
-    (void)flock(lock_fd, LOCK_UN);
+    (void)stage_call_flock(lock_fd, LOCK_UN);
     close(lock_fd);
-
-    /* Best-effort registration in kernel RCU mount registry via stealth prctl -> anon_inode FD */
-    {
-        int ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
-        if (ctl_fd >= 0) {
-            struct unisu_mount_entry_req mreq;
-            memset(&mreq, 0, sizeof(mreq));
-            mreq.mount_kind = UNISU_MNT_STAGE_EROFS;
-            snprintf(mreq.target_path, sizeof(mreq.target_path), "%s", mountpoint);
-            (void)ioctl(ctl_fd, UNISU_IOC_ADD_MOUNT_PATH, &mreq);
-            close(ctl_fd);
-        }
-    }
-
+    st.primary_rc = 0;
+    st.rollback_rc = 0;
+    st.rollback_state = UNISU_STAGE_RB_NONE;
+    st.fail_reason = UNISU_STAGE_FAIL_NONE;
+    if (out_status)
+        *out_status = st;
     return 0;
+
+fail_precheck:
+    st.primary_rc = rc;
+    st.rollback_state = UNISU_STAGE_RB_NONE;
+    st.fail_reason = UNISU_STAGE_FAIL_PRECHECK;
+    if (out_status)
+        *out_status = st;
+    return rc;
 }
 
-static void stage_deregister_kernel_mount(const char *ctl_path, const char *mountpoint)
+int unisu_stage_erofs_mount(const char *img_path,
+                            const char *manifest_path,
+                            const char *hmac_key_path,
+                            const char *mountpoint,
+                            const char *ctl_path,
+                            bool require_strict_ro_mode)
 {
-    int ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
-    if (ctl_fd >= 0) {
-        struct unisu_mount_entry_req mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        mreq.mount_kind = UNISU_MNT_STAGE_EROFS;
-        snprintf(mreq.target_path, sizeof(mreq.target_path), "%s", mountpoint);
-        (void)ioctl(ctl_fd, UNISU_IOC_DEL_MOUNT_PATH, &mreq);
-        close(ctl_fd);
-    }
+    return unisu_stage_erofs_mount_ex(img_path, manifest_path, hmac_key_path,
+                                      mountpoint, ctl_path, require_strict_ro_mode, NULL);
 }
 
 int unisu_stage_erofs_umount_ctl(const char *mountpoint,
@@ -712,86 +1064,50 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
     mounted = unisu_stage_is_mounted(mountpoint, dev_path, sizeof(dev_path), &is_ro_erofs);
     if (mounted < 0)
         return mounted;
-    if (mounted == 0) {
-        stage_deregister_kernel_mount(ctl_path, mountpoint);
-        return 0;
-    }
+    if (mounted == 0)
+        return stage_ctl_register_mount(ctl_path, mountpoint, false);
     /* Refuse to unmount unrelated non-EROFS or writable mounts */
     if (!is_ro_erofs)
         return -EPERM;
 
-    if (umount2(mountpoint, 0) != 0) {
+    if (stage_call_umount2(mountpoint, 0) != 0) {
         int saved = errno;
-        if (saved == EINVAL && unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL) == 0) {
+        if (saved == EINVAL) {
+            int chk = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
+            if (chk < 0)
+                return chk;
+            if (chk > 0)
+                return -EINVAL;
             /* Concurrent unmount already detached this mountpoint */
         } else if (saved == EBUSY && allow_detach_fallback) {
-            if (umount2(mountpoint, MNT_DETACH) != 0 &&
-                !(errno == EINVAL && unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL) == 0))
-                return -errno;
+            if (stage_call_umount2(mountpoint, MNT_DETACH) != 0) {
+                int det_err = errno;
+                if (det_err == EINVAL) {
+                    int chk = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
+                    if (chk < 0)
+                        return chk;
+                    if (chk > 0)
+                        return -EINVAL;
+                } else {
+                    return -det_err;
+                }
+            }
         } else {
             return -saved;
         }
     }
 
-    /* Confirm zero residual mountpoint in /proc/self/mountinfo */
+    /* Confirm zero residual mountpoint in /proc/self/mountinfo before deregistering */
     mounted = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
     if (mounted < 0)
         return mounted;
     if (mounted > 0)
         return -EBUSY;
 
-    /* Defensively clear loop device ONLY if still bound to stage_libs.erofs (prefer sysfs to avoid 0x4c05 AVC) */
-    if (strncmp(dev_path, "/dev/loop", 9U) == 0 || strncmp(dev_path, "/dev/block/loop", 15U) == 0) {
-        const char *loop_name = strrchr(dev_path, '/');
-        bool need_clr = false;
-        bool sysfs_checked = false;
+    if (!g_stage_test_ops)
+        stage_clear_loop_if_stage(dev_path);
 
-        if (loop_name && loop_name[1] != '\0') {
-            char sys_blk[128];
-            char sys_bf[160];
-            loop_name++;
-            if (snprintf(sys_blk, sizeof(sys_blk), "/sys/block/%s", loop_name) < (int)sizeof(sys_blk) &&
-                access(sys_blk, F_OK) == 0) {
-                sysfs_checked = true;
-                if (snprintf(sys_bf, sizeof(sys_bf), "/sys/block/%s/loop/backing_file", loop_name) < (int)sizeof(sys_bf)) {
-                    int bfd = open(sys_bf, O_RDONLY | O_CLOEXEC);
-                    if (bfd >= 0) {
-                        char bbuf[256] = { 0 };
-                        ssize_t br = read(bfd, bbuf, sizeof(bbuf) - 1U);
-                        close(bfd);
-                        if (br > 0 && strstr(bbuf, "stage_libs") != NULL)
-                            need_clr = true;
-                    }
-                    /* ENOENT means LO_FLAGS_AUTOCLEAR already unbound the loop cleanly */
-                }
-            }
-        }
-
-        if (need_clr) {
-            int lfd = open(dev_path, O_RDONLY | O_CLOEXEC);
-            if (lfd >= 0) {
-                (void)ioctl(lfd, LOOP_CLR_FD, 0);
-                close(lfd);
-            }
-        } else if (!sysfs_checked) {
-            int lfd = open(dev_path, O_RDONLY | O_CLOEXEC);
-            if (lfd >= 0) {
-                struct loop_info64 li;
-                memset(&li, 0, sizeof(li));
-                if (ioctl(lfd, LOOP_GET_STATUS64, &li) == 0) {
-                    li.lo_file_name[LO_NAME_SIZE - 1] = '\0';
-                    if (strcmp((const char *)li.lo_file_name, "unisu_stage_libs.erofs") == 0)
-                        (void)ioctl(lfd, LOOP_CLR_FD, 0);
-                }
-                close(lfd);
-            }
-        }
-    }
-
-    /* Deregister mountpoint from kernel RCU mount registry (best-effort, zero FD leak) */
-    stage_deregister_kernel_mount(ctl_path, mountpoint);
-
-    return 0;
+    return stage_ctl_register_mount(ctl_path, mountpoint, false);
 }
 
 int unisu_stage_erofs_umount(const char *mountpoint, bool allow_detach_fallback)

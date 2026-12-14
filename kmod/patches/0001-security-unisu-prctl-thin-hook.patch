@@ -1,40 +1,80 @@
 From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:48:00 +0800
 Subject: [PATCH] security: add optional SRCU-safe thin prctl hook for UniSU
 
-Optional minimal in-tree hook for future kernel image integration (S4 #00.A7).
 When CONFIG_UNISU_PRCTL_HOOK=y, security_task_prctl() delegates unknown
-option UNISU_PRCTL_OPTION directly in sleepable syscall context under
-SRCU read protection (guaranteeing safe module unload via synchronize_srcu
-even while callers sleep in copy_from_user/anon_inode_getfile); otherwise
-unisu_kmod.ko operates cleanly out-of-tree via standard exported
-register_kprobe + task_work_add.
+option 0x554E5355 to an optional SRCU-protected callback registered by
+unisu_kmod instead of relying on kprobe attachment. Declare the shared
+callback typedef and registration prototypes in <linux/security.h> and
+depend on SECURITY in Kconfig so CONFIG_WERROR builds cleanly with zero
+-Wmissing-prototypes warnings. Leaving CONFIG_UNISU_PRCTL_HOOK=n keeps
+the upstream path untouched with zero overhead and zero GKI KMI drift
+across Linux 6.18.32 through 6.18.67+.
 
 Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
 ---
- security/security.c | 50 +++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 50 insertions(+)
+ include/linux/security.h |  7 +++++++
+ security/Kconfig         |  8 ++++++++
+ security/security.c      | 48 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 63 insertions(+)
 
+diff --git a/include/linux/security.h b/include/linux/security.h
+index b64598e5d..7ced1257e 100644
+--- a/include/linux/security.h
++++ b/include/linux/security.h
+@@ -533,6 +533,13 @@ int security_task_kill(struct task_struct *p, struct kernel_siginfo *info,
+ 			int sig, const struct cred *cred);
+ int security_task_prctl(int option, unsigned long arg2, unsigned long arg3,
+ 			unsigned long arg4, unsigned long arg5);
++#ifdef CONFIG_UNISU_PRCTL_HOOK
++typedef int (*unisu_prctl_hook_fn)(int option, unsigned long arg2,
++				   unsigned long arg3, unsigned long arg4,
++				   unsigned long arg5);
++int unisu_register_prctl_hook(unisu_prctl_hook_fn fn);
++void unisu_unregister_prctl_hook(void);
++#endif
+ void security_task_to_inode(struct task_struct *p, struct inode *inode);
+ int security_create_user_ns(const struct cred *cred);
+ int security_ipc_permission(struct kern_ipc_perm *ipcp, short flag);
+diff --git a/security/Kconfig b/security/Kconfig
+index 285f284df..f52a5a3af 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -224,6 +224,14 @@ source "security/selinux/Kconfig"
+ source "security/smack/Kconfig"
+ source "security/tomoyo/Kconfig"
+ source "security/apparmor/Kconfig"
++config UNISU_PRCTL_HOOK
++	bool "Optional SRCU-safe thin prctl hook for UniSU"
++	depends on SECURITY
++	default n
++	help
++	  Exports a single optional SRCU-protected prctl hook helper for the
++	  out-of-tree UniSU companion module instead of relying solely on
++	  kprobe attachment. Leave disabled if unused.
+ source "security/loadpin/Kconfig"
+ source "security/yama/Kconfig"
+ source "security/safesetid/Kconfig"
 diff --git a/security/security.c b/security/security.c
+index fff3069e2..63a990c29 100644
 --- a/security/security.c
 +++ b/security/security.c
-@@ -31,6 +31,10 @@
- #include <linux/fs.h>
- #include <net/flow.h>
- #include <net/sock.h>
+@@ -21,6 +21,10 @@
+ #include <linux/lsm_hooks.h>
+ #include <linux/mman.h>
+ #include <linux/mount.h>
 +#ifdef CONFIG_UNISU_PRCTL_HOOK
 +#include <linux/mutex.h>
 +#include <linux/srcu.h>
 +#endif
- 
- #define SECURITY_HOOK_ACTIVE_KEY(HOOK, IDX) security_hook_active_##HOOK##_##IDX
- 
-@@ -3763,6 +3767,39 @@
+ #include <linux/personality.h>
+ #include <linux/backing-dev.h>
+ #include <linux/string.h>
+@@ -3763,6 +3767,37 @@ int security_task_kill(struct task_struct *p, struct kernel_siginfo *info,
   * Return: Return -ENOSYS if no-one wanted to handle this op, any other value
   *         to cause prctl() to return immediately with that value.
   */
 +#ifdef CONFIG_UNISU_PRCTL_HOOK
-+typedef int (*unisu_prctl_hook_fn)(int, unsigned long, unsigned long,
-+				   unsigned long, unsigned long);
 +DEFINE_STATIC_SRCU(g_unisu_prctl_srcu);
 +static DEFINE_MUTEX(g_unisu_prctl_lock);
 +static unisu_prctl_hook_fn __rcu g_unisu_prctl_hook;
@@ -68,7 +108,7 @@ diff --git a/security/security.c b/security/security.c
  int security_task_prctl(int option, unsigned long arg2, unsigned long arg3,
  			unsigned long arg4, unsigned long arg5)
  {
-@@ -3770,6 +3807,19 @@
+@@ -3770,6 +3805,19 @@ int security_task_prctl(int option, unsigned long arg2, unsigned long arg3,
  	int rc = LSM_RET_DEFAULT(task_prctl);
  	struct lsm_static_call *scall;
  

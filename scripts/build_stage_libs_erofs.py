@@ -238,7 +238,8 @@ def write_manifest(
         )
 
     blob = body + hmac_tag
-    assert len(blob) == 96
+    if len(blob) != 96:
+        raise RuntimeError(f"Internal error: stage manifest blob size {len(blob)} != 96")
     atomic_write_ro(manifest_path, blob)
 
 

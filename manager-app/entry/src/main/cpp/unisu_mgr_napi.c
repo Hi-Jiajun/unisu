@@ -107,59 +107,45 @@ static const char *mgr_hdc_mode_str(uint32_t m)
     }
 }
 
-static void mgr_mkdir_parents(const char *file_path)
-{
-    char tmp[280];
-    size_t len = strlen(file_path);
+static const struct unisu_cfg_io_ops *g_mgr_io_ops = NULL;
+static const unisu_mgr_ctl_ops_t *g_mgr_ctl_ops = NULL;
+static const char *g_mgr_test_modules_dir = NULL;
 
-    if (len == 0U || len >= sizeof(tmp))
-        return;
-    memcpy(tmp, file_path, len + 1U);
-    for (size_t i = 1U; i < len; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            (void)mkdir(tmp, 0700);
-            tmp[i] = '/';
-        }
-    }
+__attribute__((visibility("default")))
+void unisu_mgr_test_set_io_ops(const struct unisu_cfg_io_ops *ops)
+{
+    __atomic_store_n(&g_mgr_io_ops, ops, __ATOMIC_RELEASE);
 }
 
-static uint64_t g_mgr_tmp_seq = 0ULL;
+__attribute__((visibility("default")))
+void unisu_mgr_test_set_ctl_ops(const unisu_mgr_ctl_ops_t *ops)
+{
+    __atomic_store_n(&g_mgr_ctl_ops, ops, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+void unisu_mgr_test_set_modules_dir(const char *modules_dir)
+{
+    __atomic_store_n(&g_mgr_test_modules_dir, modules_dir, __ATOMIC_RELEASE);
+}
+
+static const char *mgr_resolve_modules_dir(const char *modules_dir)
+{
+    if (modules_dir && modules_dir[0] != '\0')
+        return modules_dir;
+    {
+        const char *ov = __atomic_load_n(&g_mgr_test_modules_dir, __ATOMIC_ACQUIRE);
+        if (ov && ov[0] != '\0')
+            return ov;
+    }
+    return UNISU_DEFAULT_MODULES_DIR;
+}
 
 static int mgr_atomic_write(const char *path, const void *buf, size_t len, mode_t mode)
 {
-    char tmp[320];
-    uint64_t seq;
-    int fd;
-    size_t off = 0U;
+    const struct unisu_cfg_io_ops *ops = __atomic_load_n(&g_mgr_io_ops, __ATOMIC_ACQUIRE);
 
-    seq = __atomic_fetch_add(&g_mgr_tmp_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%" PRIu64, path, (int)getpid(), seq) >= (int)sizeof(tmp))
-        return -ENAMETOOLONG;
-    mgr_mkdir_parents(path);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode);
-    if (fd < 0)
-        return -errno;
-    while (off < len) {
-        ssize_t w = write(fd, (const uint8_t *)buf + off, len - off);
-        if (w < 0) {
-            int err = errno;
-            if (err == EINTR)
-                continue;
-            close(fd);
-            (void)unlink(tmp);
-            return -err;
-        }
-        off += (size_t)w;
-    }
-    (void)fsync(fd);
-    close(fd);
-    if (rename(tmp, path) != 0) {
-        int err = -errno;
-        (void)unlink(tmp);
-        return err;
-    }
-    return 0;
+    return unisu_cfg_write_atomic_ops(path, buf, len, mode, ops);
 }
 
 static bool mgr_parse_u64_strict(const char *s, uint64_t *out)
@@ -197,34 +183,93 @@ static bool napi_read_utf8_exact(ohos_napi_get_value_string_utf8_fn get_str,
     return true;
 }
 
+static void mgr_write_status_error_json(char *out_json, size_t cap, int err_code, const char *stage)
+{
+    int n;
+
+    if (!out_json || cap == 0U)
+        return;
+    n = snprintf(out_json, cap,
+                 "{\"ok\":false,\"status\":\"error\",\"error_code\":%d,\"error_stage\":\"%s\"}",
+                 err_code, stage ? stage : "unknown");
+    if (n <= 0 || (size_t)n >= cap)
+        out_json[0] = '\0';
+}
+
 __attribute__((visibility("default")))
 int unisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
 {
+    const unisu_mgr_ctl_ops_t *cops = __atomic_load_n(&g_mgr_ctl_ops, __ATOMIC_ACQUIRE);
     struct unisu_info_resp info;
     struct unisu_mount_entry_req mreq;
     int fd;
+    int irc;
+    int mrc;
     int n;
 
     if (!out_json || cap == 0U)
         return -EINVAL;
     out_json[0] = '\0';
 
-    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_MANAGER_APP);
-    if (fd < 0)
-        return -errno;
-    if (ioctl(fd, UNISU_IOC_GET_INFO, &info) != 0) {
-        int err = -errno;
-        close(fd);
+    memset(&info, 0, sizeof(info));
+    memset(&mreq, 0, sizeof(mreq));
+
+    errno = 0;
+    fd = (cops && cops->open_ctl_fn)
+             ? cops->open_ctl_fn(ctl_path, UNISU_ROLE_MANAGER_APP, cops->udata)
+             : unisu_open_ctl_fd(ctl_path, UNISU_ROLE_MANAGER_APP);
+    if (fd < 0) {
+        int err = (errno != 0) ? -errno : -ENOENT;
+        mgr_write_status_error_json(out_json, cap, err, "open_ctl");
         return err;
     }
-    memset(&mreq, 0, sizeof(mreq));
-    (void)ioctl(fd, UNISU_IOC_GET_MOUNT_AT, &mreq);
-    close(fd);
+
+    errno = 0;
+    irc = (cops && cops->ioctl_fn)
+              ? cops->ioctl_fn(fd, (unsigned long)UNISU_IOC_GET_INFO, &info, cops->udata)
+              : ioctl(fd, UNISU_IOC_GET_INFO, &info);
+    if (irc != 0) {
+        int err = (errno != 0) ? -errno : ((irc < 0) ? irc : -EIO);
+        if (cops && cops->close_fn)
+            (void)cops->close_fn(fd, cops->udata);
+        else
+            close(fd);
+        mgr_write_status_error_json(out_json, cap, err, "get_info");
+        return err;
+    }
+
+    errno = 0;
+    mrc = (cops && cops->ioctl_fn)
+              ? cops->ioctl_fn(fd, (unsigned long)UNISU_IOC_GET_MOUNT_AT, &mreq, cops->udata)
+              : ioctl(fd, UNISU_IOC_GET_MOUNT_AT, &mreq);
+    {
+        int mount_err = (mrc != 0) ? ((errno != 0) ? -errno : ((mrc < 0) ? mrc : -EIO)) : 0;
+        if (cops && cops->close_fn)
+            (void)cops->close_fn(fd, cops->udata);
+        else
+            close(fd);
+        if (mount_err != 0) {
+            /* Never fabricate active_mounts=0 when GET_MOUNT_AT fails */
+            n = snprintf(out_json, cap,
+                         "{\"ok\":false,\"status\":\"error\",\"error_code\":%d,"
+                         "\"error_stage\":\"get_mount_at\",\"abi_version\":%u,\"kmod_flags\":%u,"
+                         "\"active_profiles\":%u,\"active_mounts\":null,\"mounts_available\":false,"
+                         "\"hdc_mode\":\"%s\",\"hdc_remaining_ms\":%" PRIu64 ","
+                         "\"safe_mode\":%u,\"audit_count\":%u}",
+                         mount_err, info.abi_version, info.kmod_flags, info.active_profile_count,
+                         mgr_hdc_mode_str(info.hdc_mode), (uint64_t)info.hdc_remaining_ms,
+                         info.safe_mode_active, info.audit_entry_count);
+            if (n <= 0 || (size_t)n >= cap)
+                mgr_write_status_error_json(out_json, cap, mount_err, "get_mount_at");
+            return mount_err;
+        }
+    }
 
     n = snprintf(out_json, cap,
-                 "{\"abi_version\":%u,\"kmod_flags\":%u,\"active_profiles\":%u,"
-                 "\"active_mounts\":%u,\"hdc_mode\":\"%s\",\"hdc_remaining_ms\":%" PRIu64 ","
-                 "\"safe_mode\":%u,\"audit_count\":%u}",
+                 "{\"ok\":true,\"status\":\"ok\",\"error_code\":0,"
+                 "\"abi_version\":%u,\"kmod_flags\":%u,\"active_profiles\":%u,"
+                 "\"active_mounts\":%u,\"mounts_available\":true,\"hdc_mode\":\"%s\","
+                 "\"hdc_remaining_ms\":%" PRIu64 ",\"safe_mode\":%u,\"audit_count\":%u}",
                  info.abi_version, info.kmod_flags, info.active_profile_count,
                  mreq.total_count, mgr_hdc_mode_str(info.hdc_mode),
                  (uint64_t)info.hdc_remaining_ms, info.safe_mode_active,
@@ -333,7 +378,7 @@ static bool mgr_module_id_valid(const char *module_id)
 __attribute__((visibility("default")))
 int unisu_mgr_set_module_enabled(const char *modules_dir, const char *module_id, bool enabled)
 {
-    const char *mroot = (modules_dir && modules_dir[0]) ? modules_dir : UNISU_DEFAULT_MODULES_DIR;
+    const char *mroot = mgr_resolve_modules_dir(modules_dir);
     char dis_path[320];
 
     if (!mgr_module_id_valid(module_id))
@@ -352,10 +397,122 @@ int unisu_mgr_set_module_enabled(const char *modules_dir, const char *module_id,
     return mgr_atomic_write(dis_path, "disabled_by_manager\n", 20U, 0644);
 }
 
+static bool mgr_is_hard_excluded_bundle(const char *bundle, size_t len)
+{
+    static const char *const excluded[] = {
+        "init",
+        "samgr",
+        "accesstoken_service",
+        "storage_daemon",
+        "foundation",
+        "ueventd",
+        "param_watcher",
+    };
+
+    if (!bundle || len == 0U)
+        return true;
+    for (size_t i = 0U; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
+        size_t elen = strlen(excluded[i]);
+        if (len == elen && memcmp(bundle, excluded[i], elen) == 0)
+            return true;
+    }
+    return false;
+}
+
+static int mgr_read_scope_file_locked(const char *scope_path, char *out_text, size_t cap)
+{
+    struct stat st;
+    int fd;
+    size_t got = 0U;
+    uint8_t extra = 0U;
+
+    if (!scope_path || !out_text || cap == 0U)
+        return -EINVAL;
+    out_text[0] = '\0';
+
+    fd = open(scope_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return -errno;
+    if (fstat(fd, &st) != 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EPERM;
+    }
+    if (st.st_size < 0 || (size_t)st.st_size > 2048U) {
+        close(fd);
+        return -EFBIG;
+    }
+    if ((size_t)st.st_size + 1U > cap) {
+        close(fd);
+        return -ENOSPC;
+    }
+
+    while (got < (size_t)st.st_size) {
+        ssize_t r = read(fd, out_text + got, (size_t)st.st_size - got);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            int err = -errno;
+            close(fd);
+            out_text[0] = '\0';
+            return err;
+        }
+        if (r == 0) {
+            close(fd);
+            out_text[0] = '\0';
+            return -EIO;
+        }
+        got += (size_t)r;
+    }
+    for (;;) {
+        ssize_t er = read(fd, &extra, 1U);
+        if (er < 0 && errno == EINTR)
+            continue;
+        if (er != 0) {
+            int err = (er < 0) ? -errno : -EIO;
+            close(fd);
+            out_text[0] = '\0';
+            return err;
+        }
+        break;
+    }
+    close(fd);
+
+    if (memchr(out_text, '\0', got) != NULL) {
+        out_text[0] = '\0';
+        return -EBADMSG;
+    }
+    out_text[got] = '\0';
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int unisu_mgr_get_module_scope(const char *modules_dir, const char *module_id,
+                               char *out_text, size_t cap)
+{
+    const char *mroot = mgr_resolve_modules_dir(modules_dir);
+    char scope_path[320];
+
+    if (!mgr_module_id_valid(module_id) || !out_text || cap == 0U)
+        return -EINVAL;
+    out_text[0] = '\0';
+    if (mroot[0] != '/' || strstr(mroot, "..") != NULL)
+        return -EINVAL;
+    if (snprintf(scope_path, sizeof(scope_path), "%s/%s/spawnisk/scope.conf", mroot, module_id) >=
+        (int)sizeof(scope_path))
+        return -ENAMETOOLONG;
+
+    return mgr_read_scope_file_locked(scope_path, out_text, cap);
+}
+
 __attribute__((visibility("default")))
 int unisu_mgr_set_module_scope(const char *modules_dir, const char *module_id, const char *scope_text)
 {
-    const char *mroot = (modules_dir && modules_dir[0]) ? modules_dir : UNISU_DEFAULT_MODULES_DIR;
+    const char *mroot = mgr_resolve_modules_dir(modules_dir);
     char scope_path[320];
 
     if (!mgr_module_id_valid(module_id) || !spawnisk_scope_text_valid(scope_text))
@@ -367,6 +524,194 @@ int unisu_mgr_set_module_scope(const char *modules_dir, const char *module_id, c
         return -ENAMETOOLONG;
 
     return mgr_atomic_write(scope_path, scope_text, strlen(scope_text), 0644);
+}
+
+static int mgr_parse_bundle_list(const char *text, char out_items[][128], size_t max_items,
+                                 size_t *out_count, bool reject_hard_excluded)
+{
+    const char *p = text;
+    size_t n = 0U;
+
+    *out_count = 0U;
+    if (!text || text[0] == '\0')
+        return 0;
+
+    while (*p != '\0') {
+        const char *eol;
+        const char *ts;
+        const char *te;
+        size_t tlen;
+
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+            p++;
+        if (*p == '\0')
+            break;
+        eol = strchr(p, '\n');
+        if (!eol)
+            eol = p + strlen(p);
+        ts = p;
+        te = eol;
+        while (te > ts && (te[-1] == ' ' || te[-1] == '\t' || te[-1] == '\r'))
+            te--;
+        tlen = (size_t)(te - ts);
+        if (tlen >= 128U || !spawnisk_bundle_name_valid_n(ts, tlen))
+            return -EINVAL;
+        if (reject_hard_excluded && mgr_is_hard_excluded_bundle(ts, tlen))
+            return -EINVAL;
+        if (n >= max_items)
+            return -ENOSPC;
+        memcpy(out_items[n], ts, tlen);
+        out_items[n][tlen] = '\0';
+        n++;
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    *out_count = n;
+    return 0;
+}
+
+static bool mgr_bundle_list_contains(char items[][128], size_t count, const char *name, size_t len)
+{
+    for (size_t i = 0U; i < count; i++) {
+        if (strlen(items[i]) == len && memcmp(items[i], name, len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool mgr_append_scope_line(char *dst, size_t cap, size_t *pos, const char *line, size_t len)
+{
+    if (*pos + len + 1U >= cap)
+        return false;
+    memcpy(dst + *pos, line, len);
+    *pos += len;
+    dst[(*pos)++] = '\n';
+    dst[*pos] = '\0';
+    return true;
+}
+
+__attribute__((visibility("default")))
+int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
+                                 const char *enable_bundles, const char *disable_bundles)
+{
+    const char *mroot = mgr_resolve_modules_dir(modules_dir);
+    char scope_path[320];
+    char existing[2050];
+    char merged[2050];
+    char en_list[32][128];
+    char dis_list[32][128];
+    bool en_seen[32] = { false };
+    size_t en_cnt = 0U, dis_cnt = 0U;
+    size_t out_pos = 0U;
+    int lock_fd = -1;
+    int rc;
+
+    if (!mgr_module_id_valid(module_id))
+        return -EINVAL;
+    if (mroot[0] != '/' || strstr(mroot, "..") != NULL)
+        return -EINVAL;
+    if (snprintf(scope_path, sizeof(scope_path), "%s/%s/spawnisk/scope.conf", mroot, module_id) >=
+        (int)sizeof(scope_path))
+        return -ENAMETOOLONG;
+
+    rc = mgr_parse_bundle_list(enable_bundles, en_list, 32U, &en_cnt, true);
+    if (rc != 0)
+        return rc;
+    rc = mgr_parse_bundle_list(disable_bundles, dis_list, 32U, &dis_cnt, false);
+    if (rc != 0)
+        return rc;
+
+    rc = unisu_cfg_lock_acquire(scope_path, &lock_fd);
+    if (rc != 0)
+        return rc;
+
+    existing[0] = '\0';
+    rc = mgr_read_scope_file_locked(scope_path, existing, sizeof(existing));
+    if (rc != 0 && rc != -ENOENT) {
+        unisu_cfg_lock_release(lock_fd);
+        return rc;
+    }
+
+    merged[0] = '\0';
+    if (rc == 0) {
+        const char *p = existing;
+        while (*p != '\0') {
+            const char *eol = strchr(p, '\n');
+            const char *ts;
+            const char *te;
+            size_t tlen;
+
+            if (!eol)
+                eol = p + strlen(p);
+            ts = p;
+            while (ts < eol && (*ts == ' ' || *ts == '\t' || *ts == '\r'))
+                ts++;
+            te = eol;
+            while (te > ts && (te[-1] == ' ' || te[-1] == '\t' || te[-1] == '\r'))
+                te--;
+            tlen = (size_t)(te - ts);
+            if (tlen > 0U) {
+                const char *bname = NULL;
+                size_t blen = 0U;
+
+                if (ts[0] != '#') {
+                    if (tlen > 7U && memcmp(ts, "bundle:", 7U) == 0 &&
+                        !(tlen == 8U && ts[7] == '*')) {
+                        bname = ts + 7U;
+                        blen = tlen - 7U;
+                    } else if (memchr(ts, ':', tlen) == NULL && !(tlen == 1U && ts[0] == '*')) {
+                        bname = ts;
+                        blen = tlen;
+                    }
+                }
+                if (bname) {
+                    if (mgr_is_hard_excluded_bundle(bname, blen) ||
+                        mgr_bundle_list_contains(dis_list, dis_cnt, bname, blen)) {
+                        /* Drop hard-excluded or explicitly disabled bundle only */
+                    } else {
+                        if (!mgr_append_scope_line(merged, sizeof(merged), &out_pos, ts, tlen)) {
+                            unisu_cfg_lock_release(lock_fd);
+                            return -ENOSPC;
+                        }
+                        for (size_t k = 0U; k < en_cnt; k++) {
+                            if (strlen(en_list[k]) == blen && memcmp(en_list[k], bname, blen) == 0)
+                                en_seen[k] = true;
+                        }
+                    }
+                } else {
+                    /* Preserve all comments, uid:, cert_sha256:, deny_bundle:, deny_uid:, and * verbatim */
+                    if (!mgr_append_scope_line(merged, sizeof(merged), &out_pos, ts, tlen)) {
+                        unisu_cfg_lock_release(lock_fd);
+                        return -ENOSPC;
+                    }
+                }
+            }
+            p = (*eol == '\n') ? (eol + 1) : eol;
+        }
+    }
+
+    for (size_t i = 0U; i < en_cnt; i++) {
+        size_t elen = strlen(en_list[i]);
+        if (en_seen[i] || mgr_bundle_list_contains(dis_list, dis_cnt, en_list[i], elen))
+            continue;
+        if (!mgr_append_scope_line(merged, sizeof(merged), &out_pos, en_list[i], elen)) {
+            unisu_cfg_lock_release(lock_fd);
+            return -ENOSPC;
+        }
+        en_seen[i] = true;
+        for (size_t j = i + 1U; j < en_cnt; j++) {
+            if (strlen(en_list[j]) == elen && memcmp(en_list[j], en_list[i], elen) == 0)
+                en_seen[j] = true;
+        }
+    }
+
+    if (out_pos == 0U || out_pos > 2048U || !spawnisk_scope_text_valid(merged)) {
+        unisu_cfg_lock_release(lock_fd);
+        return -EINVAL;
+    }
+
+    rc = mgr_atomic_write(scope_path, merged, out_pos, 0644);
+    unisu_cfg_lock_release(lock_fd);
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -511,14 +856,20 @@ int unisu_mgr_verify_hap_json(const char *hap_path, const char *root_ca_path,
 
 static napi_value js_get_status_json(napi_env env, napi_callback_info info)
 {
-    char buf[512];
+    char buf[768];
+    int rc;
     napi_value out = NULL;
     ohos_napi_create_string_utf8_fn create_str =
         MGR_RESOLVE_NAPI(ohos_napi_create_string_utf8_fn, napi_create_string_utf8);
 
     (void)info;
-    if (unisu_mgr_get_status_json(NULL, buf, sizeof(buf)) != 0)
-        snprintf(buf, sizeof(buf), "{}");
+    buf[0] = '\0';
+    rc = unisu_mgr_get_status_json(NULL, buf, sizeof(buf));
+    if (rc != 0 && buf[0] == '\0') {
+        snprintf(buf, sizeof(buf),
+                 "{\"ok\":false,\"status\":\"error\",\"error_code\":%d,\"error_stage\":\"status_query\"}",
+                 rc);
+    }
     if (create_str)
         (void)create_str(env, buf, strlen(buf), &out);
     return out;
@@ -672,6 +1023,136 @@ static napi_value js_upsert_profile_cert(napi_env env, napi_callback_info info)
     return out;
 }
 
+static bool mgr_json_escape_copy(const char *src, char *dst, size_t dst_cap, size_t *out_len)
+{
+    size_t pos = 0U;
+
+    if (!src || !dst || dst_cap == 0U)
+        return false;
+    for (size_t i = 0U; src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+        const char *esc = NULL;
+        char ubuf[7];
+
+        if (c == '"') {
+            esc = "\\\"";
+        } else if (c == '\\') {
+            esc = "\\\\";
+        } else if (c == '\n') {
+            esc = "\\n";
+        } else if (c == '\r') {
+            esc = "\\r";
+        } else if (c == '\t') {
+            esc = "\\t";
+        } else if (c < 0x20U) {
+            snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned int)c);
+            esc = ubuf;
+        }
+        if (esc) {
+            size_t elen = strlen(esc);
+            if (pos + elen >= dst_cap)
+                return false;
+            memcpy(dst + pos, esc, elen);
+            pos += elen;
+        } else {
+            if (pos + 1U >= dst_cap)
+                return false;
+            dst[pos++] = (char)c;
+        }
+    }
+    dst[pos] = '\0';
+    if (out_len)
+        *out_len = pos;
+    return true;
+}
+
+static napi_value js_get_module_scope(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1U;
+    napi_value argv[1] = { NULL };
+    char mod_id[96] = { 0 };
+    char raw_scope[2050];
+    char esc_scope[4200];
+    char buf[4400];
+    int rc = -ENOSYS;
+    napi_value out = NULL;
+    ohos_napi_get_cb_info_fn get_cb =
+        MGR_RESOLVE_NAPI(ohos_napi_get_cb_info_fn, napi_get_cb_info);
+    ohos_napi_get_value_string_utf8_fn get_str =
+        MGR_RESOLVE_NAPI(ohos_napi_get_value_string_utf8_fn, napi_get_value_string_utf8);
+    ohos_napi_create_string_utf8_fn create_str =
+        MGR_RESOLVE_NAPI(ohos_napi_create_string_utf8_fn, napi_create_string_utf8);
+
+    raw_scope[0] = '\0';
+    if (get_cb && get_str && get_cb(env, info, &argc, argv, NULL, NULL) == 0 && argc >= 1U) {
+        if (!napi_read_utf8_exact(get_str, env, argv[0], mod_id, sizeof(mod_id)))
+            rc = -EINVAL;
+        else
+            rc = unisu_mgr_get_module_scope(NULL, mod_id, raw_scope, sizeof(raw_scope));
+    } else if (get_cb) {
+        rc = -EINVAL;
+    }
+
+    if (rc == 0) {
+        if (mgr_json_escape_copy(raw_scope, esc_scope, sizeof(esc_scope), NULL)) {
+            int n = snprintf(buf, sizeof(buf),
+                             "{\"ok\":true,\"exists\":true,\"error_code\":0,\"scope_text\":\"%s\"}",
+                             esc_scope);
+            if (n <= 0 || (size_t)n >= sizeof(buf)) {
+                snprintf(buf, sizeof(buf),
+                         "{\"ok\":false,\"exists\":false,\"error_code\":%d,\"scope_text\":\"\"}",
+                         -ENOSPC);
+            }
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "{\"ok\":false,\"exists\":false,\"error_code\":%d,\"scope_text\":\"\"}",
+                     -ENOSPC);
+        }
+    } else if (rc == -ENOENT) {
+        snprintf(buf, sizeof(buf),
+                 "{\"ok\":true,\"exists\":false,\"error_code\":0,\"scope_text\":\"\"}");
+    } else {
+        snprintf(buf, sizeof(buf),
+                 "{\"ok\":false,\"exists\":false,\"error_code\":%d,\"scope_text\":\"\"}",
+                 rc);
+    }
+
+    if (create_str)
+        (void)create_str(env, buf, strlen(buf), &out);
+    return out;
+}
+
+static napi_value js_merge_module_scope(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3U;
+    napi_value argv[3] = { NULL, NULL, NULL };
+    char mod_id[96] = { 0 };
+    char enable_txt[2050] = { 0 };
+    char disable_txt[2050] = { 0 };
+    int rc = -ENOSYS;
+    napi_value out = NULL;
+    ohos_napi_get_cb_info_fn get_cb =
+        MGR_RESOLVE_NAPI(ohos_napi_get_cb_info_fn, napi_get_cb_info);
+    ohos_napi_get_value_string_utf8_fn get_str =
+        MGR_RESOLVE_NAPI(ohos_napi_get_value_string_utf8_fn, napi_get_value_string_utf8);
+    ohos_napi_create_int32_fn create_i32 =
+        MGR_RESOLVE_NAPI(ohos_napi_create_int32_fn, napi_create_int32);
+
+    if (get_cb && get_str && get_cb(env, info, &argc, argv, NULL, NULL) == 0 && argc >= 3U) {
+        if (!napi_read_utf8_exact(get_str, env, argv[0], mod_id, sizeof(mod_id)) ||
+            !napi_read_utf8_exact(get_str, env, argv[1], enable_txt, sizeof(enable_txt)) ||
+            !napi_read_utf8_exact(get_str, env, argv[2], disable_txt, sizeof(disable_txt)))
+            rc = -EINVAL;
+        else
+            rc = unisu_mgr_merge_module_scope(NULL, mod_id, enable_txt, disable_txt);
+    } else if (get_cb) {
+        rc = -EINVAL;
+    }
+    if (create_i32)
+        (void)create_i32(env, rc, &out);
+    return out;
+}
+
 static napi_value js_set_module_scope(napi_env env, napi_callback_info info)
 {
     size_t argc = 2U;
@@ -771,6 +1252,8 @@ static napi_value mgr_napi_init(napi_env env, napi_value exports)
         { "upsertProfile",     js_upsert_profile      },
         { "upsertProfileCert", js_upsert_profile_cert },
         { "setModuleEnabled",  js_set_module_enabled  },
+        { "getModuleScope",    js_get_module_scope    },
+        { "mergeModuleScope",  js_merge_module_scope  },
         { "setModuleScope",    js_set_module_scope    },
         { "verifyHap",         js_verify_hap          },
     };

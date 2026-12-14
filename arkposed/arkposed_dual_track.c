@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "arkposed_api.h"
@@ -49,12 +50,14 @@
 #define ARK_R_JUMP_SLOT R_AARCH64_JUMP_SLOT
 #endif
 
-#define ARK_MAX_NATIVE_HOOKS     64U
-#define ARK_MAX_NAPI_TRAMPS      64U
-#define ARK_MAX_MERGE_HOOKS      32U
-#define ARK_MAX_PLT_PATCHED      128U
-#define ARK_MAX_FNREF_ARGV_COPY  32
-#define ARK_MAX_NAPI_PROPS_BATCH 4096U
+#define ARK_MAX_NATIVE_HOOKS       64U
+#define ARK_MAX_NAPI_TRAMPS        64U
+#define ARK_MAX_NAPI_TRAMP_ENTRIES 256U
+#define ARK_MAX_MERGE_HOOKS        32U
+#define ARK_MAX_PLT_PATCHED        128U
+#define ARK_MAX_FNREF_ARGV_COPY    32
+#define ARK_MAX_NAPI_PROPS_BATCH   4096U
+#define ARK_NAPI_AUTO_LENGTH       ((size_t)-1)
 
 /* Exact OpenHarmony / ArkCompiler C-level ABI function signatures (HarmonyOS NEXT 7.0) */
 typedef int (*orig_napi_define_properties_fn)(arkposed_napi_env_t env,
@@ -68,6 +71,13 @@ typedef int (*orig_napi_create_function_fn)(arkposed_napi_env_t env,
                                             arkposed_napi_callback_t cb,
                                             void *data,
                                             arkposed_napi_value_t *result);
+
+typedef int (*orig_napi_get_cb_info_fn)(arkposed_napi_env_t env,
+                                        arkposed_napi_cb_info_t cbinfo,
+                                        size_t *argc,
+                                        arkposed_napi_value_t *argv,
+                                        arkposed_napi_value_t *this_arg,
+                                        void **data);
 
 typedef void *(*orig_fnref_call_for_napi_fn)(void *self_fnref,
                                              const void *vm,
@@ -128,11 +138,53 @@ struct ark_native_hook_slot {
     void                     *user_data;
 };
 
+typedef enum {
+    ARK_TRAMP_STATE_FREE    = 0,
+    ARK_TRAMP_STATE_ACTIVE  = 1,
+    ARK_TRAMP_STATE_RETIRED = 2,
+} ark_tramp_state_t;
+
 struct ark_napi_tramp_slot {
-    bool                     active;
-    char                     func_name[96];
+    ark_tramp_state_t        state;
+    uint32_t                 generation;         /* Monotonically increasing; never reset to 0 */
+    uint32_t                 ref_count;          /* Surviving JS/C references holding this slot+generation */
+    uint32_t                 unmanaged_plt_refs; /* Headless PLT refs (env/obj/finalizer absent) released on reset */
+    uint32_t                 inflight;           /* Active concurrent dispatchers executing this slot */
+    uint32_t                 entry_idx;          /* Static trampoline entrypoint bound to this generation */
+    bool                     has_entry;
+    char                     func_name[ARKPOSED_MAX_NAPI_FUNC_NAME_LEN];
     arkposed_napi_callback_t orig_cb;
     void                    *orig_data;
+};
+
+struct ark_napi_tramp_entry {
+    uint32_t slot_idx;
+    uint32_t expect_gen; /* Non-zero once ever bound; permanently tombstoned on retirement */
+    bool     bound;      /* True only while bound to an active or retired slot generation */
+};
+
+#define ARK_NAPI_CB_TOKEN_MAGIC 0x41524B50544F4B31ULL /* "ARKPTOK1" */
+#define ARK_NAPI_TOKEN_BUCKETS  64U
+
+struct ark_napi_cb_token {
+    uint64_t                  magic;
+    uint64_t                  handle;
+    void                     *orig_data;
+    struct ark_napi_cb_token *next;
+    bool                      unmanaged;
+};
+
+struct ark_napi_finalizer_item {
+    uint64_t                  handle;
+    struct ark_napi_cb_token *token;
+};
+
+struct ark_napi_finalizer_ctx {
+    struct ark_napi_finalizer_ctx *next;
+    uint64_t                       fin_id;
+    bool                           disarmed;
+    size_t                         count;
+    struct ark_napi_finalizer_item items[];
 };
 
 struct ark_merge_hook_slot {
@@ -145,26 +197,197 @@ struct ark_merge_hook_slot {
     void                   *user_data;
 };
 
+#define ARK_ORIG_BIT_NAPI_DEFINE    (1U << 0)
+#define ARK_ORIG_BIT_NAPI_CREATE    (1U << 1)
+#define ARK_ORIG_BIT_FNREF_NAPI     (1U << 2)
+#define ARK_ORIG_BIT_FNREF_CALL     (1U << 3)
+#define ARK_ORIG_BIT_EXEC_OHMURL    (1U << 4)
+#define ARK_ORIG_BIT_EXEC_MODBUF    (1U << 5)
+#define ARK_ORIG_BIT_EXEC_MODBUF_S  (1U << 6)
+#define ARK_ORIG_BIT_LOAD_PATCH     (1U << 7)
+#define ARK_ORIG_BIT_NAPI_GET_CB    (1U << 8)
+
 struct ark_plt_patched_rec {
     uintptr_t slot_addr;
     uintptr_t dlpi_base;
     void     *orig_val;
+    uint32_t  kind_mask;
     bool      is_relro;
 };
+
+#define ARK_DT_MAX_INFLIGHT_THREADS 64U
+struct ark_dt_inflight_thr {
+    pthread_t tid;
+    uint32_t  depth;
+    bool      used;
+};
+
+typedef int (*ark_mprotect_fn_t)(void *addr, size_t len, int prot);
 
 static pthread_mutex_t g_dt_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ark_native_hook_slot g_native_hooks[ARK_MAX_NATIVE_HOOKS];
 static struct ark_napi_tramp_slot g_napi_tramps[ARK_MAX_NAPI_TRAMPS];
+static struct ark_napi_tramp_entry g_napi_tramp_entries[ARK_MAX_NAPI_TRAMP_ENTRIES];
+static uint32_t g_napi_tramp_entry_cursor = 0U;
+static struct ark_napi_cb_token *g_napi_token_buckets[ARK_NAPI_TOKEN_BUCKETS];
+static struct ark_napi_finalizer_ctx *g_napi_fin_ctxs = NULL;
+static uint64_t g_napi_fin_seq = 0ULL;
 static struct ark_merge_hook_slot g_merge_hooks[ARK_MAX_MERGE_HOOKS];
 static struct ark_plt_patched_rec g_plt_recs[ARK_MAX_PLT_PATCHED];
 static size_t g_plt_rec_count = 0U;
+static uint64_t g_dt_attach_gen = 0ULL;
 static uint64_t g_dt_next_handle = 100001ULL;
 static uint64_t g_dt_next_seq = 1ULL;
+static uint32_t g_napi_tramp_gen_seq = 0U;
+static uint64_t g_napi_tramp_stale_rejects = 0ULL;
+static uint64_t g_napi_tramp_js_errors = 0ULL;
+static arkposed_napi_add_finalizer_fn_t g_napi_add_finalizer_override = NULL;
+static arkposed_napi_throw_error_fn_t g_napi_throw_error_override = NULL;
+static arkposed_napi_get_cb_data_fn_t g_napi_get_cb_data_override = NULL;
+static arkposed_napi_get_named_property_fn_t g_napi_get_named_property_override = NULL;
 static arkposed_exception_mode_t g_native_exc_mode = ARKPOSED_EXC_PROTECTIVE;
+
+static pthread_mutex_t g_dt_drain_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_dt_drain_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t        g_dt_inflight_calls = 0U;
+static uint32_t        g_dt_drain_timeout_ms = 5000U;
+static struct ark_dt_inflight_thr g_dt_inflight_thrs[ARK_DT_MAX_INFLIGHT_THREADS];
+static ark_mprotect_fn_t g_ark_mprotect_fn = mprotect;
+
+static int ark_mprotect_call(void *addr, size_t len, int prot)
+{
+    ark_mprotect_fn_t fn = __atomic_load_n(&g_ark_mprotect_fn, __ATOMIC_ACQUIRE);
+    return (fn ? fn : mprotect)(addr, len, prot);
+}
+
+static void ark_dt_inflight_enter(void)
+{
+    pthread_t self = pthread_self();
+
+    pthread_mutex_lock(&g_dt_drain_lock);
+    g_dt_inflight_calls++;
+    for (size_t i = 0U; i < ARK_DT_MAX_INFLIGHT_THREADS; i++) {
+        if (g_dt_inflight_thrs[i].used && pthread_equal(g_dt_inflight_thrs[i].tid, self)) {
+            g_dt_inflight_thrs[i].depth++;
+            pthread_mutex_unlock(&g_dt_drain_lock);
+            return;
+        }
+    }
+    for (size_t i = 0U; i < ARK_DT_MAX_INFLIGHT_THREADS; i++) {
+        if (!g_dt_inflight_thrs[i].used) {
+            g_dt_inflight_thrs[i].used = true;
+            g_dt_inflight_thrs[i].tid = self;
+            g_dt_inflight_thrs[i].depth = 1U;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dt_drain_lock);
+}
+
+static void ark_dt_inflight_exit(void)
+{
+    pthread_t self = pthread_self();
+
+    pthread_mutex_lock(&g_dt_drain_lock);
+    for (size_t i = 0U; i < ARK_DT_MAX_INFLIGHT_THREADS; i++) {
+        if (g_dt_inflight_thrs[i].used && pthread_equal(g_dt_inflight_thrs[i].tid, self)) {
+            if (g_dt_inflight_thrs[i].depth > 1U) {
+                g_dt_inflight_thrs[i].depth--;
+            } else {
+                g_dt_inflight_thrs[i].depth = 0U;
+                g_dt_inflight_thrs[i].used = false;
+            }
+            break;
+        }
+    }
+    if (g_dt_inflight_calls > 0U)
+        g_dt_inflight_calls--;
+    if (g_dt_inflight_calls == 0U)
+        pthread_cond_broadcast(&g_dt_drain_cond);
+    pthread_mutex_unlock(&g_dt_drain_lock);
+}
+
+static int ark_dt_wait_inflight_drain(uint32_t timeout_ms)
+{
+    pthread_t self = pthread_self();
+    struct timespec deadline;
+    int rc = 0;
+
+    pthread_mutex_lock(&g_dt_drain_lock);
+    for (size_t i = 0U; i < ARK_DT_MAX_INFLIGHT_THREADS; i++) {
+        if (g_dt_inflight_thrs[i].used &&
+            g_dt_inflight_thrs[i].depth > 0U &&
+            pthread_equal(g_dt_inflight_thrs[i].tid, self)) {
+            pthread_mutex_unlock(&g_dt_drain_lock);
+            return -EDEADLK;
+        }
+    }
+    if (g_dt_inflight_calls == 0U) {
+        pthread_mutex_unlock(&g_dt_drain_lock);
+        return 0;
+    }
+    if (timeout_ms == 0U) {
+        pthread_mutex_unlock(&g_dt_drain_lock);
+        return -EBUSY;
+    }
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += (time_t)(timeout_ms / 1000U);
+    deadline.tv_nsec += (long)((timeout_ms % 1000U) * 1000000UL);
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    while (g_dt_inflight_calls > 0U) {
+        int wrc = pthread_cond_timedwait(&g_dt_drain_cond, &g_dt_drain_lock, &deadline);
+        if (wrc == ETIMEDOUT) {
+            rc = (g_dt_inflight_calls == 0U) ? 0 : -EBUSY;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dt_drain_lock);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+void arkposed_test_set_mprotect_fn(int (*fn)(void *addr, size_t len, int prot))
+{
+    __atomic_store_n(&g_ark_mprotect_fn, fn ? fn : mprotect, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+void arkposed_test_set_drain_timeout_ms(uint32_t timeout_ms)
+{
+    pthread_mutex_lock(&g_dt_drain_lock);
+    g_dt_drain_timeout_ms = timeout_ms;
+    pthread_mutex_unlock(&g_dt_drain_lock);
+}
+
+__attribute__((visibility("default")))
+uint32_t arkposed_dual_track_inflight_count(void)
+{
+    uint32_t c;
+
+    pthread_mutex_lock(&g_dt_drain_lock);
+    c = g_dt_inflight_calls;
+    pthread_mutex_unlock(&g_dt_drain_lock);
+    return c;
+}
+
+__attribute__((visibility("default")))
+size_t arkposed_plt_retained_count(void)
+{
+    size_t n;
+
+    pthread_mutex_lock(&g_dt_lock);
+    n = g_plt_rec_count;
+    pthread_mutex_unlock(&g_dt_lock);
+    return n;
+}
 
 /* Atomic original target addresses (stored as uintptr_t to avoid function-pointer aliasing UB) */
 static uintptr_t g_orig_napi_define_addr = 0U;
 static uintptr_t g_orig_napi_create_addr = 0U;
+static uintptr_t g_orig_napi_get_cb_info_addr = 0U;
 static uintptr_t g_orig_fnref_call_napi_addr = 0U;
 static uintptr_t g_orig_fnref_call_addr = 0U;
 static uintptr_t g_orig_exec_ohmurl_addr = 0U;
@@ -248,29 +471,310 @@ struct ark_native_snap_item {
     void                     *user_data;
 };
 
-static arkposed_napi_value_t arkposed_napi_tramp_dispatch(uint32_t slot_idx,
-                                                          arkposed_napi_env_t env,
-                                                          arkposed_napi_cb_info_t info)
+static uint32_t next_napi_tramp_gen_locked(void)
+{
+    g_napi_tramp_gen_seq++;
+    if (g_napi_tramp_gen_seq == 0U)
+        g_napi_tramp_gen_seq = 1U;
+    return g_napi_tramp_gen_seq;
+}
+
+static uint64_t make_napi_tramp_handle(uint32_t slot_idx, uint32_t gen)
+{
+    return (((uint64_t)gen) << 32) | (uint64_t)(slot_idx + 1U);
+}
+
+static bool decode_napi_tramp_handle(uint64_t handle, uint32_t *out_slot, uint32_t *out_gen)
+{
+    uint32_t lo = (uint32_t)(handle & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(handle >> 32);
+
+    if (lo == 0U || lo > ARK_MAX_NAPI_TRAMPS || hi == 0U)
+        return false;
+    *out_slot = lo - 1U;
+    *out_gen = hi;
+    return true;
+}
+
+static arkposed_napi_add_finalizer_fn_t ark_resolve_napi_add_finalizer(void)
+{
+    arkposed_napi_add_finalizer_fn_t fn =
+        __atomic_load_n(&g_napi_add_finalizer_override, __ATOMIC_ACQUIRE);
+
+    if (fn)
+        return fn;
+    return (arkposed_napi_add_finalizer_fn_t)(uintptr_t)dlsym(RTLD_DEFAULT, "napi_add_finalizer");
+}
+
+static arkposed_napi_throw_error_fn_t ark_resolve_napi_throw_error(void)
+{
+    arkposed_napi_throw_error_fn_t fn =
+        __atomic_load_n(&g_napi_throw_error_override, __ATOMIC_ACQUIRE);
+
+    if (fn)
+        return fn;
+    return (arkposed_napi_throw_error_fn_t)(uintptr_t)dlsym(RTLD_DEFAULT, "napi_throw_error");
+}
+
+static arkposed_napi_get_named_property_fn_t ark_resolve_napi_get_named_property(void)
+{
+    arkposed_napi_get_named_property_fn_t fn =
+        __atomic_load_n(&g_napi_get_named_property_override, __ATOMIC_ACQUIRE);
+
+    if (fn)
+        return fn;
+    return (arkposed_napi_get_named_property_fn_t)(uintptr_t)dlsym(
+        RTLD_DEFAULT, ARKPOSED_SYM_NAPI_GET_NAMED_PROPERTY);
+}
+
+static int plt_hook_napi_get_cb_info(arkposed_napi_env_t env,
+                                     arkposed_napi_cb_info_t cbinfo,
+                                     size_t *argc,
+                                     arkposed_napi_value_t *argv,
+                                     arkposed_napi_value_t *this_arg,
+                                     void **data);
+
+static size_t ark_token_bucket_idx(const void *ptr)
+{
+    uintptr_t v = (uintptr_t)ptr;
+    return (size_t)(((v >> 4) ^ (v >> 11)) & (ARK_NAPI_TOKEN_BUCKETS - 1U));
+}
+
+static void ark_token_register_locked(struct ark_napi_cb_token *tok)
+{
+    size_t b = ark_token_bucket_idx(tok);
+    tok->next = g_napi_token_buckets[b];
+    g_napi_token_buckets[b] = tok;
+}
+
+static struct ark_napi_cb_token *ark_token_find_locked(const void *raw_ptr)
+{
+    size_t b;
+    struct ark_napi_cb_token *cur;
+
+    if (!raw_ptr)
+        return NULL;
+    b = ark_token_bucket_idx(raw_ptr);
+    for (cur = g_napi_token_buckets[b]; cur != NULL; cur = cur->next) {
+        if ((const void *)cur == raw_ptr)
+            return (cur->magic == ARK_NAPI_CB_TOKEN_MAGIC) ? cur : NULL;
+    }
+    return NULL;
+}
+
+static bool ark_token_remove_locked(struct ark_napi_cb_token *tok)
+{
+    size_t b;
+    struct ark_napi_cb_token **pp;
+
+    if (!tok)
+        return false;
+    b = ark_token_bucket_idx(tok);
+    for (pp = &g_napi_token_buckets[b]; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == tok) {
+            *pp = tok->next;
+            tok->next = NULL;
+            tok->magic = 0ULL;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ark_token_destroy(struct ark_napi_cb_token *tok)
+{
+    if (!tok)
+        return;
+    pthread_mutex_lock(&g_dt_lock);
+    (void)ark_token_remove_locked(tok);
+    pthread_mutex_unlock(&g_dt_lock);
+    free(tok);
+}
+
+static void ark_napi_report_stale_error(arkposed_napi_env_t env, int rc, const char *msg)
+{
+    arkposed_napi_throw_error_fn_t throw_fn = ark_resolve_napi_throw_error();
+    const char *code = (rc == -ESTALE)
+                           ? "ERR_ARKPOSED_STALE_TRAMPOLINE"
+                           : ((rc == -ENOENT) ? "ERR_ARKPOSED_UNBOUND_TRAMPOLINE"
+                                              : "ERR_ARKPOSED_TRAMPOLINE_ERROR");
+
+    errno = (rc < 0) ? -rc : EINVAL;
+    if (throw_fn && env != NULL) {
+        if (throw_fn(env, code, msg ? msg : "ArkPosed N-API trampoline rejected") == 0)
+            __atomic_fetch_add(&g_napi_tramp_js_errors, 1ULL, __ATOMIC_RELAXED);
+    }
+}
+
+__attribute__((visibility("default")))
+void arkposed_set_napi_runtime_ops(const arkposed_napi_runtime_ops_t *ops)
+{
+    arkposed_napi_add_finalizer_fn_t add_fn = ops ? ops->add_finalizer_fn : NULL;
+    arkposed_napi_throw_error_fn_t throw_fn = ops ? ops->throw_error_fn : NULL;
+    arkposed_napi_get_cb_data_fn_t data_fn = ops ? ops->get_cb_data_fn : NULL;
+    arkposed_napi_get_named_property_fn_t prop_fn = ops ? ops->get_named_property_fn : NULL;
+
+    __atomic_store_n(&g_napi_add_finalizer_override, add_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_napi_throw_error_override, throw_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_napi_get_cb_data_override, data_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_napi_get_named_property_override, prop_fn, __ATOMIC_RELEASE);
+}
+
+static bool ark_napi_token_path_available(arkposed_napi_env_t env)
+{
+    void *sym;
+
+    if (env == NULL)
+        return false;
+    if (__atomic_load_n(&g_napi_get_cb_data_override, __ATOMIC_ACQUIRE) != NULL)
+        return true;
+    if (__atomic_load_n(&g_orig_napi_get_cb_info_addr, __ATOMIC_ACQUIRE) != 0U)
+        return true;
+    sym = dlsym(RTLD_DEFAULT, ARKPOSED_SYM_NAPI_GET_CB_INFO);
+    return sym != NULL && (uintptr_t)sym != (uintptr_t)(void *)&plt_hook_napi_get_cb_info;
+}
+
+static int ark_resolve_raw_cb_data(arkposed_napi_env_t env,
+                                   arkposed_napi_cb_info_t info,
+                                   void **out_data)
+{
+    arkposed_napi_get_cb_data_fn_t data_fn;
+    orig_napi_get_cb_info_fn orig_info;
+    size_t zero_argc = 0U;
+
+    if (!out_data)
+        return -EINVAL;
+    *out_data = NULL;
+
+    data_fn = __atomic_load_n(&g_napi_get_cb_data_override, __ATOMIC_ACQUIRE);
+    if (data_fn)
+        return data_fn(env, info, out_data);
+
+    orig_info = (orig_napi_get_cb_info_fn)__atomic_load_n(&g_orig_napi_get_cb_info_addr, __ATOMIC_ACQUIRE);
+    if (!orig_info) {
+        void *sym = dlsym(RTLD_DEFAULT, ARKPOSED_SYM_NAPI_GET_CB_INFO);
+        if (sym && (uintptr_t)sym != (uintptr_t)(void *)&plt_hook_napi_get_cb_info)
+            orig_info = (orig_napi_get_cb_info_fn)(uintptr_t)sym;
+    }
+    if (!orig_info)
+        return -ENOSYS;
+    return (orig_info(env, info, &zero_argc, NULL, NULL, out_data) == 0) ? 0 : -EIO;
+}
+
+static int alloc_napi_tramp_entry_locked(uint32_t slot_idx, uint32_t gen, uint32_t *out_entry)
+{
+    /*
+     * P1-13 Permanent Tombstone Policy for Legacy Bare Static Entrypoints:
+     * Only never-bound entrypoints (expect_gen == 0) may be allocated.
+     * Once retired (bound == false && expect_gen != 0), a static entrypoint is
+     * permanently tombstoned and NEVER rebound to any newer generation, eliminating
+     * cross-generation aliasing on stale raw function pointers or release_fn calls.
+     */
+    for (uint32_t step = 0U; step < ARK_MAX_NAPI_TRAMP_ENTRIES; step++) {
+        uint32_t idx = (g_napi_tramp_entry_cursor + step) % ARK_MAX_NAPI_TRAMP_ENTRIES;
+        if (!g_napi_tramp_entries[idx].bound && g_napi_tramp_entries[idx].expect_gen == 0U) {
+            g_napi_tramp_entries[idx].slot_idx = slot_idx;
+            g_napi_tramp_entries[idx].expect_gen = gen;
+            g_napi_tramp_entries[idx].bound = true;
+            g_napi_tramp_entry_cursor = (idx + 1U) % ARK_MAX_NAPI_TRAMP_ENTRIES;
+            *out_entry = idx;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+static void reclaim_napi_tramp_slot_if_ready_locked(struct ark_napi_tramp_slot *slot)
+{
+    if (slot->state == ARK_TRAMP_STATE_RETIRED &&
+        slot->ref_count == 0U &&
+        slot->inflight == 0U) {
+        uint32_t prev_gen = slot->generation;
+        uint32_t prev_entry = slot->entry_idx;
+        bool had_entry = slot->has_entry;
+        if (had_entry && prev_entry < ARK_MAX_NAPI_TRAMP_ENTRIES &&
+            g_napi_tramp_entries[prev_entry].bound &&
+            g_napi_tramp_entries[prev_entry].expect_gen == prev_gen) {
+            /* Keep expect_gen non-zero so stale bare callback calls always fail with -ESTALE */
+            g_napi_tramp_entries[prev_entry].bound = false;
+        }
+        memset(slot, 0, sizeof(*slot));
+        slot->state = ARK_TRAMP_STATE_FREE;
+        /* Preserve non-zero generation floor so stale handles always distinguish -ESTALE from -ENOENT */
+        slot->generation = prev_gen;
+    }
+}
+
+static int arkposed_napi_tramp_dispatch_checked(uint32_t slot_idx,
+                                                uint32_t expect_gen,
+                                                bool from_entry,
+                                                uint32_t entry_idx,
+                                                arkposed_napi_env_t env,
+                                                arkposed_napi_cb_info_t info,
+                                                arkposed_napi_value_t *out_result)
 {
     arkposed_napi_callback_t orig_cb = NULL;
     void *orig_data = NULL;
-    char fname[96] = { 0 };
+    char fname[ARKPOSED_MAX_NAPI_FUNC_NAME_LEN] = { 0 };
     struct ark_native_snap_item snap[ARK_MAX_NATIVE_HOOKS];
     size_t snap_cnt = 0U;
     arkposed_exception_mode_t exc_mode;
     arkposed_native_call_ctx_t ctx;
+    void *effective_result = NULL;
 
-    if (slot_idx >= ARK_MAX_NAPI_TRAMPS)
-        return NULL;
+    if (out_result)
+        *out_result = NULL;
+    if (from_entry) {
+        if (entry_idx >= ARK_MAX_NAPI_TRAMP_ENTRIES)
+            return -EINVAL;
+    } else if (slot_idx >= ARK_MAX_NAPI_TRAMPS || expect_gen == 0U) {
+        return -EINVAL;
+    }
+
+    ark_dt_inflight_enter();
 
     pthread_mutex_lock(&g_dt_lock);
-    if (!g_napi_tramps[slot_idx].active || !g_napi_tramps[slot_idx].orig_cb) {
-        pthread_mutex_unlock(&g_dt_lock);
-        return NULL;
+    if (from_entry) {
+        if (!g_napi_tramp_entries[entry_idx].bound) {
+            int stale_rc = (g_napi_tramp_entries[entry_idx].expect_gen != 0U) ? -ESTALE : -ENOENT;
+            g_napi_tramp_stale_rejects++;
+            pthread_mutex_unlock(&g_dt_lock);
+            ark_dt_inflight_exit();
+            return stale_rc;
+        }
+        slot_idx = g_napi_tramp_entries[entry_idx].slot_idx;
+        expect_gen = g_napi_tramp_entries[entry_idx].expect_gen;
     }
+
+    if (slot_idx >= ARK_MAX_NAPI_TRAMPS || expect_gen == 0U) {
+        g_napi_tramp_stale_rejects++;
+        pthread_mutex_unlock(&g_dt_lock);
+        ark_dt_inflight_exit();
+        return -EINVAL;
+    }
+    if (g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_FREE &&
+        g_napi_tramps[slot_idx].generation == 0U) {
+        g_napi_tramp_stale_rejects++;
+        pthread_mutex_unlock(&g_dt_lock);
+        ark_dt_inflight_exit();
+        return -ENOENT;
+    }
+    if (g_napi_tramps[slot_idx].state != ARK_TRAMP_STATE_ACTIVE ||
+        g_napi_tramps[slot_idx].generation != expect_gen ||
+        (from_entry && (!g_napi_tramps[slot_idx].has_entry ||
+                        g_napi_tramps[slot_idx].entry_idx != entry_idx)) ||
+        !g_napi_tramps[slot_idx].orig_cb) {
+        g_napi_tramp_stale_rejects++;
+        pthread_mutex_unlock(&g_dt_lock);
+        ark_dt_inflight_exit();
+        return -ESTALE;
+    }
+
+    g_napi_tramps[slot_idx].inflight++;
     orig_cb = g_napi_tramps[slot_idx].orig_cb;
     orig_data = g_napi_tramps[slot_idx].orig_data;
-    snprintf(fname, sizeof(fname), "%s", g_napi_tramps[slot_idx].func_name);
+    memcpy(fname, g_napi_tramps[slot_idx].func_name, sizeof(fname));
+    fname[sizeof(fname) - 1U] = '\0';
     exc_mode = g_native_exc_mode;
 
     for (size_t i = 0U; i < ARK_MAX_NATIVE_HOOKS && snap_cnt < ARK_MAX_NATIVE_HOOKS; i++) {
@@ -287,8 +791,10 @@ static arkposed_napi_value_t arkposed_napi_tramp_dispatch(uint32_t slot_idx,
     pthread_mutex_unlock(&g_dt_lock);
 
     /* Fast path when no N-API hooks match */
-    if (snap_cnt == 0U)
-        return orig_cb(env, info);
+    if (snap_cnt == 0U) {
+        effective_result = orig_cb(env, info);
+        goto out_done;
+    }
 
     memset(&ctx, 0, sizeof(ctx));
     ctx.func_name = fname;
@@ -316,7 +822,6 @@ static arkposed_napi_value_t arkposed_napi_tramp_dispatch(uint32_t slot_idx,
         }
     }
 
-    void *effective_result;
     if (!ctx.short_circuit) {
         effective_result = orig_cb(env, info);
         ctx.result = effective_result;
@@ -348,13 +853,91 @@ static arkposed_napi_value_t arkposed_napi_tramp_dispatch(uint32_t slot_idx,
             effective_result = ctx.result;
     }
 
-    return (arkposed_napi_value_t)effective_result;
+out_done:
+    pthread_mutex_lock(&g_dt_lock);
+    if (g_napi_tramps[slot_idx].inflight > 0U)
+        g_napi_tramps[slot_idx].inflight--;
+    reclaim_napi_tramp_slot_if_ready_locked(&g_napi_tramps[slot_idx]);
+    pthread_mutex_unlock(&g_dt_lock);
+
+    ark_dt_inflight_exit();
+    if (out_result)
+        *out_result = (arkposed_napi_value_t)effective_result;
+    return 0;
+}
+
+static arkposed_napi_value_t ark_napi_tramp_token_cb(arkposed_napi_env_t env,
+                                                     arkposed_napi_cb_info_t info)
+{
+    void *raw_data = NULL;
+    uint64_t handle = 0ULL;
+    uint32_t slot_idx = 0U;
+    uint32_t gen = 0U;
+    arkposed_napi_value_t res = NULL;
+    int rc;
+
+    if (ark_resolve_raw_cb_data(env, info, &raw_data) != 0 || !raw_data) {
+        pthread_mutex_lock(&g_dt_lock);
+        g_napi_tramp_stale_rejects++;
+        pthread_mutex_unlock(&g_dt_lock);
+        ark_napi_report_stale_error(env, -ESTALE,
+                                    "ArkPosed N-API closure token missing or expired");
+        return NULL;
+    }
+
+    pthread_mutex_lock(&g_dt_lock);
+    {
+        struct ark_napi_cb_token *tok = ark_token_find_locked(raw_data);
+        if (tok)
+            handle = tok->handle;
+    }
+    pthread_mutex_unlock(&g_dt_lock);
+
+    if (handle == 0ULL || !decode_napi_tramp_handle(handle, &slot_idx, &gen)) {
+        pthread_mutex_lock(&g_dt_lock);
+        g_napi_tramp_stale_rejects++;
+        pthread_mutex_unlock(&g_dt_lock);
+        ark_napi_report_stale_error(env, -ESTALE,
+                                    "ArkPosed N-API closure token retired or invalid");
+        return NULL;
+    }
+
+    rc = arkposed_napi_tramp_dispatch_checked(slot_idx, gen, false, 0U, env, info, &res);
+    if (rc != 0) {
+        ark_napi_report_stale_error(env, rc,
+                                    (rc == -ESTALE)
+                                        ? "ArkPosed N-API trampoline retired or generation mismatch"
+                                        : "ArkPosed N-API trampoline not bound");
+        return NULL;
+    }
+    return res;
+}
+
+static arkposed_napi_value_t arkposed_napi_tramp_dispatch(uint32_t entry_idx,
+                                                          arkposed_napi_env_t env,
+                                                          arkposed_napi_cb_info_t info)
+{
+    arkposed_napi_value_t res = NULL;
+    int rc = arkposed_napi_tramp_dispatch_checked(0U, 0U, true, entry_idx, env, info, &res);
+
+    if (rc != 0) {
+        ark_napi_report_stale_error(env, rc,
+                                    (rc == -ESTALE)
+                                        ? "ArkPosed N-API trampoline retired or generation mismatch"
+                                        : "ArkPosed N-API trampoline not bound");
+        return NULL;
+    }
+    return res;
 }
 
 #define ARK_DEF_NAPI_TRAMP(N) \
     static arkposed_napi_value_t ark_napi_tramp_##N( \
         arkposed_napi_env_t env, arkposed_napi_cb_info_t info) \
     { return arkposed_napi_tramp_dispatch((N), env, info); }
+
+#define ARK_DEF_NAPI_TRAMP_8(B) \
+    ARK_DEF_NAPI_TRAMP(B##0) ARK_DEF_NAPI_TRAMP(B##1) ARK_DEF_NAPI_TRAMP(B##2) ARK_DEF_NAPI_TRAMP(B##3) \
+    ARK_DEF_NAPI_TRAMP(B##4) ARK_DEF_NAPI_TRAMP(B##5) ARK_DEF_NAPI_TRAMP(B##6) ARK_DEF_NAPI_TRAMP(B##7)
 
 ARK_DEF_NAPI_TRAMP(0)  ARK_DEF_NAPI_TRAMP(1)  ARK_DEF_NAPI_TRAMP(2)  ARK_DEF_NAPI_TRAMP(3)
 ARK_DEF_NAPI_TRAMP(4)  ARK_DEF_NAPI_TRAMP(5)  ARK_DEF_NAPI_TRAMP(6)  ARK_DEF_NAPI_TRAMP(7)
@@ -372,61 +955,753 @@ ARK_DEF_NAPI_TRAMP(48) ARK_DEF_NAPI_TRAMP(49) ARK_DEF_NAPI_TRAMP(50) ARK_DEF_NAP
 ARK_DEF_NAPI_TRAMP(52) ARK_DEF_NAPI_TRAMP(53) ARK_DEF_NAPI_TRAMP(54) ARK_DEF_NAPI_TRAMP(55)
 ARK_DEF_NAPI_TRAMP(56) ARK_DEF_NAPI_TRAMP(57) ARK_DEF_NAPI_TRAMP(58) ARK_DEF_NAPI_TRAMP(59)
 ARK_DEF_NAPI_TRAMP(60) ARK_DEF_NAPI_TRAMP(61) ARK_DEF_NAPI_TRAMP(62) ARK_DEF_NAPI_TRAMP(63)
+ARK_DEF_NAPI_TRAMP(64) ARK_DEF_NAPI_TRAMP(65) ARK_DEF_NAPI_TRAMP(66) ARK_DEF_NAPI_TRAMP(67)
+ARK_DEF_NAPI_TRAMP(68) ARK_DEF_NAPI_TRAMP(69) ARK_DEF_NAPI_TRAMP(70) ARK_DEF_NAPI_TRAMP(71)
+ARK_DEF_NAPI_TRAMP(72) ARK_DEF_NAPI_TRAMP(73) ARK_DEF_NAPI_TRAMP(74) ARK_DEF_NAPI_TRAMP(75)
+ARK_DEF_NAPI_TRAMP(76) ARK_DEF_NAPI_TRAMP(77) ARK_DEF_NAPI_TRAMP(78) ARK_DEF_NAPI_TRAMP(79)
+ARK_DEF_NAPI_TRAMP(80) ARK_DEF_NAPI_TRAMP(81) ARK_DEF_NAPI_TRAMP(82) ARK_DEF_NAPI_TRAMP(83)
+ARK_DEF_NAPI_TRAMP(84) ARK_DEF_NAPI_TRAMP(85) ARK_DEF_NAPI_TRAMP(86) ARK_DEF_NAPI_TRAMP(87)
+ARK_DEF_NAPI_TRAMP(88) ARK_DEF_NAPI_TRAMP(89) ARK_DEF_NAPI_TRAMP(90) ARK_DEF_NAPI_TRAMP(91)
+ARK_DEF_NAPI_TRAMP(92) ARK_DEF_NAPI_TRAMP(93) ARK_DEF_NAPI_TRAMP(94) ARK_DEF_NAPI_TRAMP(95)
+ARK_DEF_NAPI_TRAMP(96) ARK_DEF_NAPI_TRAMP(97) ARK_DEF_NAPI_TRAMP(98) ARK_DEF_NAPI_TRAMP(99)
+ARK_DEF_NAPI_TRAMP(100) ARK_DEF_NAPI_TRAMP(101) ARK_DEF_NAPI_TRAMP(102) ARK_DEF_NAPI_TRAMP(103)
+ARK_DEF_NAPI_TRAMP(104) ARK_DEF_NAPI_TRAMP(105) ARK_DEF_NAPI_TRAMP(106) ARK_DEF_NAPI_TRAMP(107)
+ARK_DEF_NAPI_TRAMP(108) ARK_DEF_NAPI_TRAMP(109) ARK_DEF_NAPI_TRAMP(110) ARK_DEF_NAPI_TRAMP(111)
+ARK_DEF_NAPI_TRAMP(112) ARK_DEF_NAPI_TRAMP(113) ARK_DEF_NAPI_TRAMP(114) ARK_DEF_NAPI_TRAMP(115)
+ARK_DEF_NAPI_TRAMP(116) ARK_DEF_NAPI_TRAMP(117) ARK_DEF_NAPI_TRAMP(118) ARK_DEF_NAPI_TRAMP(119)
+ARK_DEF_NAPI_TRAMP(120) ARK_DEF_NAPI_TRAMP(121) ARK_DEF_NAPI_TRAMP(122) ARK_DEF_NAPI_TRAMP(123)
+ARK_DEF_NAPI_TRAMP(124) ARK_DEF_NAPI_TRAMP(125) ARK_DEF_NAPI_TRAMP(126) ARK_DEF_NAPI_TRAMP(127)
+ARK_DEF_NAPI_TRAMP(128) ARK_DEF_NAPI_TRAMP(129) ARK_DEF_NAPI_TRAMP(130) ARK_DEF_NAPI_TRAMP(131)
+ARK_DEF_NAPI_TRAMP(132) ARK_DEF_NAPI_TRAMP(133) ARK_DEF_NAPI_TRAMP(134) ARK_DEF_NAPI_TRAMP(135)
+ARK_DEF_NAPI_TRAMP(136) ARK_DEF_NAPI_TRAMP(137) ARK_DEF_NAPI_TRAMP(138) ARK_DEF_NAPI_TRAMP(139)
+ARK_DEF_NAPI_TRAMP(140) ARK_DEF_NAPI_TRAMP(141) ARK_DEF_NAPI_TRAMP(142) ARK_DEF_NAPI_TRAMP(143)
+ARK_DEF_NAPI_TRAMP(144) ARK_DEF_NAPI_TRAMP(145) ARK_DEF_NAPI_TRAMP(146) ARK_DEF_NAPI_TRAMP(147)
+ARK_DEF_NAPI_TRAMP(148) ARK_DEF_NAPI_TRAMP(149) ARK_DEF_NAPI_TRAMP(150) ARK_DEF_NAPI_TRAMP(151)
+ARK_DEF_NAPI_TRAMP(152) ARK_DEF_NAPI_TRAMP(153) ARK_DEF_NAPI_TRAMP(154) ARK_DEF_NAPI_TRAMP(155)
+ARK_DEF_NAPI_TRAMP(156) ARK_DEF_NAPI_TRAMP(157) ARK_DEF_NAPI_TRAMP(158) ARK_DEF_NAPI_TRAMP(159)
+ARK_DEF_NAPI_TRAMP(160) ARK_DEF_NAPI_TRAMP(161) ARK_DEF_NAPI_TRAMP(162) ARK_DEF_NAPI_TRAMP(163)
+ARK_DEF_NAPI_TRAMP(164) ARK_DEF_NAPI_TRAMP(165) ARK_DEF_NAPI_TRAMP(166) ARK_DEF_NAPI_TRAMP(167)
+ARK_DEF_NAPI_TRAMP(168) ARK_DEF_NAPI_TRAMP(169) ARK_DEF_NAPI_TRAMP(170) ARK_DEF_NAPI_TRAMP(171)
+ARK_DEF_NAPI_TRAMP(172) ARK_DEF_NAPI_TRAMP(173) ARK_DEF_NAPI_TRAMP(174) ARK_DEF_NAPI_TRAMP(175)
+ARK_DEF_NAPI_TRAMP(176) ARK_DEF_NAPI_TRAMP(177) ARK_DEF_NAPI_TRAMP(178) ARK_DEF_NAPI_TRAMP(179)
+ARK_DEF_NAPI_TRAMP(180) ARK_DEF_NAPI_TRAMP(181) ARK_DEF_NAPI_TRAMP(182) ARK_DEF_NAPI_TRAMP(183)
+ARK_DEF_NAPI_TRAMP(184) ARK_DEF_NAPI_TRAMP(185) ARK_DEF_NAPI_TRAMP(186) ARK_DEF_NAPI_TRAMP(187)
+ARK_DEF_NAPI_TRAMP(188) ARK_DEF_NAPI_TRAMP(189) ARK_DEF_NAPI_TRAMP(190) ARK_DEF_NAPI_TRAMP(191)
+ARK_DEF_NAPI_TRAMP(192) ARK_DEF_NAPI_TRAMP(193) ARK_DEF_NAPI_TRAMP(194) ARK_DEF_NAPI_TRAMP(195)
+ARK_DEF_NAPI_TRAMP(196) ARK_DEF_NAPI_TRAMP(197) ARK_DEF_NAPI_TRAMP(198) ARK_DEF_NAPI_TRAMP(199)
+ARK_DEF_NAPI_TRAMP(200) ARK_DEF_NAPI_TRAMP(201) ARK_DEF_NAPI_TRAMP(202) ARK_DEF_NAPI_TRAMP(203)
+ARK_DEF_NAPI_TRAMP(204) ARK_DEF_NAPI_TRAMP(205) ARK_DEF_NAPI_TRAMP(206) ARK_DEF_NAPI_TRAMP(207)
+ARK_DEF_NAPI_TRAMP(208) ARK_DEF_NAPI_TRAMP(209) ARK_DEF_NAPI_TRAMP(210) ARK_DEF_NAPI_TRAMP(211)
+ARK_DEF_NAPI_TRAMP(212) ARK_DEF_NAPI_TRAMP(213) ARK_DEF_NAPI_TRAMP(214) ARK_DEF_NAPI_TRAMP(215)
+ARK_DEF_NAPI_TRAMP(216) ARK_DEF_NAPI_TRAMP(217) ARK_DEF_NAPI_TRAMP(218) ARK_DEF_NAPI_TRAMP(219)
+ARK_DEF_NAPI_TRAMP(220) ARK_DEF_NAPI_TRAMP(221) ARK_DEF_NAPI_TRAMP(222) ARK_DEF_NAPI_TRAMP(223)
+ARK_DEF_NAPI_TRAMP(224) ARK_DEF_NAPI_TRAMP(225) ARK_DEF_NAPI_TRAMP(226) ARK_DEF_NAPI_TRAMP(227)
+ARK_DEF_NAPI_TRAMP(228) ARK_DEF_NAPI_TRAMP(229) ARK_DEF_NAPI_TRAMP(230) ARK_DEF_NAPI_TRAMP(231)
+ARK_DEF_NAPI_TRAMP(232) ARK_DEF_NAPI_TRAMP(233) ARK_DEF_NAPI_TRAMP(234) ARK_DEF_NAPI_TRAMP(235)
+ARK_DEF_NAPI_TRAMP(236) ARK_DEF_NAPI_TRAMP(237) ARK_DEF_NAPI_TRAMP(238) ARK_DEF_NAPI_TRAMP(239)
+ARK_DEF_NAPI_TRAMP(240) ARK_DEF_NAPI_TRAMP(241) ARK_DEF_NAPI_TRAMP(242) ARK_DEF_NAPI_TRAMP(243)
+ARK_DEF_NAPI_TRAMP(244) ARK_DEF_NAPI_TRAMP(245) ARK_DEF_NAPI_TRAMP(246) ARK_DEF_NAPI_TRAMP(247)
+ARK_DEF_NAPI_TRAMP(248) ARK_DEF_NAPI_TRAMP(249) ARK_DEF_NAPI_TRAMP(250) ARK_DEF_NAPI_TRAMP(251)
+ARK_DEF_NAPI_TRAMP(252) ARK_DEF_NAPI_TRAMP(253) ARK_DEF_NAPI_TRAMP(254) ARK_DEF_NAPI_TRAMP(255)
+#undef ARK_DEF_NAPI_TRAMP_8
 
-static const arkposed_napi_callback_t g_napi_tramp_fns[ARK_MAX_NAPI_TRAMPS] = {
-    ark_napi_tramp_0,  ark_napi_tramp_1,  ark_napi_tramp_2,  ark_napi_tramp_3,
-    ark_napi_tramp_4,  ark_napi_tramp_5,  ark_napi_tramp_6,  ark_napi_tramp_7,
-    ark_napi_tramp_8,  ark_napi_tramp_9,  ark_napi_tramp_10, ark_napi_tramp_11,
-    ark_napi_tramp_12, ark_napi_tramp_13, ark_napi_tramp_14, ark_napi_tramp_15,
-    ark_napi_tramp_16, ark_napi_tramp_17, ark_napi_tramp_18, ark_napi_tramp_19,
-    ark_napi_tramp_20, ark_napi_tramp_21, ark_napi_tramp_22, ark_napi_tramp_23,
-    ark_napi_tramp_24, ark_napi_tramp_25, ark_napi_tramp_26, ark_napi_tramp_27,
-    ark_napi_tramp_28, ark_napi_tramp_29, ark_napi_tramp_30, ark_napi_tramp_31,
-    ark_napi_tramp_32, ark_napi_tramp_33, ark_napi_tramp_34, ark_napi_tramp_35,
-    ark_napi_tramp_36, ark_napi_tramp_37, ark_napi_tramp_38, ark_napi_tramp_39,
-    ark_napi_tramp_40, ark_napi_tramp_41, ark_napi_tramp_42, ark_napi_tramp_43,
-    ark_napi_tramp_44, ark_napi_tramp_45, ark_napi_tramp_46, ark_napi_tramp_47,
-    ark_napi_tramp_48, ark_napi_tramp_49, ark_napi_tramp_50, ark_napi_tramp_51,
-    ark_napi_tramp_52, ark_napi_tramp_53, ark_napi_tramp_54, ark_napi_tramp_55,
-    ark_napi_tramp_56, ark_napi_tramp_57, ark_napi_tramp_58, ark_napi_tramp_59,
-    ark_napi_tramp_60, ark_napi_tramp_61, ark_napi_tramp_62, ark_napi_tramp_63,
+static const arkposed_napi_callback_t g_napi_tramp_fns[ARK_MAX_NAPI_TRAMP_ENTRIES] = {
+    ark_napi_tramp_0,   ark_napi_tramp_1,   ark_napi_tramp_2,   ark_napi_tramp_3,
+    ark_napi_tramp_4,   ark_napi_tramp_5,   ark_napi_tramp_6,   ark_napi_tramp_7,
+    ark_napi_tramp_8,   ark_napi_tramp_9,   ark_napi_tramp_10,  ark_napi_tramp_11,
+    ark_napi_tramp_12,  ark_napi_tramp_13,  ark_napi_tramp_14,  ark_napi_tramp_15,
+    ark_napi_tramp_16,  ark_napi_tramp_17,  ark_napi_tramp_18,  ark_napi_tramp_19,
+    ark_napi_tramp_20,  ark_napi_tramp_21,  ark_napi_tramp_22,  ark_napi_tramp_23,
+    ark_napi_tramp_24,  ark_napi_tramp_25,  ark_napi_tramp_26,  ark_napi_tramp_27,
+    ark_napi_tramp_28,  ark_napi_tramp_29,  ark_napi_tramp_30,  ark_napi_tramp_31,
+    ark_napi_tramp_32,  ark_napi_tramp_33,  ark_napi_tramp_34,  ark_napi_tramp_35,
+    ark_napi_tramp_36,  ark_napi_tramp_37,  ark_napi_tramp_38,  ark_napi_tramp_39,
+    ark_napi_tramp_40,  ark_napi_tramp_41,  ark_napi_tramp_42,  ark_napi_tramp_43,
+    ark_napi_tramp_44,  ark_napi_tramp_45,  ark_napi_tramp_46,  ark_napi_tramp_47,
+    ark_napi_tramp_48,  ark_napi_tramp_49,  ark_napi_tramp_50,  ark_napi_tramp_51,
+    ark_napi_tramp_52,  ark_napi_tramp_53,  ark_napi_tramp_54,  ark_napi_tramp_55,
+    ark_napi_tramp_56,  ark_napi_tramp_57,  ark_napi_tramp_58,  ark_napi_tramp_59,
+    ark_napi_tramp_60,  ark_napi_tramp_61,  ark_napi_tramp_62,  ark_napi_tramp_63,
+    ark_napi_tramp_64,  ark_napi_tramp_65,  ark_napi_tramp_66,  ark_napi_tramp_67,
+    ark_napi_tramp_68,  ark_napi_tramp_69,  ark_napi_tramp_70,  ark_napi_tramp_71,
+    ark_napi_tramp_72,  ark_napi_tramp_73,  ark_napi_tramp_74,  ark_napi_tramp_75,
+    ark_napi_tramp_76,  ark_napi_tramp_77,  ark_napi_tramp_78,  ark_napi_tramp_79,
+    ark_napi_tramp_80,  ark_napi_tramp_81,  ark_napi_tramp_82,  ark_napi_tramp_83,
+    ark_napi_tramp_84,  ark_napi_tramp_85,  ark_napi_tramp_86,  ark_napi_tramp_87,
+    ark_napi_tramp_88,  ark_napi_tramp_89,  ark_napi_tramp_90,  ark_napi_tramp_91,
+    ark_napi_tramp_92,  ark_napi_tramp_93,  ark_napi_tramp_94,  ark_napi_tramp_95,
+    ark_napi_tramp_96,  ark_napi_tramp_97,  ark_napi_tramp_98,  ark_napi_tramp_99,
+    ark_napi_tramp_100, ark_napi_tramp_101, ark_napi_tramp_102, ark_napi_tramp_103,
+    ark_napi_tramp_104, ark_napi_tramp_105, ark_napi_tramp_106, ark_napi_tramp_107,
+    ark_napi_tramp_108, ark_napi_tramp_109, ark_napi_tramp_110, ark_napi_tramp_111,
+    ark_napi_tramp_112, ark_napi_tramp_113, ark_napi_tramp_114, ark_napi_tramp_115,
+    ark_napi_tramp_116, ark_napi_tramp_117, ark_napi_tramp_118, ark_napi_tramp_119,
+    ark_napi_tramp_120, ark_napi_tramp_121, ark_napi_tramp_122, ark_napi_tramp_123,
+    ark_napi_tramp_124, ark_napi_tramp_125, ark_napi_tramp_126, ark_napi_tramp_127,
+    ark_napi_tramp_128, ark_napi_tramp_129, ark_napi_tramp_130, ark_napi_tramp_131,
+    ark_napi_tramp_132, ark_napi_tramp_133, ark_napi_tramp_134, ark_napi_tramp_135,
+    ark_napi_tramp_136, ark_napi_tramp_137, ark_napi_tramp_138, ark_napi_tramp_139,
+    ark_napi_tramp_140, ark_napi_tramp_141, ark_napi_tramp_142, ark_napi_tramp_143,
+    ark_napi_tramp_144, ark_napi_tramp_145, ark_napi_tramp_146, ark_napi_tramp_147,
+    ark_napi_tramp_148, ark_napi_tramp_149, ark_napi_tramp_150, ark_napi_tramp_151,
+    ark_napi_tramp_152, ark_napi_tramp_153, ark_napi_tramp_154, ark_napi_tramp_155,
+    ark_napi_tramp_156, ark_napi_tramp_157, ark_napi_tramp_158, ark_napi_tramp_159,
+    ark_napi_tramp_160, ark_napi_tramp_161, ark_napi_tramp_162, ark_napi_tramp_163,
+    ark_napi_tramp_164, ark_napi_tramp_165, ark_napi_tramp_166, ark_napi_tramp_167,
+    ark_napi_tramp_168, ark_napi_tramp_169, ark_napi_tramp_170, ark_napi_tramp_171,
+    ark_napi_tramp_172, ark_napi_tramp_173, ark_napi_tramp_174, ark_napi_tramp_175,
+    ark_napi_tramp_176, ark_napi_tramp_177, ark_napi_tramp_178, ark_napi_tramp_179,
+    ark_napi_tramp_180, ark_napi_tramp_181, ark_napi_tramp_182, ark_napi_tramp_183,
+    ark_napi_tramp_184, ark_napi_tramp_185, ark_napi_tramp_186, ark_napi_tramp_187,
+    ark_napi_tramp_188, ark_napi_tramp_189, ark_napi_tramp_190, ark_napi_tramp_191,
+    ark_napi_tramp_192, ark_napi_tramp_193, ark_napi_tramp_194, ark_napi_tramp_195,
+    ark_napi_tramp_196, ark_napi_tramp_197, ark_napi_tramp_198, ark_napi_tramp_199,
+    ark_napi_tramp_200, ark_napi_tramp_201, ark_napi_tramp_202, ark_napi_tramp_203,
+    ark_napi_tramp_204, ark_napi_tramp_205, ark_napi_tramp_206, ark_napi_tramp_207,
+    ark_napi_tramp_208, ark_napi_tramp_209, ark_napi_tramp_210, ark_napi_tramp_211,
+    ark_napi_tramp_212, ark_napi_tramp_213, ark_napi_tramp_214, ark_napi_tramp_215,
+    ark_napi_tramp_216, ark_napi_tramp_217, ark_napi_tramp_218, ark_napi_tramp_219,
+    ark_napi_tramp_220, ark_napi_tramp_221, ark_napi_tramp_222, ark_napi_tramp_223,
+    ark_napi_tramp_224, ark_napi_tramp_225, ark_napi_tramp_226, ark_napi_tramp_227,
+    ark_napi_tramp_228, ark_napi_tramp_229, ark_napi_tramp_230, ark_napi_tramp_231,
+    ark_napi_tramp_232, ark_napi_tramp_233, ark_napi_tramp_234, ark_napi_tramp_235,
+    ark_napi_tramp_236, ark_napi_tramp_237, ark_napi_tramp_238, ark_napi_tramp_239,
+    ark_napi_tramp_240, ark_napi_tramp_241, ark_napi_tramp_242, ark_napi_tramp_243,
+    ark_napi_tramp_244, ark_napi_tramp_245, ark_napi_tramp_246, ark_napi_tramp_247,
+    ark_napi_tramp_248, ark_napi_tramp_249, ark_napi_tramp_250, ark_napi_tramp_251,
+    ark_napi_tramp_252, ark_napi_tramp_253, ark_napi_tramp_254, ark_napi_tramp_255,
 };
 
-static arkposed_napi_callback_t allocate_napi_trampoline(const char *func_name,
-                                                         arkposed_napi_callback_t orig_cb,
-                                                         void *orig_data)
+static int allocate_napi_trampoline_ex(const char *func_name,
+                                       arkposed_napi_callback_t orig_cb,
+                                       void *orig_data,
+                                       bool need_static_entry,
+                                       bool allow_reuse,
+                                       arkposed_napi_callback_t *out_tramp,
+                                       uint64_t *out_handle)
 {
+    size_t flen;
+
     if (!func_name || func_name[0] == '\0' || !orig_cb)
-        return orig_cb;
+        return -EINVAL;
+    flen = strnlen(func_name, ARKPOSED_MAX_NAPI_FUNC_NAME_LEN);
+    if (flen >= ARKPOSED_MAX_NAPI_FUNC_NAME_LEN)
+        return -ENAMETOOLONG;
 
     /* Avoid double-wrapping one of our own trampolines */
-    for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
+    if (orig_cb == ark_napi_tramp_token_cb)
+        return -EALREADY;
+    for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMP_ENTRIES; i++) {
         if (orig_cb == g_napi_tramp_fns[i])
-            return orig_cb;
+            return -EALREADY;
     }
 
     pthread_mutex_lock(&g_dt_lock);
-    for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
-        if (g_napi_tramps[i].active &&
-            g_napi_tramps[i].orig_cb == orig_cb &&
-            g_napi_tramps[i].orig_data == orig_data &&
-            strcmp(g_napi_tramps[i].func_name, func_name) == 0) {
-            pthread_mutex_unlock(&g_dt_lock);
-            return g_napi_tramp_fns[i];
+    if (allow_reuse) {
+        for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
+            if (g_napi_tramps[i].state == ARK_TRAMP_STATE_ACTIVE &&
+                (!need_static_entry || g_napi_tramps[i].has_entry) &&
+                g_napi_tramps[i].orig_cb == orig_cb &&
+                g_napi_tramps[i].orig_data == orig_data &&
+                strcmp(g_napi_tramps[i].func_name, func_name) == 0) {
+                if (g_napi_tramps[i].ref_count == UINT32_MAX) {
+                    pthread_mutex_unlock(&g_dt_lock);
+                    return -EOVERFLOW;
+                }
+                g_napi_tramps[i].ref_count++;
+                if (out_tramp) {
+                    *out_tramp = need_static_entry
+                                     ? g_napi_tramp_fns[g_napi_tramps[i].entry_idx]
+                                     : ark_napi_tramp_token_cb;
+                }
+                if (out_handle)
+                    *out_handle = make_napi_tramp_handle((uint32_t)i, g_napi_tramps[i].generation);
+                pthread_mutex_unlock(&g_dt_lock);
+                return 0;
+            }
         }
     }
     for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
-        if (!g_napi_tramps[i].active) {
-            g_napi_tramps[i].active = true;
-            snprintf(g_napi_tramps[i].func_name, sizeof(g_napi_tramps[i].func_name), "%s", func_name);
+        /* Strictly allocate only FREE slots; RETIRED slots stay quarantined until refs==0 && inflight==0 */
+        if (g_napi_tramps[i].state == ARK_TRAMP_STATE_FREE) {
+            uint32_t gen;
+            uint32_t entry_idx = 0U;
+            if (need_static_entry) {
+                bool has_unused_entry = false;
+                for (uint32_t s = 0U; s < ARK_MAX_NAPI_TRAMP_ENTRIES; s++) {
+                    if (!g_napi_tramp_entries[s].bound && g_napi_tramp_entries[s].expect_gen == 0U) {
+                        has_unused_entry = true;
+                        break;
+                    }
+                }
+                if (!has_unused_entry) {
+                    pthread_mutex_unlock(&g_dt_lock);
+                    return -ENOSPC;
+                }
+            }
+            gen = next_napi_tramp_gen_locked();
+            if (need_static_entry &&
+                alloc_napi_tramp_entry_locked((uint32_t)i, gen, &entry_idx) != 0) {
+                pthread_mutex_unlock(&g_dt_lock);
+                return -ENOSPC;
+            }
+            memset(&g_napi_tramps[i], 0, sizeof(g_napi_tramps[i]));
+            g_napi_tramps[i].state = ARK_TRAMP_STATE_ACTIVE;
+            g_napi_tramps[i].generation = gen;
+            g_napi_tramps[i].ref_count = 1U;
+            g_napi_tramps[i].unmanaged_plt_refs = 0U;
+            g_napi_tramps[i].inflight = 0U;
+            g_napi_tramps[i].entry_idx = entry_idx;
+            g_napi_tramps[i].has_entry = need_static_entry;
+            memcpy(g_napi_tramps[i].func_name, func_name, flen + 1U);
             g_napi_tramps[i].orig_cb = orig_cb;
             g_napi_tramps[i].orig_data = orig_data;
+            if (out_tramp)
+                *out_tramp = need_static_entry ? g_napi_tramp_fns[entry_idx] : ark_napi_tramp_token_cb;
+            if (out_handle)
+                *out_handle = make_napi_tramp_handle((uint32_t)i, gen);
             pthread_mutex_unlock(&g_dt_lock);
-            return g_napi_tramp_fns[i];
+            return 0;
         }
     }
     pthread_mutex_unlock(&g_dt_lock);
-    return orig_cb; /* Graceful fail-safe fallback when trampoline table is full */
+    return -ENOSPC;
+}
+
+static struct ark_napi_cb_token *ark_napi_cb_token_create(uint64_t handle, void *orig_data)
+{
+    struct ark_napi_cb_token *tok = (struct ark_napi_cb_token *)calloc(1U, sizeof(*tok));
+
+    if (!tok)
+        return NULL;
+    tok->magic = ARK_NAPI_CB_TOKEN_MAGIC;
+    tok->handle = handle;
+    tok->orig_data = orig_data;
+    tok->unmanaged = false;
+    pthread_mutex_lock(&g_dt_lock);
+    ark_token_register_locked(tok);
+    pthread_mutex_unlock(&g_dt_lock);
+    return tok;
+}
+
+static void ark_napi_tramp_mark_unmanaged_plt_ref(uint64_t handle, struct ark_napi_cb_token *tok)
+{
+    uint32_t slot_idx = 0U, gen = 0U;
+
+    if (!decode_napi_tramp_handle(handle, &slot_idx, &gen))
+        return;
+    pthread_mutex_lock(&g_dt_lock);
+    if (g_napi_tramps[slot_idx].state != ARK_TRAMP_STATE_FREE &&
+        g_napi_tramps[slot_idx].generation == gen &&
+        g_napi_tramps[slot_idx].unmanaged_plt_refs < g_napi_tramps[slot_idx].ref_count) {
+        g_napi_tramps[slot_idx].unmanaged_plt_refs++;
+    }
+    if (tok && ark_token_find_locked(tok) == tok)
+        tok->unmanaged = true;
+    pthread_mutex_unlock(&g_dt_lock);
+}
+
+static void ark_napi_tramp_finalizer_cb(arkposed_napi_env_t env,
+                                        void *finalize_data,
+                                        void *finalize_hint)
+{
+    struct ark_napi_finalizer_ctx *fctx = (struct ark_napi_finalizer_ctx *)finalize_data;
+    bool disarmed = false;
+
+    (void)env;
+    (void)finalize_hint;
+    if (!fctx)
+        return;
+    pthread_mutex_lock(&g_dt_lock);
+    for (struct ark_napi_finalizer_ctx **pp = &g_napi_fin_ctxs; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == fctx) {
+            *pp = fctx->next;
+            fctx->next = NULL;
+            break;
+        }
+    }
+    disarmed = fctx->disarmed;
+    pthread_mutex_unlock(&g_dt_lock);
+
+    if (!disarmed) {
+        for (size_t i = 0U; i < fctx->count; i++) {
+            if (fctx->items[i].token)
+                ark_token_destroy(fctx->items[i].token);
+            if (fctx->items[i].handle != 0ULL)
+                (void)arkposed_napi_tramp_release(fctx->items[i].handle);
+        }
+    }
+    free(fctx);
+}
+
+static void ark_napi_disarm_finalizer(uint64_t fin_id)
+{
+    struct ark_napi_cb_token *tok_to_free = NULL;
+    uint64_t handle_to_rel = 0ULL;
+
+    if (fin_id == 0ULL)
+        return;
+    pthread_mutex_lock(&g_dt_lock);
+    for (struct ark_napi_finalizer_ctx *cur = g_napi_fin_ctxs; cur != NULL; cur = cur->next) {
+        if (cur->fin_id == fin_id) {
+            if (!cur->disarmed && cur->count == 1U) {
+                cur->disarmed = true;
+                tok_to_free = cur->items[0].token;
+                handle_to_rel = cur->items[0].handle;
+                cur->items[0].token = NULL;
+                cur->items[0].handle = 0ULL;
+                if (tok_to_free)
+                    (void)ark_token_remove_locked(tok_to_free);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_dt_lock);
+
+    if (tok_to_free)
+        free(tok_to_free);
+    if (handle_to_rel != 0ULL)
+        (void)arkposed_napi_tramp_release(handle_to_rel);
+}
+
+static int ark_napi_tramp_bind_js_finalizer_ex(arkposed_napi_env_t env,
+                                               arkposed_napi_value_t js_obj,
+                                               const struct ark_napi_finalizer_item *items,
+                                               size_t count,
+                                               uint64_t *out_fin_id)
+{
+    arkposed_napi_add_finalizer_fn_t add_fin;
+    struct ark_napi_finalizer_ctx *fctx;
+    uint64_t fid;
+    int frc;
+
+    if (out_fin_id)
+        *out_fin_id = 0ULL;
+    if (!items || count == 0U)
+        return 0;
+    add_fin = ark_resolve_napi_add_finalizer();
+    if (!add_fin || !env || !js_obj) {
+        /* Headless environment without a JS finalizer anchor: auto-release on checked reset after drain */
+        for (size_t i = 0U; i < count; i++)
+            ark_napi_tramp_mark_unmanaged_plt_ref(items[i].handle, items[i].token);
+        return 0;
+    }
+
+    fctx = (struct ark_napi_finalizer_ctx *)calloc(
+        1U, sizeof(*fctx) + count * sizeof(struct ark_napi_finalizer_item));
+    if (!fctx)
+        return -ENOMEM;
+    fctx->count = count;
+    memcpy(fctx->items, items, count * sizeof(struct ark_napi_finalizer_item));
+
+    pthread_mutex_lock(&g_dt_lock);
+    g_napi_fin_seq++;
+    if (g_napi_fin_seq == 0ULL)
+        g_napi_fin_seq = 1ULL;
+    fid = g_napi_fin_seq;
+    fctx->fin_id = fid;
+    fctx->disarmed = false;
+    fctx->next = g_napi_fin_ctxs;
+    g_napi_fin_ctxs = fctx;
+    pthread_mutex_unlock(&g_dt_lock);
+
+    frc = add_fin(env, js_obj, fctx, ark_napi_tramp_finalizer_cb, NULL, NULL);
+    if (frc != 0) {
+        bool still_linked = false;
+        pthread_mutex_lock(&g_dt_lock);
+        for (struct ark_napi_finalizer_ctx **pp = &g_napi_fin_ctxs; *pp != NULL; pp = &(*pp)->next) {
+            if (*pp == fctx) {
+                *pp = fctx->next;
+                fctx->next = NULL;
+                still_linked = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_dt_lock);
+        if (still_linked)
+            free(fctx);
+        return -EIO;
+    }
+    if (out_fin_id)
+        *out_fin_id = fid;
+    return 0;
+}
+
+static int ark_napi_tramp_bind_js_finalizer(arkposed_napi_env_t env,
+                                            arkposed_napi_value_t js_obj,
+                                            const struct ark_napi_finalizer_item *items,
+                                            size_t count)
+{
+    return ark_napi_tramp_bind_js_finalizer_ex(env, js_obj, items, count, NULL);
+}
+
+static void ark_napi_tramp_retire_handle(uint64_t handle)
+{
+    uint32_t slot_idx = 0U, gen = 0U;
+
+    if (!decode_napi_tramp_handle(handle, &slot_idx, &gen))
+        return;
+    pthread_mutex_lock(&g_dt_lock);
+    if (g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_ACTIVE &&
+        g_napi_tramps[slot_idx].generation == gen) {
+        g_napi_tramps[slot_idx].state = ARK_TRAMP_STATE_RETIRED;
+        reclaim_napi_tramp_slot_if_ready_locked(&g_napi_tramps[slot_idx]);
+    }
+    pthread_mutex_unlock(&g_dt_lock);
+}
+
+#if !defined(__OHOS__)
+__attribute__((visibility("hidden")))
+void arkposed_test_clear_orig_napi_create_fn(void);
+__attribute__((visibility("hidden")))
+void arkposed_test_clear_orig_napi_create_fn(void)
+{
+    __atomic_store_n(&g_orig_napi_create_addr, 0U, __ATOMIC_RELEASE);
+}
+#endif
+
+__attribute__((visibility("default")))
+int arkposed_napi_tramp_acquire(const char *func_name,
+                                arkposed_napi_callback_t orig_cb,
+                                void *orig_data,
+                                arkposed_napi_callback_t *out_tramp,
+                                uint64_t *out_handle)
+{
+    int rc;
+
+    if (!out_tramp && !out_handle)
+        return -EINVAL;
+    rc = allocate_napi_trampoline_ex(func_name, orig_cb, orig_data, true, true, out_tramp, out_handle);
+    return (rc == -EALREADY) ? -EINVAL : rc;
+}
+
+__attribute__((visibility("default")))
+int arkposed_napi_tramp_retain(uint64_t handle)
+{
+    uint32_t slot_idx = 0U, gen = 0U;
+
+    if (!decode_napi_tramp_handle(handle, &slot_idx, &gen))
+        return -EINVAL;
+
+    pthread_mutex_lock(&g_dt_lock);
+    if (g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_FREE &&
+        g_napi_tramps[slot_idx].generation == 0U) {
+        pthread_mutex_unlock(&g_dt_lock);
+        return -ENOENT;
+    }
+    if (g_napi_tramps[slot_idx].state != ARK_TRAMP_STATE_ACTIVE ||
+        g_napi_tramps[slot_idx].generation != gen) {
+        pthread_mutex_unlock(&g_dt_lock);
+        return -ESTALE;
+    }
+    if (g_napi_tramps[slot_idx].ref_count == UINT32_MAX) {
+        pthread_mutex_unlock(&g_dt_lock);
+        return -EOVERFLOW;
+    }
+    g_napi_tramps[slot_idx].ref_count++;
+    pthread_mutex_unlock(&g_dt_lock);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int arkposed_napi_tramp_release(uint64_t handle)
+{
+    uint32_t slot_idx = 0U, gen = 0U;
+
+    if (!decode_napi_tramp_handle(handle, &slot_idx, &gen))
+        return -EINVAL;
+
+    pthread_mutex_lock(&g_dt_lock);
+    if (g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_FREE) {
+        int rc = (g_napi_tramps[slot_idx].generation != 0U) ? -ESTALE : -ENOENT;
+        pthread_mutex_unlock(&g_dt_lock);
+        return rc;
+    }
+    if (g_napi_tramps[slot_idx].generation != gen) {
+        pthread_mutex_unlock(&g_dt_lock);
+        return -ESTALE;
+    }
+    if (g_napi_tramps[slot_idx].ref_count == 0U) {
+        pthread_mutex_unlock(&g_dt_lock);
+        return -ENOENT;
+    }
+    g_napi_tramps[slot_idx].ref_count--;
+    if (g_napi_tramps[slot_idx].unmanaged_plt_refs > g_napi_tramps[slot_idx].ref_count)
+        g_napi_tramps[slot_idx].unmanaged_plt_refs = g_napi_tramps[slot_idx].ref_count;
+    if (g_napi_tramps[slot_idx].ref_count == 0U &&
+        g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_ACTIVE) {
+        g_napi_tramps[slot_idx].state = ARK_TRAMP_STATE_RETIRED;
+    }
+    reclaim_napi_tramp_slot_if_ready_locked(&g_napi_tramps[slot_idx]);
+    pthread_mutex_unlock(&g_dt_lock);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int arkposed_napi_tramp_release_fn(arkposed_napi_callback_t tramp_fn)
+{
+    if (!tramp_fn)
+        return -EINVAL;
+    /* Refuse generation-less release on the universal token trampoline entrypoint */
+    if (tramp_fn == ark_napi_tramp_token_cb)
+        return -EOPNOTSUPP;
+
+    for (size_t e = 0U; e < ARK_MAX_NAPI_TRAMP_ENTRIES; e++) {
+        if (tramp_fn == g_napi_tramp_fns[e]) {
+            uint32_t slot_idx;
+            uint32_t expect_gen;
+            pthread_mutex_lock(&g_dt_lock);
+            if (!g_napi_tramp_entries[e].bound) {
+                int rc = (g_napi_tramp_entries[e].expect_gen != 0U) ? -ESTALE : -ENOENT;
+                pthread_mutex_unlock(&g_dt_lock);
+                return rc;
+            }
+            slot_idx = g_napi_tramp_entries[e].slot_idx;
+            expect_gen = g_napi_tramp_entries[e].expect_gen;
+            if (slot_idx >= ARK_MAX_NAPI_TRAMPS || expect_gen == 0U) {
+                pthread_mutex_unlock(&g_dt_lock);
+                return -ESTALE;
+            }
+            if (g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_FREE) {
+                int rc = (g_napi_tramps[slot_idx].generation != 0U) ? -ESTALE : -ENOENT;
+                pthread_mutex_unlock(&g_dt_lock);
+                return rc;
+            }
+            if (g_napi_tramps[slot_idx].generation != expect_gen ||
+                !g_napi_tramps[slot_idx].has_entry ||
+                g_napi_tramps[slot_idx].entry_idx != (uint32_t)e) {
+                pthread_mutex_unlock(&g_dt_lock);
+                return -ESTALE;
+            }
+            if (g_napi_tramps[slot_idx].ref_count == 0U) {
+                pthread_mutex_unlock(&g_dt_lock);
+                return -ENOENT;
+            }
+            g_napi_tramps[slot_idx].ref_count--;
+            if (g_napi_tramps[slot_idx].unmanaged_plt_refs > g_napi_tramps[slot_idx].ref_count)
+                g_napi_tramps[slot_idx].unmanaged_plt_refs = g_napi_tramps[slot_idx].ref_count;
+            if (g_napi_tramps[slot_idx].ref_count == 0U &&
+                g_napi_tramps[slot_idx].state == ARK_TRAMP_STATE_ACTIVE) {
+                g_napi_tramps[slot_idx].state = ARK_TRAMP_STATE_RETIRED;
+            }
+            reclaim_napi_tramp_slot_if_ready_locked(&g_napi_tramps[slot_idx]);
+            pthread_mutex_unlock(&g_dt_lock);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+__attribute__((visibility("default")))
+int arkposed_napi_tramp_token_handle(const void *cb_token, uint64_t *out_handle)
+{
+    struct ark_napi_cb_token *tok;
+
+    if (!cb_token || !out_handle)
+        return -EINVAL;
+    *out_handle = 0ULL;
+    pthread_mutex_lock(&g_dt_lock);
+    tok = ark_token_find_locked(cb_token);
+    if (tok)
+        *out_handle = tok->handle;
+    pthread_mutex_unlock(&g_dt_lock);
+    return (*out_handle != 0ULL) ? 0 : -ENOENT;
+}
+
+__attribute__((visibility("default")))
+int arkposed_napi_tramp_invoke_checked(uint64_t handle,
+                                       arkposed_napi_env_t env,
+                                       arkposed_napi_cb_info_t info,
+                                       arkposed_napi_value_t *out_result)
+{
+    uint32_t slot_idx = 0U, gen = 0U;
+    int rc;
+
+    if (out_result)
+        *out_result = NULL;
+    if (!decode_napi_tramp_handle(handle, &slot_idx, &gen))
+        return -EINVAL;
+    rc = arkposed_napi_tramp_dispatch_checked(slot_idx, gen, false, 0U, env, info, out_result);
+    if (rc != 0 && env != NULL) {
+        ark_napi_report_stale_error(env, rc,
+                                    (rc == -ESTALE)
+                                        ? "ArkPosed N-API trampoline handle expired or retired"
+                                        : "ArkPosed N-API trampoline handle not bound");
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+uint32_t arkposed_napi_tramp_active_count(void)
+{
+    uint32_t n = 0U;
+
+    pthread_mutex_lock(&g_dt_lock);
+    for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
+        if (g_napi_tramps[i].state == ARK_TRAMP_STATE_ACTIVE)
+            n++;
+    }
+    pthread_mutex_unlock(&g_dt_lock);
+    return n;
+}
+
+__attribute__((visibility("default")))
+uint32_t arkposed_napi_tramp_retired_count(void)
+{
+    uint32_t n = 0U;
+
+    pthread_mutex_lock(&g_dt_lock);
+    for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
+        if (g_napi_tramps[i].state == ARK_TRAMP_STATE_RETIRED)
+            n++;
+    }
+    pthread_mutex_unlock(&g_dt_lock);
+    return n;
+}
+
+__attribute__((visibility("default")))
+uint64_t arkposed_napi_tramp_stale_reject_count(void)
+{
+    uint64_t c;
+
+    pthread_mutex_lock(&g_dt_lock);
+    c = g_napi_tramp_stale_rejects;
+    pthread_mutex_unlock(&g_dt_lock);
+    return c;
+}
+
+__attribute__((visibility("default")))
+uint64_t arkposed_napi_tramp_js_error_count(void)
+{
+    return __atomic_load_n(&g_napi_tramp_js_errors, __ATOMIC_RELAXED);
+}
+
+static int plt_hook_napi_get_cb_info(arkposed_napi_env_t env,
+                                     arkposed_napi_cb_info_t cbinfo,
+                                     size_t *argc,
+                                     arkposed_napi_value_t *argv,
+                                     arkposed_napi_value_t *this_arg,
+                                     void **data)
+{
+    orig_napi_get_cb_info_fn orig_fn;
+    int rc;
+
+    ark_dt_inflight_enter();
+    orig_fn = (orig_napi_get_cb_info_fn)__atomic_load_n(&g_orig_napi_get_cb_info_addr, __ATOMIC_ACQUIRE);
+    if (!orig_fn) {
+        void *sym = dlsym(RTLD_DEFAULT, ARKPOSED_SYM_NAPI_GET_CB_INFO);
+        if (sym && (uintptr_t)sym != (uintptr_t)(void *)&plt_hook_napi_get_cb_info)
+            orig_fn = (orig_napi_get_cb_info_fn)(uintptr_t)sym;
+    }
+    if (!orig_fn) {
+        ark_dt_inflight_exit();
+        return -ENOSYS;
+    }
+    rc = orig_fn(env, cbinfo, argc, argv, this_arg, data);
+    if (rc == 0 && data && *data) {
+        pthread_mutex_lock(&g_dt_lock);
+        {
+            struct ark_napi_cb_token *tok = ark_token_find_locked(*data);
+            if (tok)
+                *data = tok->orig_data;
+        }
+        pthread_mutex_unlock(&g_dt_lock);
+    }
+    ark_dt_inflight_exit();
+    return rc;
+}
+
+static int plt_hook_napi_create_function_impl(arkposed_napi_env_t env,
+                                              const char *utf8name,
+                                              size_t length,
+                                              arkposed_napi_callback_t cb,
+                                              void *data,
+                                              arkposed_napi_value_t *result)
+{
+    orig_napi_create_function_fn orig_fn =
+        (orig_napi_create_function_fn)__atomic_load_n(&g_orig_napi_create_addr, __ATOMIC_ACQUIRE);
+    arkposed_napi_callback_t wrapped = cb;
+    void *wrapped_data = data;
+    struct ark_napi_cb_token *tok = NULL;
+    uint64_t handle = 0ULL;
+    bool acquired = false;
+    bool use_token = ark_napi_token_path_available(env);
+    int rc;
+
+    if (!orig_fn)
+        return -ENOSYS;
+
+    if (utf8name && cb) {
+        char name_buf[ARKPOSED_MAX_NAPI_FUNC_NAME_LEN];
+        size_t copy_len;
+        bool too_long = false;
+
+        if (length == (size_t)-1) {
+            copy_len = strnlen(utf8name, sizeof(name_buf));
+            if (copy_len >= sizeof(name_buf))
+                too_long = true;
+        } else {
+            size_t scan_lim = (length < sizeof(name_buf)) ? length : sizeof(name_buf);
+            copy_len = strnlen(utf8name, scan_lim);
+            if (copy_len >= sizeof(name_buf) ||
+                (length >= sizeof(name_buf) && copy_len == sizeof(name_buf) - 1U &&
+                 utf8name[sizeof(name_buf) - 1U] != '\0')) {
+                too_long = true;
+            }
+        }
+        /* Reject silent truncation of oversized function names; pass through orig_cb unwrapped */
+        if (!too_long && copy_len > 0U && copy_len < sizeof(name_buf)) {
+            int arc;
+            memcpy(name_buf, utf8name, copy_len);
+            name_buf[copy_len] = '\0';
+            arc = allocate_napi_trampoline_ex(name_buf, cb, data, !use_token, true, &wrapped, &handle);
+            if (arc == 0) {
+                if (use_token) {
+                    tok = ark_napi_cb_token_create(handle, data);
+                    if (!tok) {
+                        (void)arkposed_napi_tramp_release(handle);
+                        ark_napi_report_stale_error(env, -ENOMEM, "ArkPosed N-API closure token OOM");
+                        return -ENOMEM;
+                    }
+                    wrapped_data = tok;
+                }
+                acquired = true;
+            } else if (arc == -EALREADY) {
+                wrapped = cb;
+                wrapped_data = data;
+            } else {
+                /* Fail closed when trampoline pool cannot allocate instead of silently dropping hooks */
+                ark_napi_report_stale_error(env, arc, "ArkPosed N-API trampoline pool exhausted");
+                return arc;
+            }
+        }
+    }
+
+    rc = orig_fn(env, utf8name, length, wrapped, wrapped_data, result);
+    if (rc != 0) {
+        /* Registration failed: immediately return acquired trampoline slot reference & token (zero leak) */
+        if (tok)
+            ark_token_destroy(tok);
+        if (acquired)
+            (void)arkposed_napi_tramp_release(handle);
+        return rc;
+    }
+
+    if (acquired) {
+        arkposed_napi_value_t js_fn = result ? *result : NULL;
+        struct ark_napi_finalizer_item fitem = { .handle = handle, .token = tok };
+        int brc = ark_napi_tramp_bind_js_finalizer(env, js_fn, &fitem, 1U);
+        if (brc != 0) {
+            if (tok)
+                ark_token_destroy(tok);
+            (void)arkposed_napi_tramp_release(handle);
+            if (result)
+                *result = NULL;
+            ark_napi_report_stale_error(env, brc, "ArkPosed failed to bind JS function finalizer");
+            return brc;
+        }
+    }
+    return 0;
 }
 
 static int plt_hook_napi_create_function(arkposed_napi_env_t env,
@@ -436,36 +1711,69 @@ static int plt_hook_napi_create_function(arkposed_napi_env_t env,
                                          void *data,
                                          arkposed_napi_value_t *result)
 {
-    orig_napi_create_function_fn orig_fn =
-        (orig_napi_create_function_fn)__atomic_load_n(&g_orig_napi_create_addr, __ATOMIC_ACQUIRE);
-    arkposed_napi_callback_t wrapped = cb;
+    int rc;
 
-    if (!orig_fn)
-        return -ENOSYS;
-
-    if (utf8name && cb) {
-        char name_buf[96];
-        size_t max_len = (length == (size_t)-1 || length >= sizeof(name_buf))
-                             ? (sizeof(name_buf) - 1U)
-                             : length;
-        size_t copy_len = strnlen(utf8name, max_len);
-        memcpy(name_buf, utf8name, copy_len);
-        name_buf[copy_len] = '\0';
-        if (name_buf[0] != '\0')
-            wrapped = allocate_napi_trampoline(name_buf, cb, data);
-    }
-
-    return orig_fn(env, utf8name, length, wrapped, data, result);
+    ark_dt_inflight_enter();
+    rc = plt_hook_napi_create_function_impl(env, utf8name, length, cb, data, result);
+    ark_dt_inflight_exit();
+    return rc;
 }
 
-static int plt_hook_napi_define_properties(arkposed_napi_env_t env,
-                                           arkposed_napi_value_t object,
-                                           size_t property_count,
-                                           const arkposed_napi_property_desc_t *properties)
+struct ark_napi_prop_bind_rec {
+    uint64_t                  handle;
+    struct ark_napi_cb_token *token;
+    arkposed_napi_value_t     method_fn;
+    const char               *prop_name;
+    uint64_t                  fin_id;
+};
+
+static void ark_prop_rollback_records(struct ark_napi_prop_bind_rec *recs, size_t count)
+{
+    for (size_t k = 0U; k < count; k++) {
+        if (recs[k].fin_id != 0ULL) {
+            ark_napi_disarm_finalizer(recs[k].fin_id);
+            recs[k].fin_id = 0ULL;
+            recs[k].token = NULL;
+            recs[k].handle = 0ULL;
+        } else {
+            if (recs[k].token) {
+                ark_token_destroy(recs[k].token);
+                recs[k].token = NULL;
+            }
+            if (recs[k].handle != 0ULL) {
+                (void)arkposed_napi_tramp_release(recs[k].handle);
+                recs[k].handle = 0ULL;
+            }
+        }
+    }
+}
+
+static int plt_hook_napi_define_properties_impl(arkposed_napi_env_t env,
+                                                arkposed_napi_value_t object,
+                                                size_t property_count,
+                                                const arkposed_napi_property_desc_t *properties)
 {
     orig_napi_define_properties_fn orig_fn =
         (orig_napi_define_properties_fn)__atomic_load_n(&g_orig_napi_define_addr, __ATOMIC_ACQUIRE);
+    orig_napi_create_function_fn orig_create_fn =
+        (orig_napi_create_function_fn)__atomic_load_n(&g_orig_napi_create_addr, __ATOMIC_ACQUIRE);
+    arkposed_napi_add_finalizer_fn_t add_fin = ark_resolve_napi_add_finalizer();
+    arkposed_napi_get_named_property_fn_t get_named_prop = ark_resolve_napi_get_named_property();
     arkposed_napi_property_desc_t *copy;
+    struct ark_napi_prop_bind_rec *recs;
+    size_t acquired_cnt = 0U;
+    bool has_method_prop = false;
+    bool has_js_finalizer = (add_fin != NULL && env != NULL);
+    bool materialize_fn = (env != NULL && orig_create_fn != NULL);
+    /*
+     * When orig_napi_create_function is unavailable and JS finalizers are active,
+     * orig_fn publishes methods onto `object` before method_fn lookup / finalizer
+     * attachment. Force permanently tombstoned bare static entrypoints (zero heap
+     * tokens) so post-publish rollback never frees a heap token still referenced
+     * by a published method.
+     */
+    bool fallback_bare_tombstone = (!materialize_fn && has_js_finalizer);
+    bool use_token = fallback_bare_tombstone ? false : ark_napi_token_path_available(env);
     int rc;
 
     if (!orig_fn)
@@ -473,17 +1781,217 @@ static int plt_hook_napi_define_properties(arkposed_napi_env_t env,
     if (!properties || property_count == 0U || property_count > ARK_MAX_NAPI_PROPS_BATCH)
         return orig_fn(env, object, property_count, properties);
 
-    copy = (arkposed_napi_property_desc_t *)calloc(property_count, sizeof(*copy));
-    if (!copy)
+    for (size_t i = 0U; i < property_count; i++) {
+        if (properties[i].utf8name && properties[i].utf8name[0] != '\0' &&
+            properties[i].method &&
+            strnlen(properties[i].utf8name, ARKPOSED_MAX_NAPI_FUNC_NAME_LEN) <
+                ARKPOSED_MAX_NAPI_FUNC_NAME_LEN) {
+            has_method_prop = true;
+            break;
+        }
+    }
+    if (!has_method_prop)
         return orig_fn(env, object, property_count, properties);
+
+    /*
+     * P1-13 Fail-Closed Guard:
+     * NEVER bind a property method's destructive token/handle finalizer to host
+     * `object` (an extracted JS closure `const m = obj.foo` can outlive `obj`).
+     * When JS finalizers are active, bind strictly to each method's own JS
+     * function object via orig_napi_create_function (primary) or
+     * napi_get_named_property (fallback), or fail closed before mutating `object`.
+     */
+    if (has_js_finalizer && !materialize_fn && (!get_named_prop || !object)) {
+        ark_napi_report_stale_error(
+            env, -EOPNOTSUPP,
+            "ArkPosed cannot bind property method finalizer without independent method function");
+        return -EOPNOTSUPP;
+    }
+
+    copy = (arkposed_napi_property_desc_t *)calloc(property_count, sizeof(*copy));
+    recs = (struct ark_napi_prop_bind_rec *)calloc(property_count, sizeof(*recs));
+    if (!copy || !recs) {
+        free(copy);
+        free(recs);
+        return -ENOMEM;
+    }
 
     memcpy(copy, properties, property_count * sizeof(*copy));
     for (size_t i = 0U; i < property_count; i++) {
-        if (copy[i].utf8name && copy[i].utf8name[0] != '\0' && copy[i].method)
-            copy[i].method = allocate_napi_trampoline(copy[i].utf8name, copy[i].method, copy[i].data);
+        if (copy[i].utf8name && copy[i].utf8name[0] != '\0' && copy[i].method) {
+            size_t nlen = strnlen(copy[i].utf8name, ARKPOSED_MAX_NAPI_FUNC_NAME_LEN);
+            if (nlen < ARKPOSED_MAX_NAPI_FUNC_NAME_LEN) {
+                arkposed_napi_callback_t tramp = copy[i].method;
+                uint64_t h = 0ULL;
+                int arc = allocate_napi_trampoline_ex(copy[i].utf8name, copy[i].method,
+                                                      copy[i].data, !use_token,
+                                                      !fallback_bare_tombstone, &tramp, &h);
+                if (arc == 0) {
+                    struct ark_napi_cb_token *tok = NULL;
+                    void *cb_data = copy[i].data;
+                    arkposed_napi_value_t method_fn = NULL;
+                    uint64_t fin_id = 0ULL;
+
+                    if (use_token) {
+                        tok = ark_napi_cb_token_create(h, copy[i].data);
+                        if (!tok) {
+                            (void)arkposed_napi_tramp_release(h);
+                            ark_prop_rollback_records(recs, acquired_cnt);
+                            free(copy);
+                            free(recs);
+                            ark_napi_report_stale_error(env, -ENOMEM,
+                                                        "ArkPosed N-API closure token OOM");
+                            return -ENOMEM;
+                        }
+                        cb_data = tok;
+                    }
+
+                    if (materialize_fn) {
+                        /*
+                         * Primary path: materialize independent JS function `method_fn` via
+                         * orig_napi_create_function, bind its (handle, tok) finalizer directly
+                         * to `method_fn`, and convert descriptor to value=method_fn preserving
+                         * original property name and attributes.
+                         */
+                        int crc = orig_create_fn(env, copy[i].utf8name, ARK_NAPI_AUTO_LENGTH,
+                                                 tramp, cb_data, &method_fn);
+                        if (crc != 0 || !method_fn || (object && method_fn == object)) {
+                            int fail_rc = (crc != 0) ? crc : -EOPNOTSUPP;
+                            if (tok)
+                                ark_token_destroy(tok);
+                            (void)arkposed_napi_tramp_release(h);
+                            ark_prop_rollback_records(recs, acquired_cnt);
+                            free(copy);
+                            free(recs);
+                            ark_napi_report_stale_error(
+                                env, fail_rc,
+                                "ArkPosed failed to materialize independent property method function");
+                            return fail_rc;
+                        }
+                        if (has_js_finalizer) {
+                            struct ark_napi_finalizer_item fitem = { .handle = h, .token = tok };
+                            int brc = ark_napi_tramp_bind_js_finalizer_ex(
+                                env, method_fn, &fitem, 1U, &fin_id);
+                            if (brc != 0) {
+                                if (tok)
+                                    ark_token_destroy(tok);
+                                (void)arkposed_napi_tramp_release(h);
+                                ark_prop_rollback_records(recs, acquired_cnt);
+                                free(copy);
+                                free(recs);
+                                ark_napi_report_stale_error(
+                                    env, brc,
+                                    "ArkPosed failed to bind property method finalizer");
+                                return brc;
+                            }
+                        }
+                        copy[i].method = NULL;
+                        copy[i].getter = NULL;
+                        copy[i].setter = NULL;
+                        copy[i].value = method_fn;
+                        copy[i].data = NULL;
+                    } else {
+                        copy[i].method = tramp;
+                        if (use_token)
+                            copy[i].data = tok;
+                    }
+
+                    recs[acquired_cnt].handle = h;
+                    recs[acquired_cnt].token = tok;
+                    recs[acquired_cnt].method_fn = method_fn;
+                    recs[acquired_cnt].prop_name = copy[i].utf8name;
+                    recs[acquired_cnt].fin_id = fin_id;
+                    acquired_cnt++;
+                } else if (arc != -EALREADY) {
+                    ark_prop_rollback_records(recs, acquired_cnt);
+                    free(copy);
+                    free(recs);
+                    ark_napi_report_stale_error(env, arc,
+                                                "ArkPosed N-API trampoline pool exhausted");
+                    return arc;
+                }
+            }
+        }
     }
+
     rc = orig_fn(env, object, property_count, copy);
     free(copy);
+    if (rc != 0) {
+        /* Property registration failed: release every acquired trampoline slot & token immediately */
+        ark_prop_rollback_records(recs, acquired_cnt);
+        free(recs);
+        return rc;
+    }
+
+    if (acquired_cnt > 0U) {
+        if (!has_js_finalizer) {
+            /* Headless environment without JS finalizers: release on checked reset after drain */
+            for (size_t k = 0U; k < acquired_cnt; k++)
+                ark_napi_tramp_mark_unmanaged_plt_ref(recs[k].handle, recs[k].token);
+        } else if (!materialize_fn) {
+            /*
+             * Fallback path (orig_napi_create_function unavailable): resolve each method's own
+             * JS function object via napi_get_named_property and bind its finalizer directly to
+             * `method_fn` (NEVER to host `object`). Because `use_token == false` and each slot
+             * uses a dedicated bare static entrypoint, rollback releases unbound handles into
+             * permanent tombstones and atomically retires already-bound slots without freeing
+             * any heap token or touching finalizer-owned ref_counts.
+             */
+            for (size_t k = 0U; k < acquired_cnt; k++) {
+                arkposed_napi_value_t mfn = NULL;
+                int grc = get_named_prop(env, object, recs[k].prop_name, &mfn);
+                if (grc != 0 || !mfn || mfn == object) {
+                    int fail_rc = (grc != 0) ? -EIO : -EOPNOTSUPP;
+                    for (size_t j = 0U; j < acquired_cnt; j++) {
+                        if (recs[j].handle != 0ULL)
+                            (void)arkposed_napi_tramp_release(recs[j].handle);
+                    }
+                    free(recs);
+                    ark_napi_report_stale_error(
+                        env, fail_rc,
+                        "ArkPosed failed to resolve independent property method object");
+                    return fail_rc;
+                }
+                recs[k].method_fn = mfn;
+            }
+            for (size_t k = 0U; k < acquired_cnt; k++) {
+                struct ark_napi_finalizer_item fitem = {
+                    .handle = recs[k].handle,
+                    .token = NULL,
+                };
+                int brc = ark_napi_tramp_bind_js_finalizer_ex(
+                    env, recs[k].method_fn, &fitem, 1U, &recs[k].fin_id);
+                if (brc != 0) {
+                    for (size_t j = 0U; j < k; j++) {
+                        if (recs[j].handle != 0ULL)
+                            ark_napi_tramp_retire_handle(recs[j].handle);
+                    }
+                    for (size_t j = k; j < acquired_cnt; j++) {
+                        if (recs[j].handle != 0ULL)
+                            (void)arkposed_napi_tramp_release(recs[j].handle);
+                    }
+                    free(recs);
+                    ark_napi_report_stale_error(
+                        env, brc, "ArkPosed failed to bind property method finalizer");
+                    return brc;
+                }
+            }
+        }
+    }
+    free(recs);
+    return 0;
+}
+
+static int plt_hook_napi_define_properties(arkposed_napi_env_t env,
+                                           arkposed_napi_value_t object,
+                                           size_t property_count,
+                                           const arkposed_napi_property_desc_t *properties)
+{
+    int rc;
+
+    ark_dt_inflight_enter();
+    rc = plt_hook_napi_define_properties_impl(env, object, property_count, properties);
+    ark_dt_inflight_exit();
     return rc;
 }
 
@@ -609,14 +2117,24 @@ static void *dispatch_fnref_hooks_common(void *self_fnref, const void *vm, void 
 static void *plt_hook_fnref_call_for_napi(void *self_fnref, const void *vm, void *this_obj,
                                           void *const *argv, int32_t argc)
 {
-    return dispatch_fnref_hooks_common(self_fnref, vm, this_obj, argv, argc, true, false);
+    void *res;
+
+    ark_dt_inflight_enter();
+    res = dispatch_fnref_hooks_common(self_fnref, vm, this_obj, argv, argc, true, false);
+    ark_dt_inflight_exit();
+    return res;
 }
 
 static void *plt_hook_fnref_call(void *self_fnref, const void *vm, void *this_obj,
                                  void *const *argv, int32_t argc, bool is_force_use_call)
 {
-    return dispatch_fnref_hooks_common(self_fnref, vm, this_obj, argv, argc,
-                                       false, is_force_use_call);
+    void *res;
+
+    ark_dt_inflight_enter();
+    res = dispatch_fnref_hooks_common(self_fnref, vm, this_obj, argv, argc,
+                                      false, is_force_use_call);
+    ark_dt_inflight_exit();
+    return res;
 }
 
 /* ============================================================================
@@ -1027,10 +2545,9 @@ static bool merge_filter_matches(const char *filter, const char *ohm_url, const 
     return false;
 }
 
-__attribute__((visibility("default")))
-int arkposed_dual_track_invoke_merge_abc(const char *ohm_url, const char *file_name,
-                                         const uint8_t *orig_abc, size_t orig_len,
-                                         uint8_t **out_abc, size_t *out_len)
+static int arkposed_dual_track_invoke_merge_abc_impl(const char *ohm_url, const char *file_name,
+                                                     const uint8_t *orig_abc, size_t orig_len,
+                                                     uint8_t **out_abc, size_t *out_len)
 {
     struct {
         arkposed_merge_abc_cb_t cb;
@@ -1102,8 +2619,22 @@ int arkposed_dual_track_invoke_merge_abc(const char *ohm_url, const char *file_n
     return 0;
 }
 
-static bool plt_hook_exec_secure_ohmurl(void *vm, uint8_t *data, int32_t size,
-                                        const void *file_name_cxx, const void *entry_point_cxx)
+__attribute__((visibility("default")))
+int arkposed_dual_track_invoke_merge_abc(const char *ohm_url, const char *file_name,
+                                         const uint8_t *orig_abc, size_t orig_len,
+                                         uint8_t **out_abc, size_t *out_len)
+{
+    int rc;
+
+    ark_dt_inflight_enter();
+    rc = arkposed_dual_track_invoke_merge_abc_impl(ohm_url, file_name, orig_abc, orig_len,
+                                                   out_abc, out_len);
+    ark_dt_inflight_exit();
+    return rc;
+}
+
+static bool plt_hook_exec_secure_ohmurl_impl(void *vm, uint8_t *data, int32_t size,
+                                             const void *file_name_cxx, const void *entry_point_cxx)
 {
     orig_jsnapi_exec_ohmurl_fn orig =
         (orig_jsnapi_exec_ohmurl_fn)__atomic_load_n(&g_orig_exec_ohmurl_addr, __ATOMIC_ACQUIRE);
@@ -1128,8 +2659,19 @@ static bool plt_hook_exec_secure_ohmurl(void *vm, uint8_t *data, int32_t size,
     return orig(vm, data, size, file_name_cxx, entry_point_cxx);
 }
 
-static bool plt_hook_exec_module_buffer(void *vm, const uint8_t *data, int32_t size,
-                                        const void *file_name_cxx, bool need_update)
+static bool plt_hook_exec_secure_ohmurl(void *vm, uint8_t *data, int32_t size,
+                                        const void *file_name_cxx, const void *entry_point_cxx)
+{
+    bool ok;
+
+    ark_dt_inflight_enter();
+    ok = plt_hook_exec_secure_ohmurl_impl(vm, data, size, file_name_cxx, entry_point_cxx);
+    ark_dt_inflight_exit();
+    return ok;
+}
+
+static bool plt_hook_exec_module_buffer_impl(void *vm, const uint8_t *data, int32_t size,
+                                             const void *file_name_cxx, bool need_update)
 {
     orig_jsnapi_exec_modbuf_fn orig =
         (orig_jsnapi_exec_modbuf_fn)__atomic_load_n(&g_orig_exec_modbuf_addr, __ATOMIC_ACQUIRE);
@@ -1154,9 +2696,20 @@ static bool plt_hook_exec_module_buffer(void *vm, const uint8_t *data, int32_t s
     return orig(vm, data, size, file_name_cxx, need_update);
 }
 
-static bool plt_hook_exec_module_buffer_sec(void *vm, uint8_t *data, int32_t size,
-                                            const void *file_name_cxx, bool need_update,
-                                            void *abc_buffer)
+static bool plt_hook_exec_module_buffer(void *vm, const uint8_t *data, int32_t size,
+                                        const void *file_name_cxx, bool need_update)
+{
+    bool ok;
+
+    ark_dt_inflight_enter();
+    ok = plt_hook_exec_module_buffer_impl(vm, data, size, file_name_cxx, need_update);
+    ark_dt_inflight_exit();
+    return ok;
+}
+
+static bool plt_hook_exec_module_buffer_sec_impl(void *vm, uint8_t *data, int32_t size,
+                                                 const void *file_name_cxx, bool need_update,
+                                                 void *abc_buffer)
 {
     orig_jsnapi_exec_modbuf_sec_fn orig =
         (orig_jsnapi_exec_modbuf_sec_fn)__atomic_load_n(&g_orig_exec_modbuf_sec_addr, __ATOMIC_ACQUIRE);
@@ -1181,10 +2734,22 @@ static bool plt_hook_exec_module_buffer_sec(void *vm, uint8_t *data, int32_t siz
     return orig(vm, data, size, file_name_cxx, need_update, abc_buffer);
 }
 
-static int32_t plt_hook_load_patch_buf(void *vm, const void *patch_file_cxx,
-                                       uint8_t *patch_buf, size_t patch_size,
-                                       const void *base_file_cxx,
-                                       uint8_t *base_buf, size_t base_size)
+static bool plt_hook_exec_module_buffer_sec(void *vm, uint8_t *data, int32_t size,
+                                            const void *file_name_cxx, bool need_update,
+                                            void *abc_buffer)
+{
+    bool ok;
+
+    ark_dt_inflight_enter();
+    ok = plt_hook_exec_module_buffer_sec_impl(vm, data, size, file_name_cxx, need_update, abc_buffer);
+    ark_dt_inflight_exit();
+    return ok;
+}
+
+static int32_t plt_hook_load_patch_buf_impl(void *vm, const void *patch_file_cxx,
+                                            uint8_t *patch_buf, size_t patch_size,
+                                            const void *base_file_cxx,
+                                            uint8_t *base_buf, size_t base_size)
 {
     orig_jsnapi_load_patch_fn orig =
         (orig_jsnapi_load_patch_fn)__atomic_load_n(&g_orig_load_patch_addr, __ATOMIC_ACQUIRE);
@@ -1209,6 +2774,20 @@ static int32_t plt_hook_load_patch_buf(void *vm, const void *patch_file_cxx,
     }
     free(rep_buf);
     return orig(vm, patch_file_cxx, patch_buf, patch_size, base_file_cxx, base_buf, base_size);
+}
+
+static int32_t plt_hook_load_patch_buf(void *vm, const void *patch_file_cxx,
+                                       uint8_t *patch_buf, size_t patch_size,
+                                       const void *base_file_cxx,
+                                       uint8_t *base_buf, size_t base_size)
+{
+    int32_t res;
+
+    ark_dt_inflight_enter();
+    res = plt_hook_load_patch_buf_impl(vm, patch_file_cxx, patch_buf, patch_size,
+                                       base_file_cxx, base_buf, base_size);
+    ark_dt_inflight_exit();
+    return res;
 }
 
 /* ============================================================================
@@ -1286,7 +2865,7 @@ static bool soname_matches_target(const char *dlpi_name, const char *target_subs
 static int patch_got_slot_locked(const struct dl_phdr_info *info,
                                  uintptr_t slot_addr, bool is_relro,
                                  const char *symbol, uintptr_t new_fn_addr,
-                                 uintptr_t *orig_global_addr)
+                                 uintptr_t *orig_global_addr, uint32_t kind_mask)
 {
     size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
     uintptr_t page_base;
@@ -1298,13 +2877,13 @@ static int patch_got_slot_locked(const struct dl_phdr_info *info,
         page_sz = 4096U;
     page_base = slot_addr & ~(page_sz - 1U);
 
-    if (mprotect((void *)page_base, page_sz, PROT_READ | PROT_WRITE) != 0)
+    if (ark_mprotect_call((void *)page_base, page_sz, PROT_READ | PROT_WRITE) != 0)
         return -errno;
 
     cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if ((uintptr_t)cur == new_fn_addr) {
         if (is_relro)
-            (void)mprotect((void *)page_base, page_sz, PROT_READ);
+            (void)ark_mprotect_call((void *)page_base, page_sz, PROT_READ);
         return 0; /* Already patched idempotently */
     }
 
@@ -1314,7 +2893,7 @@ static int patch_got_slot_locked(const struct dl_phdr_info *info,
         void *sym_addr = dlsym(RTLD_DEFAULT, symbol);
         if (!sym_addr || (uintptr_t)sym_addr == new_fn_addr) {
             if (is_relro)
-                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+                (void)ark_mprotect_call((void *)page_base, page_sz, PROT_READ);
             return -ENOENT;
         }
         resolved_orig = (uintptr_t)sym_addr;
@@ -1323,6 +2902,7 @@ static int patch_got_slot_locked(const struct dl_phdr_info *info,
     bool already_recorded = false;
     for (size_t i = 0U; i < g_plt_rec_count; i++) {
         if (g_plt_recs[i].slot_addr == slot_addr) {
+            g_plt_recs[i].kind_mask |= kind_mask;
             already_recorded = true;
             break;
         }
@@ -1330,12 +2910,13 @@ static int patch_got_slot_locked(const struct dl_phdr_info *info,
     if (!already_recorded) {
         if (g_plt_rec_count >= ARK_MAX_PLT_PATCHED) {
             if (is_relro)
-                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+                (void)ark_mprotect_call((void *)page_base, page_sz, PROT_READ);
             return -ENOSPC;
         }
         g_plt_recs[g_plt_rec_count].slot_addr = slot_addr;
         g_plt_recs[g_plt_rec_count].dlpi_base = (uintptr_t)info->dlpi_addr;
         g_plt_recs[g_plt_rec_count].orig_val = cur;
+        g_plt_recs[g_plt_rec_count].kind_mask = kind_mask;
         g_plt_recs[g_plt_rec_count].is_relro = is_relro;
         g_plt_rec_count++;
     }
@@ -1345,7 +2926,7 @@ static int patch_got_slot_locked(const struct dl_phdr_info *info,
     __atomic_store_n(slot, (void *)new_fn_addr, __ATOMIC_RELEASE);
     /* Preserve Full RELRO hardening on PT_GNU_RELRO-covered GOT pages */
     if (is_relro)
-        (void)mprotect((void *)page_base, page_sz, PROT_READ);
+        (void)ark_mprotect_call((void *)page_base, page_sz, PROT_READ);
     return 1;
 }
 
@@ -1389,25 +2970,30 @@ static void ark_process_one_reloc_locked(uint64_t r_offset, uint64_t r_info,
         if (strcmp(sname, ARKPOSED_SYM_NAPI_DEFINE_PROPERTIES) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_napi_define_properties,
-                                        &g_orig_napi_define_addr);
+                                        &g_orig_napi_define_addr, ARK_ORIG_BIT_NAPI_DEFINE);
             if (prc > 0) sctx->rep->napi_define_patched++;
         } else if (strcmp(sname, ARKPOSED_SYM_NAPI_CREATE_FUNCTION) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_napi_create_function,
-                                        &g_orig_napi_create_addr);
+                                        &g_orig_napi_create_addr, ARK_ORIG_BIT_NAPI_CREATE);
             if (prc > 0) sctx->rep->napi_create_patched++;
+        } else if (strcmp(sname, ARKPOSED_SYM_NAPI_GET_CB_INFO) == 0) {
+            prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
+                                        (uintptr_t)plt_hook_napi_get_cb_info,
+                                        &g_orig_napi_get_cb_info_addr, ARK_ORIG_BIT_NAPI_GET_CB);
+            if (prc > 0) sctx->rep->napi_get_cb_info_patched++;
         }
     }
     if (prc == 0 && (sctx->flags & ARKPOSED_PLT_FLAG_FNREF_HOOKS) != 0U) {
         if (strcmp(sname, ARKPOSED_SYM_PANDA_FNREF_CALL_FOR_NAPI) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_fnref_call_for_napi,
-                                        &g_orig_fnref_call_napi_addr);
+                                        &g_orig_fnref_call_napi_addr, ARK_ORIG_BIT_FNREF_NAPI);
             if (prc > 0) sctx->rep->fnref_call_napi_patched++;
         } else if (strcmp(sname, ARKPOSED_SYM_PANDA_FNREF_CALL) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_fnref_call,
-                                        &g_orig_fnref_call_addr);
+                                        &g_orig_fnref_call_addr, ARK_ORIG_BIT_FNREF_CALL);
             if (prc > 0) sctx->rep->fnref_call_patched++;
         }
     }
@@ -1415,22 +3001,22 @@ static void ark_process_one_reloc_locked(uint64_t r_offset, uint64_t r_info,
         if (strcmp(sname, ARKPOSED_SYM_PANDA_JSNAPI_EXEC_SECURE_OHMURL) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_exec_secure_ohmurl,
-                                        &g_orig_exec_ohmurl_addr);
+                                        &g_orig_exec_ohmurl_addr, ARK_ORIG_BIT_EXEC_OHMURL);
             if (prc > 0) sctx->rep->exec_ohmurl_patched++;
         } else if (strcmp(sname, ARKPOSED_SYM_PANDA_JSNAPI_EXEC_MODULE_BUF) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_exec_module_buffer,
-                                        &g_orig_exec_modbuf_addr);
+                                        &g_orig_exec_modbuf_addr, ARK_ORIG_BIT_EXEC_MODBUF);
             if (prc > 0) sctx->rep->exec_modbuf_patched++;
         } else if (strcmp(sname, ARKPOSED_SYM_PANDA_JSNAPI_EXEC_MODULE_BUF_SEC) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_exec_module_buffer_sec,
-                                        &g_orig_exec_modbuf_sec_addr);
+                                        &g_orig_exec_modbuf_sec_addr, ARK_ORIG_BIT_EXEC_MODBUF_S);
             if (prc > 0) sctx->rep->exec_modbuf_sec_patched++;
         } else if (strcmp(sname, ARKPOSED_SYM_PANDA_JSNAPI_LOAD_PATCH_BUF) == 0) {
             prc = patch_got_slot_locked(sctx->cur_info, slot_addr, is_relro, sname,
                                         (uintptr_t)plt_hook_load_patch_buf,
-                                        &g_orig_load_patch_addr);
+                                        &g_orig_load_patch_addr, ARK_ORIG_BIT_LOAD_PATCH);
             if (prc > 0) sctx->rep->load_patch_patched++;
         }
     }
@@ -1539,6 +3125,7 @@ int arkposed_attach_runtime_plt(const char *target_soname_substr, uint32_t flags
     sctx.rep = &rep;
 
     pthread_mutex_lock(&g_dt_lock);
+    g_dt_attach_gen++;
     (void)dl_iterate_phdr(ark_phdr_iter_cb, &sctx);
     pthread_mutex_unlock(&g_dt_lock);
 
@@ -1548,10 +3135,35 @@ int arkposed_attach_runtime_plt(const char *target_soname_substr, uint32_t flags
     return (rep.slots_patched > 0U) ? 0 : -ENOENT;
 }
 
-static int detach_runtime_plt_locked(void)
+static void clear_orig_addrs_masked_locked(uint32_t keep_mask)
+{
+    if ((keep_mask & ARK_ORIG_BIT_NAPI_DEFINE) == 0U)
+        __atomic_store_n(&g_orig_napi_define_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_NAPI_CREATE) == 0U)
+        __atomic_store_n(&g_orig_napi_create_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_NAPI_GET_CB) == 0U)
+        __atomic_store_n(&g_orig_napi_get_cb_info_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_FNREF_NAPI) == 0U)
+        __atomic_store_n(&g_orig_fnref_call_napi_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_FNREF_CALL) == 0U)
+        __atomic_store_n(&g_orig_fnref_call_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_EXEC_OHMURL) == 0U)
+        __atomic_store_n(&g_orig_exec_ohmurl_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_EXEC_MODBUF) == 0U)
+        __atomic_store_n(&g_orig_exec_modbuf_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_EXEC_MODBUF_S) == 0U)
+        __atomic_store_n(&g_orig_exec_modbuf_sec_addr, 0U, __ATOMIC_RELEASE);
+    if ((keep_mask & ARK_ORIG_BIT_LOAD_PATCH) == 0U)
+        __atomic_store_n(&g_orig_load_patch_addr, 0U, __ATOMIC_RELEASE);
+}
+
+static int detach_runtime_plt_pass_locked(int *out_restored, uint32_t *out_retained_mask)
 {
     size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
     int restored = 0;
+    int first_err = 0;
+    size_t keep = 0U;
+    uint32_t retained_mask = 0U;
 
     if (page_sz == 0U)
         page_sz = 4096U;
@@ -1564,33 +3176,69 @@ static int detach_runtime_plt_locked(void)
         /* Never touch GOT slots of a DSO that has already been dlclose()'d */
         if (!ark_slot_mapping_is_live(addr, g_plt_recs[i].dlpi_base))
             continue;
-        if (mprotect((void *)page_base, page_sz, PROT_READ | PROT_WRITE) == 0) {
+        if (ark_mprotect_call((void *)page_base, page_sz, PROT_READ | PROT_WRITE) == 0) {
             __atomic_store_n((void **)addr, g_plt_recs[i].orig_val, __ATOMIC_RELEASE);
             if (g_plt_recs[i].is_relro)
-                (void)mprotect((void *)page_base, page_sz, PROT_READ);
+                (void)ark_mprotect_call((void *)page_base, page_sz, PROT_READ);
             restored++;
+        } else {
+            int err = (errno != 0) ? -errno : -EACCES;
+            if (first_err == 0)
+                first_err = err;
+            retained_mask |= g_plt_recs[i].kind_mask;
+            if (keep != i)
+                g_plt_recs[keep] = g_plt_recs[i];
+            keep++;
         }
     }
-    memset(g_plt_recs, 0, sizeof(g_plt_recs));
-    g_plt_rec_count = 0U;
-    __atomic_store_n(&g_orig_napi_define_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_napi_create_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_fnref_call_napi_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_fnref_call_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_exec_ohmurl_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_exec_modbuf_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_exec_modbuf_sec_addr, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_orig_load_patch_addr, 0U, __ATOMIC_RELEASE);
-    return restored;
+    if (keep < g_plt_rec_count) {
+        memset(&g_plt_recs[keep], 0,
+               (g_plt_rec_count - keep) * sizeof(g_plt_recs[0]));
+    }
+    g_plt_rec_count = keep;
+    if (out_restored)
+        *out_restored = restored;
+    if (out_retained_mask)
+        *out_retained_mask = retained_mask;
+    return (keep > 0U) ? ((first_err < 0) ? first_err : -EIO) : 0;
 }
 
 __attribute__((visibility("default")))
 int arkposed_detach_runtime_plt(void)
 {
-    int restored;
+    int restored = 0;
+    uint32_t retained_mask = 0U;
+    uint64_t gen;
+    uint32_t timeout_ms;
+    int pass_rc;
+    int drain_rc;
 
     pthread_mutex_lock(&g_dt_lock);
-    restored = detach_runtime_plt_locked();
+    pass_rc = detach_runtime_plt_pass_locked(&restored, &retained_mask);
+    gen = g_dt_attach_gen;
+    pthread_mutex_unlock(&g_dt_lock);
+
+    if (pass_rc != 0) {
+        /* Fail-safe: live GOT slots still target our hooks, preserve all orig_addrs & records */
+        (void)retained_mask;
+        return pass_rc;
+    }
+
+    pthread_mutex_lock(&g_dt_drain_lock);
+    timeout_ms = g_dt_drain_timeout_ms;
+    pthread_mutex_unlock(&g_dt_drain_lock);
+
+    drain_rc = ark_dt_wait_inflight_drain(timeout_ms);
+    if (drain_rc != 0) {
+        /* In-flight callbacks still executing: preserve orig_addrs & trampolines safely */
+        return drain_rc;
+    }
+
+    pthread_mutex_lock(&g_dt_lock);
+    if (g_plt_rec_count == 0U && g_dt_attach_gen == gen &&
+        arkposed_dual_track_inflight_count() == 0U) {
+        clear_orig_addrs_masked_locked(0U);
+    }
     pthread_mutex_unlock(&g_dt_lock);
     return restored;
 }
@@ -1605,9 +3253,13 @@ int arkposed_hook_napi_function(const char *func_name, int32_t priority,
                                 arkposed_native_hook_fn_t after_fn,
                                 void *user_data, uint64_t *out_handle_id)
 {
-    if (!func_name || func_name[0] == '\0' || strlen(func_name) >= 96U ||
-        (!before_fn && !after_fn) || !out_handle_id)
+    size_t flen;
+
+    if (!func_name || func_name[0] == '\0' || (!before_fn && !after_fn) || !out_handle_id)
         return -EINVAL;
+    flen = strnlen(func_name, ARKPOSED_MAX_NAPI_FUNC_NAME_LEN);
+    if (flen >= ARKPOSED_MAX_NAPI_FUNC_NAME_LEN)
+        return -ENAMETOOLONG;
 
     pthread_mutex_lock(&g_dt_lock);
     for (size_t i = 0U; i < ARK_MAX_NATIVE_HOOKS; i++) {
@@ -1619,7 +3271,7 @@ int arkposed_hook_napi_function(const char *func_name, int32_t priority,
             g_native_hooks[i].priority = priority;
             g_native_hooks[i].handle_id = hid;
             g_native_hooks[i].seq_order = g_dt_next_seq++;
-            snprintf(g_native_hooks[i].func_name, sizeof(g_native_hooks[i].func_name), "%s", func_name);
+            memcpy(g_native_hooks[i].func_name, func_name, flen + 1U);
             g_native_hooks[i].before_fn = before_fn;
             g_native_hooks[i].after_fn = after_fn;
             g_native_hooks[i].user_data = user_data;
@@ -1701,10 +3353,15 @@ int arkposed_hook_merge_abc(const char *module_filter, int32_t priority,
                             arkposed_merge_abc_cb_t cb, void *user_data,
                             uint64_t *out_handle_id)
 {
+    size_t flen = 0U;
+
     if (!cb || !out_handle_id)
         return -EINVAL;
-    if (module_filter && strlen(module_filter) >= 128U)
-        return -EINVAL;
+    if (module_filter) {
+        flen = strnlen(module_filter, 128U);
+        if (flen >= 128U)
+            return -ENAMETOOLONG;
+    }
 
     pthread_mutex_lock(&g_dt_lock);
     for (size_t i = 0U; i < ARK_MAX_MERGE_HOOKS; i++) {
@@ -1715,8 +3372,8 @@ int arkposed_hook_merge_abc(const char *module_filter, int32_t priority,
             g_merge_hooks[i].priority = priority;
             g_merge_hooks[i].handle_id = hid;
             g_merge_hooks[i].seq_order = g_dt_next_seq++;
-            if (module_filter && module_filter[0] != '\0')
-                snprintf(g_merge_hooks[i].module_filter, sizeof(g_merge_hooks[i].module_filter), "%s", module_filter);
+            if (module_filter && flen > 0U)
+                memcpy(g_merge_hooks[i].module_filter, module_filter, flen + 1U);
             g_merge_hooks[i].cb = cb;
             g_merge_hooks[i].user_data = user_data;
             sort_merge_hooks_desc(g_merge_hooks, ARK_MAX_MERGE_HOOKS);
@@ -1749,13 +3406,78 @@ int arkposed_unhook_merge_abc(uint64_t handle_id)
 }
 
 __attribute__((visibility("default")))
-void arkposed_dual_track_reset(void)
+int arkposed_dual_track_reset_checked(void)
 {
+    int drc;
+    int drain_rc;
+    uint32_t timeout_ms;
+
+    drc = arkposed_detach_runtime_plt();
+    if (drc < 0)
+        return drc;
+
+    pthread_mutex_lock(&g_dt_drain_lock);
+    timeout_ms = g_dt_drain_timeout_ms;
+    pthread_mutex_unlock(&g_dt_drain_lock);
+
+    drain_rc = ark_dt_wait_inflight_drain(timeout_ms);
+    if (drain_rc != 0)
+        return drain_rc;
+
     pthread_mutex_lock(&g_dt_lock);
-    (void)detach_runtime_plt_locked();
+    if (g_plt_rec_count > 0U || arkposed_dual_track_inflight_count() > 0U) {
+        pthread_mutex_unlock(&g_dt_lock);
+        return -EBUSY;
+    }
+    clear_orig_addrs_masked_locked(0U);
     memset(g_native_hooks, 0, sizeof(g_native_hooks));
-    memset(g_napi_tramps, 0, sizeof(g_napi_tramps));
     memset(g_merge_hooks, 0, sizeof(g_merge_hooks));
+    /*
+     * P1-13: Advance monotonic trampoline generation and retire active slots
+     * instead of wiping g_napi_tramps[] directly. Slots with surviving JS refs
+     * remain quarantined in ARK_TRAMP_STATE_RETIRED until ref_count and inflight
+     * reach 0, preventing stale JS references from hitting cleared/reallocated slots.
+     */
+    (void)next_napi_tramp_gen_locked();
+    for (size_t i = 0U; i < ARK_MAX_NAPI_TRAMPS; i++) {
+        if (g_napi_tramps[i].state == ARK_TRAMP_STATE_ACTIVE ||
+            g_napi_tramps[i].state == ARK_TRAMP_STATE_RETIRED) {
+            if (g_napi_tramps[i].state == ARK_TRAMP_STATE_ACTIVE)
+                g_napi_tramps[i].state = ARK_TRAMP_STATE_RETIRED;
+            /* Headless PLT slots without JS finalizer anchors release here after drain==0 */
+            if (g_napi_tramps[i].unmanaged_plt_refs > 0U) {
+                uint32_t drop = g_napi_tramps[i].unmanaged_plt_refs;
+                g_napi_tramps[i].unmanaged_plt_refs = 0U;
+                if (g_napi_tramps[i].ref_count >= drop)
+                    g_napi_tramps[i].ref_count -= drop;
+                else
+                    g_napi_tramps[i].ref_count = 0U;
+            }
+            reclaim_napi_tramp_slot_if_ready_locked(&g_napi_tramps[i]);
+        }
+    }
+    /* Reclaim unmanaged (headless) closure tokens after inflight drain == 0 */
+    for (size_t b = 0U; b < ARK_NAPI_TOKEN_BUCKETS; b++) {
+        struct ark_napi_cb_token **pp = &g_napi_token_buckets[b];
+        while (*pp != NULL) {
+            struct ark_napi_cb_token *cur = *pp;
+            if (cur->unmanaged) {
+                *pp = cur->next;
+                cur->next = NULL;
+                cur->magic = 0ULL;
+                free(cur);
+            } else {
+                pp = &cur->next;
+            }
+        }
+    }
     g_native_exc_mode = ARKPOSED_EXC_PROTECTIVE;
     pthread_mutex_unlock(&g_dt_lock);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+void arkposed_dual_track_reset(void)
+{
+    (void)arkposed_dual_track_reset_checked();
 }

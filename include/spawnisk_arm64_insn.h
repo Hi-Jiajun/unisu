@@ -33,13 +33,21 @@ extern "C" {
 #define A64_INSN_LDR_X16_8 0x58000050U /* LDR X16, #8 */
 #define A64_INSN_BR_X16    0xD61F0200U /* BR  X16 (BTYPE=1, BTI c & PACIBSP compatible) */
 #define A64_INSN_BLR_X16   0xD63F0200U /* BLR X16 (BTYPE=2, BTI c & PACIBSP compatible) */
-#define A64_INSN_RET_X16   0xD65F0200U /* RET X16 (BTYPE=0, BTI-safe mid-function resume) */
-#define A64_INSN_RET       0xD65F03C0U /* RET X30 */
+#define A64_INSN_RET_X16     0xD65F0200U /* RET X16 (BTYPE=0, BTI-safe mid-function resume) */
+#define A64_INSN_RET         0xD65F03C0U /* RET X30 */
+#define A64_INSN_MOV_X1_X30  0xAA1E03E1U /* MOV X1, X30  (ORR X1, XZR, X30) */
+#define A64_INSN_MOV_W17_W0  0x2A0003F1U /* MOV W17, W0  (ORR W17, WZR, W0) */
 
-#define SPAWNISK_A64_ATOMIC_NEAR_INSNS 1U  /* Single 32-bit atomic B imm26 (4 bytes) */
-#define SPAWNISK_A64_NEAR_DETOUR_INSNS 2U  /* BTI c + B imm26 (8 bytes) */
-#define SPAWNISK_A64_FAR_DETOUR_INSNS  5U  /* BTI c + LDR X16,#8 + BR X16 + .quad (20 bytes) */
-#define SPAWNISK_A64_MAX_TRAMP_INSNS   64U /* 256 bytes per trampoline slot */
+#define SPAWNISK_A64_ATOMIC_NEAR_INSNS        1U   /* Single 32-bit atomic B imm26 (4 bytes) */
+#define SPAWNISK_A64_NEAR_DETOUR_INSNS        2U   /* BTI c + B imm26 (8 bytes) */
+#define SPAWNISK_A64_FAR_DETOUR_INSNS         5U   /* BTI c + LDR X16,#8 + BR X16 + .quad (20 bytes) */
+#define SPAWNISK_A64_MAX_TRAMP_INSNS          64U  /* 256 bytes per orig_tramp front region */
+#define SPAWNISK_A64_GUARDED_THUNK_OFFSET     256U /* 64B-aligned back region offset in slot page */
+#define SPAWNISK_A64_GUARDED_THUNK_INSNS      46U  /* 35 code words + 1 pad NOP + 5 x 64-bit literals (184 B) */
+#define SPAWNISK_A64_MAX_GUARDED_THUNK_INSNS  96U  /* Capacity headroom (384 B) */
+#define SPAWNISK_A64_GUARDED_FRAME_BYTES      224U /* 0xE0: temporary frame for enter() only (popped before BR) */
+#define SPAWNISK_A64_GUARDED_FALLBACK_INDEX   33U  /* .L_fallback branch target instruction index */
+#define SPAWNISK_A64_GUARDED_POOL_WORD_INDEX  36U  /* 8B-aligned literal pool start (36 * 4 = 0x90) */
 
 typedef enum {
     A64_CLASS_PLAIN_FIXED   = 0, /* Position-independent ALU / stack / load-store */
@@ -666,6 +674,309 @@ static inline int spawnisk_a64_build_trampoline(const uint32_t *orig_insns, uint
     }
 
     *out_tramp_insns = len;
+    return 0;
+}
+
+static inline uint32_t spawnisk_a64_encode_sub_sp(uint32_t imm12)
+{
+    return 0xD10003FFU | ((imm12 & 0xFFFU) << 10);
+}
+
+static inline uint32_t spawnisk_a64_encode_add_sp(uint32_t imm12)
+{
+    return 0x910003FFU | ((imm12 & 0xFFFU) << 10);
+}
+
+static inline uint32_t spawnisk_a64_encode_add_x29_sp(uint32_t imm12)
+{
+    return 0x910003FDU | ((imm12 & 0xFFFU) << 10);
+}
+
+static inline uint32_t spawnisk_a64_encode_stp_x_sp(uint32_t rt1, uint32_t rt2, uint32_t off_bytes)
+{
+    uint32_t imm7 = (off_bytes >> 3) & 0x7FU;
+    return 0xA90003E0U | (imm7 << 15) | ((rt2 & 0x1FU) << 10) | (rt1 & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_ldp_x_sp(uint32_t rt1, uint32_t rt2, uint32_t off_bytes)
+{
+    uint32_t imm7 = (off_bytes >> 3) & 0x7FU;
+    return 0xA94003E0U | (imm7 << 15) | ((rt2 & 0x1FU) << 10) | (rt1 & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_str_x_sp(uint32_t rt, uint32_t off_bytes)
+{
+    uint32_t imm12 = (off_bytes >> 3) & 0xFFFU;
+    return 0xF90003E0U | (imm12 << 10) | (rt & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_ldr_x_sp(uint32_t rt, uint32_t off_bytes)
+{
+    uint32_t imm12 = (off_bytes >> 3) & 0xFFFU;
+    return 0xF94003E0U | (imm12 << 10) | (rt & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_stp_q_sp(uint32_t qt1, uint32_t qt2, uint32_t off_bytes)
+{
+    uint32_t imm7 = (off_bytes >> 4) & 0x7FU;
+    return 0xAD0003E0U | (imm7 << 15) | ((qt2 & 0x1FU) << 10) | (qt1 & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_ldp_q_sp(uint32_t qt1, uint32_t qt2, uint32_t off_bytes)
+{
+    uint32_t imm7 = (off_bytes >> 4) & 0x7FU;
+    return 0xAD4003E0U | (imm7 << 15) | ((qt2 & 0x1FU) << 10) | (qt1 & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_ldr_x_lit(uint32_t rt, int32_t delta_words)
+{
+    return 0x58000000U | (((uint32_t)delta_words & 0x7FFFFU) << 5) | (rt & 0x1FU);
+}
+
+static inline uint32_t spawnisk_a64_encode_cbnz_w(uint32_t rt, int32_t delta_words)
+{
+    return 0x35000000U | (((uint32_t)delta_words & 0x7FFFFU) << 5) | (rt & 0x1FU);
+}
+
+/*
+ * Synthesize a W^X / BTI jc / zero-SP-offset Shadow-LR AAPCS64 guarded entry thunk
+ * at thunk_pc (must be 8-byte aligned). Production inline hook detours branch here
+ * instead of directly to new_func so every invocation is gated by the zero-TLS
+ * in-flight barrier with UNLIMITED stack argument support and zero exit munmap race:
+ *   - Allocates a temporary 224-byte (0xE0) 16B-aligned frame ONLY across enter().
+ *   - Saves x29/x30, x0..x8, q0..q7; passes (slot_token, orig_x30) to enter_fn_pc.
+ *   - Saves return code into w17 and UNCONDITIONALLY restores ALL caller registers
+ *     (x0..x8, q0..q7, x29, orig_x30) AND pops the entire temporary frame so SP is
+ *     100% bit-identical to the caller's original SP (zero SP offset -> arbitrary
+ *     stack argument counts, large stack structs, and variadic arguments work
+ *     without any fixed-size copy limit).
+ *   - If enter == 0: sets x30 = exit_tramp_pc (resident in permanent .text, never
+ *     in unmappable slot_mem) and tail-jumps via BR X16 (BTI c/jc & PACIASP/PACIBSP
+ *     safe) to new_func_pc.
+ *   - If enter != 0 (closing / unhooked / nest overflow): leaves x30 == orig_x30 and
+ *     SP == orig_SP and tail-jumps via BR X16 to orig_tramp_pc without calling new_func.
+ */
+static inline int spawnisk_a64_build_guarded_entry_thunk(uint64_t thunk_pc,
+                                                         uint64_t slot_token,
+                                                         uint64_t enter_fn_pc,
+                                                         uint64_t new_func_pc,
+                                                         uint64_t exit_tramp_pc,
+                                                         uint64_t orig_tramp_pc,
+                                                         uint32_t *out_words,
+                                                         size_t cap_words,
+                                                         size_t *out_word_count)
+{
+    size_t n = 0U;
+    size_t idx_ldr_token;
+    size_t idx_ldr_enter;
+    size_t idx_cbnz_fallback;
+    size_t idx_ldr_exit;
+    size_t idx_ldr_new;
+    size_t idx_fallback;
+    size_t idx_ldr_orig;
+    size_t idx_pool;
+
+    if (!out_words || !out_word_count)
+        return -EINVAL;
+    if ((thunk_pc & 7ULL) != 0ULL)
+        return -EINVAL;
+    if (enter_fn_pc == 0ULL || new_func_pc == 0ULL || exit_tramp_pc == 0ULL || orig_tramp_pc == 0ULL)
+        return -EINVAL;
+    if (((enter_fn_pc | new_func_pc | exit_tramp_pc | orig_tramp_pc) & 3ULL) != 0ULL)
+        return -EINVAL;
+    if (cap_words < SPAWNISK_A64_GUARDED_THUNK_INSNS)
+        return -ENOSPC;
+
+    /* [0..1] Universal BTI jc landing pad + allocate temporary 224-byte (0xE0) 16B-aligned frame */
+    out_words[n++] = A64_INSN_BTI_JC;
+    out_words[n++] = spawnisk_a64_encode_sub_sp(SPAWNISK_A64_GUARDED_FRAME_BYTES);
+
+    /* [2..12] Save FP/LR and all AAPCS64 argument registers (x0..x8, q0..q7) */
+    out_words[n++] = spawnisk_a64_encode_stp_x_sp(29U, 30U, 0x00U);
+    out_words[n++] = spawnisk_a64_encode_add_x29_sp(0x00U);
+    out_words[n++] = spawnisk_a64_encode_stp_x_sp(0U, 1U, 0x10U);
+    out_words[n++] = spawnisk_a64_encode_stp_x_sp(2U, 3U, 0x20U);
+    out_words[n++] = spawnisk_a64_encode_stp_x_sp(4U, 5U, 0x30U);
+    out_words[n++] = spawnisk_a64_encode_stp_x_sp(6U, 7U, 0x40U);
+    out_words[n++] = spawnisk_a64_encode_str_x_sp(8U, 0x50U);
+    out_words[n++] = spawnisk_a64_encode_stp_q_sp(0U, 1U, 0x60U);
+    out_words[n++] = spawnisk_a64_encode_stp_q_sp(2U, 3U, 0x80U);
+    out_words[n++] = spawnisk_a64_encode_stp_q_sp(4U, 5U, 0xA0U);
+    out_words[n++] = spawnisk_a64_encode_stp_q_sp(6U, 7U, 0xC0U);
+
+    /* [13..17] Call enter_fn(slot_token, orig_x30) and stash rc in scratch w17 */
+    out_words[n++] = A64_INSN_MOV_X1_X30;
+    idx_ldr_token = n;
+    out_words[n++] = A64_INSN_NOP;
+    idx_ldr_enter = n;
+    out_words[n++] = A64_INSN_NOP;
+    out_words[n++] = A64_INSN_BLR_X16;
+    out_words[n++] = A64_INSN_MOV_W17_W0;
+
+    /* [18..28] Unconditionally restore ALL caller registers (q0..q7, x0..x8, x29, orig_x30)
+     * and pop the entire temporary frame so SP == caller's exact original SP (zero SP offset). */
+    out_words[n++] = spawnisk_a64_encode_ldp_q_sp(6U, 7U, 0xC0U);
+    out_words[n++] = spawnisk_a64_encode_ldp_q_sp(4U, 5U, 0xA0U);
+    out_words[n++] = spawnisk_a64_encode_ldp_q_sp(2U, 3U, 0x80U);
+    out_words[n++] = spawnisk_a64_encode_ldp_q_sp(0U, 1U, 0x60U);
+    out_words[n++] = spawnisk_a64_encode_ldr_x_sp(8U, 0x50U);
+    out_words[n++] = spawnisk_a64_encode_ldp_x_sp(6U, 7U, 0x40U);
+    out_words[n++] = spawnisk_a64_encode_ldp_x_sp(4U, 5U, 0x30U);
+    out_words[n++] = spawnisk_a64_encode_ldp_x_sp(2U, 3U, 0x20U);
+    out_words[n++] = spawnisk_a64_encode_ldp_x_sp(0U, 1U, 0x10U);
+    out_words[n++] = spawnisk_a64_encode_ldp_x_sp(29U, 30U, 0x00U);
+    out_words[n++] = spawnisk_a64_encode_add_sp(SPAWNISK_A64_GUARDED_FRAME_BYTES);
+
+    /* [29] If enter returned non-zero (closing / unhooked / overflow), branch to .L_fallback */
+    idx_cbnz_fallback = n;
+    out_words[n++] = A64_INSN_NOP;
+
+    /* [30..32] Active path: redirect LR -> permanent .text exit_trampoline, tail-jump new_func */
+    idx_ldr_exit = n;
+    out_words[n++] = A64_INSN_NOP;
+    idx_ldr_new = n;
+    out_words[n++] = A64_INSN_NOP;
+    out_words[n++] = A64_INSN_BR_X16;
+
+    /* [33..34] .L_fallback: x30 == orig_x30 and SP == orig_SP -> tail-jump BR X16 -> orig_tramp */
+    idx_fallback = n;
+    idx_ldr_orig = n;
+    out_words[n++] = A64_INSN_NOP;
+    out_words[n++] = A64_INSN_BR_X16;
+
+    if ((n & 1U) != 0U)
+        out_words[n++] = A64_INSN_NOP;
+
+    idx_pool = n;
+    if (idx_pool + 10U > cap_words)
+        return -ENOSPC;
+
+    /* Patch PC-relative literal loads & fallback branch */
+    out_words[idx_ldr_token]     = spawnisk_a64_encode_ldr_x_lit(0U,  (int32_t)(idx_pool + 0U - idx_ldr_token));
+    out_words[idx_ldr_enter]     = spawnisk_a64_encode_ldr_x_lit(16U, (int32_t)(idx_pool + 2U - idx_ldr_enter));
+    out_words[idx_cbnz_fallback] = spawnisk_a64_encode_cbnz_w(17U,    (int32_t)(idx_fallback - idx_cbnz_fallback));
+    out_words[idx_ldr_exit]      = spawnisk_a64_encode_ldr_x_lit(30U, (int32_t)(idx_pool + 6U - idx_ldr_exit));
+    out_words[idx_ldr_new]       = spawnisk_a64_encode_ldr_x_lit(16U, (int32_t)(idx_pool + 4U - idx_ldr_new));
+    out_words[idx_ldr_orig]      = spawnisk_a64_encode_ldr_x_lit(16U, (int32_t)(idx_pool + 8U - idx_ldr_orig));
+
+    /* [36..45] 8-byte aligned 64-bit literal pool */
+    out_words[n++] = (uint32_t)(slot_token & 0xFFFFFFFFULL);
+    out_words[n++] = (uint32_t)(slot_token >> 32);
+    out_words[n++] = (uint32_t)(enter_fn_pc & 0xFFFFFFFFULL);
+    out_words[n++] = (uint32_t)(enter_fn_pc >> 32);
+    out_words[n++] = (uint32_t)(new_func_pc & 0xFFFFFFFFULL);
+    out_words[n++] = (uint32_t)(new_func_pc >> 32);
+    out_words[n++] = (uint32_t)(exit_tramp_pc & 0xFFFFFFFFULL);
+    out_words[n++] = (uint32_t)(exit_tramp_pc >> 32);
+    out_words[n++] = (uint32_t)(orig_tramp_pc & 0xFFFFFFFFULL);
+    out_words[n++] = (uint32_t)(orig_tramp_pc >> 32);
+
+    *out_word_count = n;
+    return 0;
+}
+
+struct spawnisk_a64_guarded_hook_plan {
+    bool                              use_atomic_near;
+    uint32_t                          patch_off_insns;
+    uint32_t                          patch_insns;
+    uint32_t                          atomic_b_insn;
+    uint32_t                          detour[SPAWNISK_A64_FAR_DETOUR_INSNS];
+    uint32_t                          orig_copy[SPAWNISK_A64_FAR_DETOUR_INSNS];
+    uint64_t                          guarded_entry_pc;
+    uint32_t                          orig_tramp[SPAWNISK_A64_MAX_TRAMP_INSNS];
+    size_t                            orig_tramp_insns;
+    uint32_t                          guarded_thunk[SPAWNISK_A64_MAX_GUARDED_THUNK_INSNS];
+    size_t                            guarded_thunk_insns;
+    struct spawnisk_a64_prologue_info pinfo;
+};
+
+/*
+ * Shared pure-logic slot planner used directly by spawnisk_bridge_register() and
+ * cross-verified on host tests: routes target_pc's near or far detour exclusively
+ * to slot_base_pc + SPAWNISK_A64_GUARDED_THUNK_OFFSET (NEVER directly to new_func_pc).
+ */
+static inline int spawnisk_a64_plan_guarded_hook(uint64_t target_pc,
+                                                 const uint32_t *target_insns,
+                                                 bool target_has_bti,
+                                                 uint64_t slot_base_pc,
+                                                 size_t slot_page_bytes,
+                                                 uint64_t slot_token,
+                                                 uint64_t enter_fn_pc,
+                                                 uint64_t new_func_pc,
+                                                 uint64_t exit_fn_pc,
+                                                 struct spawnisk_a64_guarded_hook_plan *plan)
+{
+    uint32_t first_insn;
+    uint32_t second_insn;
+    uint64_t guarded_entry_pc;
+    uint32_t i;
+    int rc;
+
+    if (!target_insns || !plan)
+        return -EINVAL;
+    if (((target_pc | slot_base_pc | new_func_pc | enter_fn_pc | exit_fn_pc) & 3ULL) != 0ULL)
+        return -EINVAL;
+    if ((slot_base_pc & 7ULL) != 0ULL)
+        return -EINVAL;
+    if (slot_page_bytes < (size_t)SPAWNISK_A64_GUARDED_THUNK_OFFSET +
+                          (size_t)SPAWNISK_A64_GUARDED_THUNK_INSNS * 4U)
+        return -ENOSPC;
+
+    plan->use_atomic_near = false;
+    plan->patch_off_insns = 0U;
+    plan->patch_insns = 0U;
+    plan->atomic_b_insn = 0U;
+    plan->orig_tramp_insns = 0U;
+    plan->guarded_thunk_insns = 0U;
+    for (i = 0U; i < SPAWNISK_A64_FAR_DETOUR_INSNS; i++) {
+        plan->detour[i] = 0U;
+        plan->orig_copy[i] = 0U;
+    }
+
+    guarded_entry_pc = slot_base_pc + (uint64_t)SPAWNISK_A64_GUARDED_THUNK_OFFSET;
+    plan->guarded_entry_pc = guarded_entry_pc;
+
+    first_insn = target_insns[0];
+    second_insn = target_insns[1];
+
+    /* Target ALWAYS detours to guarded_entry_pc (NEVER directly to new_func_pc) */
+    if (spawnisk_a64_build_atomic_near_detour(target_pc, guarded_entry_pc,
+                                              first_insn, second_insn, target_has_bti,
+                                              &plan->patch_off_insns, &plan->patch_insns,
+                                              &plan->atomic_b_insn) == 0) {
+        plan->use_atomic_near = true;
+    } else {
+        rc = spawnisk_a64_build_detour(target_pc, guarded_entry_pc,
+                                       plan->detour, &plan->patch_insns);
+        if (rc != 0)
+            return rc;
+    }
+
+    for (i = 0U; i < plan->patch_insns; i++)
+        plan->orig_copy[i] = target_insns[i];
+    if (!plan->use_atomic_near && plan->orig_copy[0] == A64_INSN_BTI_JC)
+        plan->detour[0] = A64_INSN_BTI_JC;
+
+    rc = spawnisk_a64_build_trampoline(plan->orig_copy, plan->patch_insns,
+                                       target_pc, slot_base_pc,
+                                       plan->orig_tramp, SPAWNISK_A64_MAX_TRAMP_INSNS,
+                                       &plan->orig_tramp_insns, &plan->pinfo);
+    if (rc != 0)
+        return rc;
+    if (plan->orig_tramp_insns * 4U > SPAWNISK_A64_GUARDED_THUNK_OFFSET)
+        return -ENOSPC;
+
+    rc = spawnisk_a64_build_guarded_entry_thunk(guarded_entry_pc, slot_token,
+                                                enter_fn_pc, new_func_pc, exit_fn_pc,
+                                                slot_base_pc,
+                                                plan->guarded_thunk,
+                                                SPAWNISK_A64_MAX_GUARDED_THUNK_INSNS,
+                                                &plan->guarded_thunk_insns);
+    if (rc != 0)
+        return rc;
+    if ((size_t)SPAWNISK_A64_GUARDED_THUNK_OFFSET + plan->guarded_thunk_insns * 4U > slot_page_bytes)
+        return -ENOSPC;
+
     return 0;
 }
 

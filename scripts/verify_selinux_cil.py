@@ -338,11 +338,13 @@ def main() -> int:
             p_r2 = td / "standalone_r2.31"
             h1 = build_binary(secilc, [min_base, cil_path], p_r1, strip_dontaudit=True)
             h2 = build_binary(secilc, [min_base, cil_path], p_r2, strip_dontaudit=True)
-            assert h1 == h2, f"Standalone -D R1 != R2: {h1} vs {h2}"
+            if h1 != h2:
+                raise RuntimeError(f"Standalone -D R1 != R2: {h1} vs {h2}")
             report["standalone_secilc_D"] = {"r1_eq_r2": True, "bytes": p_r1.stat().st_size, "sha256": h1}
 
         if args.base_cil_dir and args.vendor_common_cil:
-            assert secilc and secilc.is_file(), "Full dual-policy gate requires --secilc"
+            if not (secilc and secilc.is_file()):
+                raise RuntimeError("Full dual-policy gate requires --secilc")
             sb = Path(args.base_cil_dir).resolve()
             vc = Path(args.vendor_common_cil).resolve()
 
@@ -366,8 +368,10 @@ def main() -> int:
                 na_dev_base = f_db.result()
                 na_dev_new = f_dn.result()
 
-            assert na_norm_new == na_norm_base, f"Normal neverallow regression: {na_norm_base} -> {na_norm_new}"
-            assert na_dev_new == na_dev_base, f"Developer neverallow regression: {na_dev_base} -> {na_dev_new}"
+            if na_norm_new != na_norm_base:
+                raise RuntimeError(f"Normal neverallow regression: {na_norm_base} -> {na_norm_new}")
+            if na_dev_new != na_dev_base:
+                raise RuntimeError(f"Developer neverallow regression: {na_dev_base} -> {na_dev_new}")
 
             pol_n_r1 = td / "pol_norm_r1.31"
             pol_n_r2 = td / "pol_norm_r2.31"
@@ -383,7 +387,8 @@ def main() -> int:
             hdev1 = build_binary(secilc, [*dev_base, cil_path], pol_dev_r1, strip_dontaudit=True)
             hdev2 = build_binary(secilc, [*dev_base, cil_path], pol_dev_r2, strip_dontaudit=True)
 
-            assert hn1 == hn2 and hd1 == hd2 and hdev1 == hdev2, "secilc35 binary build non-deterministic"
+            if not (hn1 == hn2 and hd1 == hd2 and hdev1 == hdev2):
+                raise RuntimeError("secilc35 binary build non-deterministic")
 
             report["harmonyos_dual_policy"] = {
                 "normal_na_base": na_norm_base,
@@ -411,7 +416,8 @@ def main() -> int:
                 ], check=True)
                 out_norm = subprocess.check_output([str(chk_bin), str(pol_d_r1)], text=True).strip()
                 out_dev = subprocess.check_output([str(chk_bin), str(pol_dev_r1)], text=True).strip()
-                assert "TOTAL_FAILS=0" in out_norm and "TOTAL_FAILS=0" in out_dev
+                if "TOTAL_FAILS=0" not in out_norm or "TOTAL_FAILS=0" not in out_dev:
+                    raise RuntimeError(f"libsepol verification failed: normal={out_norm!r} dev={out_dev!r}")
                 report["libsepol_verify"] = {"normal_D": out_norm, "dev_D": out_dev}
 
             if args.out_policy:

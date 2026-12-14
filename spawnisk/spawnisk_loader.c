@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,9 +44,11 @@ typedef void *(*ohos_get_msg_info_fn)(const void *msg_node, int tlv_type);
 
 struct spawnisk_mod_slot {
     bool                         active;
+    bool                         retained;
     bool                         opt_force_unmount;
     bool                         opt_dlclose;
     void                        *dl_handle;
+    uintptr_t                    entry_addr;
     int                          dir_fd;
     dev_t                        dir_dev;
     ino_t                        dir_ino;
@@ -57,11 +60,31 @@ struct spawnisk_mod_slot {
     const spawnisk_module_abi_t *abi;
 };
 
+#define SPAWNISK_LOADER_MAX_INFLIGHT_THREADS 64U
+struct spawnisk_loader_inflight_thr {
+    pthread_t tid;
+    uint32_t  depth;
+    bool      used;
+};
+
+/* Strict lock order (acyclic): g_loader_cleanup_lock -> g_loader_slots_lock -> g_loader_drain_lock */
+static pthread_mutex_t g_loader_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_loader_slots_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct spawnisk_mod_slot g_mod_slots[SPAWNISK_MAX_LOADED_MODS];
 static size_t g_mod_slot_count = 0U;
+static int g_last_cleanup_error = 0;
+static uint64_t g_dlclose_count = 0ULL;
 static spawnisk_specialize_args_t g_cached_args;
 static char g_cached_bundle[UNISU_MAX_BUNDLE_NAME];
 static char g_cached_sandbox[256];
+
+static pthread_mutex_t g_loader_drain_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_loader_drain_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t        g_loader_inflight_calls = 0U;
+static bool            g_loader_closing = false;
+static uint64_t        g_loader_generation = 0ULL;
+static uint32_t        g_loader_drain_timeout_ms = 5000U;
+static struct spawnisk_loader_inflight_thr g_loader_inflight_thrs[SPAWNISK_LOADER_MAX_INFLIGHT_THREADS];
 
 static void close_fd_if_same_identity(int fd, dev_t want_dev, ino_t want_ino, bool expect_sock)
 {
@@ -99,20 +122,331 @@ static void close_slot_fds(struct spawnisk_mod_slot *slot)
     slot->comp_fd_count = 0U;
 }
 
-static void teardown_slot(struct spawnisk_mod_slot *slot, bool do_dlclose)
+static void init_empty_slot(struct spawnisk_mod_slot *slot)
 {
+    memset(slot, 0, sizeof(*slot));
+    slot->dir_fd = -1;
+    for (size_t k = 0U; k < SPAWNISK_MAX_TRACKED_COMP_FD; k++)
+        slot->comp_fds[k] = -1;
+}
+
+static void *teardown_slot_locked(struct spawnisk_mod_slot *slot, bool detach_for_dlclose)
+{
+    void *dlh_out = NULL;
+
     if (!slot)
-        return;
+        return NULL;
     close_slot_fds(slot);
-    if (do_dlclose && slot->dl_handle) {
-        dlclose(slot->dl_handle);
-        slot->dl_handle = NULL;
-    }
     slot->active = false;
     slot->opt_force_unmount = false;
     slot->opt_dlclose = false;
     slot->abi = NULL;
-    slot->mod_path[0] = '\0';
+    if (detach_for_dlclose && slot->dl_handle) {
+        dlh_out = slot->dl_handle;
+        slot->dl_handle = NULL;
+        slot->entry_addr = 0U;
+        slot->retained = false;
+        slot->mod_path[0] = '\0';
+    } else if (slot->dl_handle) {
+        /* Keep handle & mapping alive in retained state until restore + drain succeed */
+        slot->retained = true;
+    } else {
+        slot->entry_addr = 0U;
+        slot->retained = false;
+        slot->mod_path[0] = '\0';
+    }
+    return dlh_out;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_inflight_enter(void)
+{
+    pthread_t self = pthread_self();
+    int free_idx = -1;
+
+    pthread_mutex_lock(&g_loader_drain_lock);
+    if (g_loader_closing) {
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        return -ESHUTDOWN;
+    }
+    for (size_t i = 0U; i < SPAWNISK_LOADER_MAX_INFLIGHT_THREADS; i++) {
+        if (g_loader_inflight_thrs[i].used && pthread_equal(g_loader_inflight_thrs[i].tid, self)) {
+            g_loader_inflight_calls++;
+            g_loader_inflight_thrs[i].depth++;
+            pthread_mutex_unlock(&g_loader_drain_lock);
+            return 0;
+        }
+        if (!g_loader_inflight_thrs[i].used && free_idx < 0)
+            free_idx = (int)i;
+    }
+    if (free_idx < 0) {
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        return -EBUSY;
+    }
+    g_loader_inflight_thrs[free_idx].used = true;
+    g_loader_inflight_thrs[free_idx].tid = self;
+    g_loader_inflight_thrs[free_idx].depth = 1U;
+    g_loader_inflight_calls++;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+void spawnisk_inflight_exit(void)
+{
+    pthread_t self = pthread_self();
+
+    pthread_mutex_lock(&g_loader_drain_lock);
+    for (size_t i = 0U; i < SPAWNISK_LOADER_MAX_INFLIGHT_THREADS; i++) {
+        if (g_loader_inflight_thrs[i].used && pthread_equal(g_loader_inflight_thrs[i].tid, self)) {
+            if (g_loader_inflight_thrs[i].depth > 1U) {
+                g_loader_inflight_thrs[i].depth--;
+            } else {
+                g_loader_inflight_thrs[i].depth = 0U;
+                g_loader_inflight_thrs[i].used = false;
+            }
+            break;
+        }
+    }
+    if (g_loader_inflight_calls > 0U)
+        g_loader_inflight_calls--;
+    if (g_loader_inflight_calls == 0U)
+        pthread_cond_broadcast(&g_loader_drain_cond);
+    pthread_mutex_unlock(&g_loader_drain_lock);
+}
+
+__attribute__((visibility("default")))
+uint32_t spawnisk_get_inflight_count(void)
+{
+    uint32_t c;
+
+    pthread_mutex_lock(&g_loader_drain_lock);
+    c = g_loader_inflight_calls;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+    return c;
+}
+
+__attribute__((visibility("default")))
+bool spawnisk_loader_is_closing(void)
+{
+    bool closing;
+
+    pthread_mutex_lock(&g_loader_drain_lock);
+    closing = g_loader_closing;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+    return closing;
+}
+
+static uint64_t loader_current_generation(void)
+{
+    uint64_t gen;
+
+    pthread_mutex_lock(&g_loader_drain_lock);
+    gen = g_loader_generation;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+    return gen;
+}
+
+static bool slot_ptr_is_valid(const struct spawnisk_mod_slot *slot)
+{
+    uintptr_t p = (uintptr_t)slot;
+    uintptr_t lo = (uintptr_t)&g_mod_slots[0];
+    uintptr_t hi = (uintptr_t)&g_mod_slots[SPAWNISK_MAX_LOADED_MODS];
+
+    if (p < lo || p >= hi)
+        return false;
+    return ((p - lo) % sizeof(g_mod_slots[0])) == 0U;
+}
+
+/*
+ * Production module callback dispatch wrappers:
+ * Every call into a loaded module's function pointers (entry_fn, on_load,
+ * pre_app_specialize, post_app_specialize) goes through spawnisk_inflight_enter()/exit()
+ * so teardown atomically rejects new entries and drains active callbacks before dlclose().
+ */
+static int loader_dispatch_entry(spawnisk_entry_fn_t entry_fn,
+                                 const spawnisk_module_abi_t **out_abi)
+{
+    int erc;
+
+    if (!entry_fn || !out_abi)
+        return -EINVAL;
+    *out_abi = NULL;
+    erc = spawnisk_inflight_enter();
+    if (erc != 0)
+        return erc;
+    *out_abi = entry_fn();
+    spawnisk_inflight_exit();
+    return 0;
+}
+
+static int loader_dispatch_on_load(size_t slot_idx, const spawnisk_api_table_t *api)
+{
+    void (*on_load_fn)(void *, const spawnisk_api_table_t *) = NULL;
+    struct spawnisk_mod_slot *slot = NULL;
+    int erc;
+
+    if (slot_idx >= SPAWNISK_MAX_LOADED_MODS)
+        return -EINVAL;
+    erc = spawnisk_inflight_enter();
+    if (erc != 0)
+        return erc;
+
+    pthread_mutex_lock(&g_loader_slots_lock);
+    if (slot_idx < g_mod_slot_count && g_mod_slots[slot_idx].active &&
+        g_mod_slots[slot_idx].abi != NULL) {
+        slot = &g_mod_slots[slot_idx];
+        on_load_fn = slot->abi->on_load;
+    }
+    pthread_mutex_unlock(&g_loader_slots_lock);
+
+    if (on_load_fn)
+        on_load_fn(slot, api);
+    spawnisk_inflight_exit();
+    return 0;
+}
+
+static int loader_dispatch_pre_specialize(size_t slot_idx, spawnisk_specialize_args_t *args)
+{
+    void (*pre_fn)(void *, spawnisk_specialize_args_t *) = NULL;
+    struct spawnisk_mod_slot *slot = NULL;
+    int erc;
+
+    if (slot_idx >= SPAWNISK_MAX_LOADED_MODS || !args)
+        return -EINVAL;
+    erc = spawnisk_inflight_enter();
+    if (erc != 0)
+        return erc;
+
+    pthread_mutex_lock(&g_loader_slots_lock);
+    if (slot_idx < g_mod_slot_count && g_mod_slots[slot_idx].active &&
+        g_mod_slots[slot_idx].abi != NULL) {
+        slot = &g_mod_slots[slot_idx];
+        pre_fn = slot->abi->pre_app_specialize;
+    }
+    pthread_mutex_unlock(&g_loader_slots_lock);
+
+    if (pre_fn)
+        pre_fn(slot, args);
+    spawnisk_inflight_exit();
+    return 0;
+}
+
+static int loader_dispatch_post_specialize(size_t slot_idx, const spawnisk_specialize_args_t *args)
+{
+    void (*post_fn)(void *, const spawnisk_specialize_args_t *) = NULL;
+    struct spawnisk_mod_slot *slot = NULL;
+    int erc;
+
+    if (slot_idx >= SPAWNISK_MAX_LOADED_MODS || !args)
+        return -EINVAL;
+    erc = spawnisk_inflight_enter();
+    if (erc != 0)
+        return erc;
+
+    pthread_mutex_lock(&g_loader_slots_lock);
+    if (slot_idx < g_mod_slot_count && g_mod_slots[slot_idx].active &&
+        g_mod_slots[slot_idx].abi != NULL) {
+        slot = &g_mod_slots[slot_idx];
+        post_fn = slot->abi->post_app_specialize;
+    }
+    pthread_mutex_unlock(&g_loader_slots_lock);
+
+    if (post_fn)
+        post_fn(slot, args);
+    spawnisk_inflight_exit();
+    return 0;
+}
+
+static int loader_wait_inflight_drain(uint32_t timeout_ms)
+{
+    pthread_t self = pthread_self();
+    struct timespec deadline;
+    int rc = 0;
+
+    pthread_mutex_lock(&g_loader_drain_lock);
+    for (size_t i = 0U; i < SPAWNISK_LOADER_MAX_INFLIGHT_THREADS; i++) {
+        if (g_loader_inflight_thrs[i].used &&
+            g_loader_inflight_thrs[i].depth > 0U &&
+            pthread_equal(g_loader_inflight_thrs[i].tid, self)) {
+            pthread_mutex_unlock(&g_loader_drain_lock);
+            return -EDEADLK;
+        }
+    }
+    if (g_loader_inflight_calls == 0U) {
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        return 0;
+    }
+    if (timeout_ms == 0U) {
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        return -EBUSY;
+    }
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += (time_t)(timeout_ms / 1000U);
+    deadline.tv_nsec += (long)((timeout_ms % 1000U) * 1000000UL);
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    while (g_loader_inflight_calls > 0U) {
+        int wrc = pthread_cond_timedwait(&g_loader_drain_cond, &g_loader_drain_lock, &deadline);
+        if (wrc == ETIMEDOUT) {
+            rc = (g_loader_inflight_calls == 0U) ? 0 : -EBUSY;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_loader_drain_lock);
+    return rc;
+}
+
+void spawnisk_loader_test_set_drain_timeout_ms(uint32_t timeout_ms)
+{
+    pthread_mutex_lock(&g_loader_drain_lock);
+    g_loader_drain_timeout_ms = timeout_ms;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+}
+
+int spawnisk_loader_test_attach_slot_with_abi(void *dl_handle, uintptr_t member_addr,
+                                              bool opt_dlclose,
+                                              const spawnisk_module_abi_t *abi)
+{
+    struct spawnisk_mod_slot *slot;
+
+    if (!dl_handle)
+        return -EINVAL;
+    pthread_mutex_lock(&g_loader_slots_lock);
+    pthread_mutex_lock(&g_loader_drain_lock);
+    if (g_loader_closing) {
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        return -ESHUTDOWN;
+    }
+    pthread_mutex_unlock(&g_loader_drain_lock);
+
+    if (g_mod_slot_count >= SPAWNISK_MAX_LOADED_MODS) {
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        return -ENOSPC;
+    }
+    slot = &g_mod_slots[g_mod_slot_count++];
+    init_empty_slot(slot);
+    slot->active = true;
+    slot->retained = false;
+    slot->opt_dlclose = opt_dlclose;
+    slot->dl_handle = dl_handle;
+    slot->entry_addr = member_addr;
+    slot->abi = abi;
+    pthread_mutex_unlock(&g_loader_slots_lock);
+    return 0;
+}
+
+int spawnisk_loader_test_attach_slot(void *dl_handle, uintptr_t member_addr, bool opt_dlclose)
+{
+    return spawnisk_loader_test_attach_slot_with_abi(dl_handle, member_addr, opt_dlclose, NULL);
+}
+
+uint64_t spawnisk_loader_test_get_dlclose_count(void)
+{
+    return __atomic_load_n(&g_dlclose_count, __ATOMIC_ACQUIRE);
 }
 
 /* Open directory strictly with O_CLOEXEC | O_DIRECTORY */
@@ -136,9 +470,15 @@ static int api_connect_companion(void *mod_handle)
     struct spawnisk_mod_slot *slot = (struct spawnisk_mod_slot *)mod_handle;
     const char *sock_path = getenv("UNISU_SOCK_PATH");
     struct sockaddr_un addr;
+    struct stat sst;
     int sfd;
 
-    if (!slot || !slot->active || slot->comp_fd_count >= SPAWNISK_MAX_TRACKED_COMP_FD)
+    if (!slot || !slot_ptr_is_valid(slot))
+        return -1;
+    pthread_mutex_lock(&g_loader_slots_lock);
+    bool can_connect = slot->active && (slot->comp_fd_count < SPAWNISK_MAX_TRACKED_COMP_FD);
+    pthread_mutex_unlock(&g_loader_slots_lock);
+    if (!can_connect)
         return -1;
     if (!sock_path || sock_path[0] == '\0')
         sock_path = "/dev/unix/socket/unisu_sock";
@@ -153,52 +493,88 @@ static int api_connect_companion(void *mod_handle)
         close(sfd);
         return -1;
     }
-    {
-        struct stat sst;
-        if (fstat(sfd, &sst) != 0) {
-            close(sfd);
-            return -1;
-        }
-        slot->comp_fds[slot->comp_fd_count] = sfd;
-        slot->comp_devs[slot->comp_fd_count] = sst.st_dev;
-        slot->comp_inos[slot->comp_fd_count] = sst.st_ino;
-        slot->comp_fd_count++;
+    if (fstat(sfd, &sst) != 0) {
+        close(sfd);
+        return -1;
     }
+    pthread_mutex_lock(&g_loader_slots_lock);
+    if (!slot->active || slot->comp_fd_count >= SPAWNISK_MAX_TRACKED_COMP_FD) {
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        close(sfd);
+        return -1;
+    }
+    slot->comp_fds[slot->comp_fd_count] = sfd;
+    slot->comp_devs[slot->comp_fd_count] = sst.st_dev;
+    slot->comp_inos[slot->comp_fd_count] = sst.st_ino;
+    slot->comp_fd_count++;
+    pthread_mutex_unlock(&g_loader_slots_lock);
     return sfd;
 }
 
 static int api_get_module_dir(void *mod_handle)
 {
     struct spawnisk_mod_slot *slot = (struct spawnisk_mod_slot *)mod_handle;
+    char mod_path_copy[256];
+    int existing_fd = -1;
 
-    if (!slot || !slot->active)
+    if (!slot || !slot_ptr_is_valid(slot))
         return -1;
-    if (slot->dir_fd < 0) {
+    pthread_mutex_lock(&g_loader_slots_lock);
+    if (!slot->active) {
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        return -1;
+    }
+    if (slot->dir_fd >= 0) {
+        existing_fd = slot->dir_fd;
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        return existing_fd;
+    }
+    snprintf(mod_path_copy, sizeof(mod_path_copy), "%s", slot->mod_path);
+    pthread_mutex_unlock(&g_loader_slots_lock);
+
+    {
         struct stat dst;
-        int dfd = open(slot->mod_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int dfd = open(mod_path_copy, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (dfd < 0)
             return -1;
         if (fstat(dfd, &dst) != 0) {
             close(dfd);
             return -1;
         }
+        pthread_mutex_lock(&g_loader_slots_lock);
+        if (!slot->active) {
+            pthread_mutex_unlock(&g_loader_slots_lock);
+            close(dfd);
+            return -1;
+        }
+        if (slot->dir_fd >= 0) {
+            existing_fd = slot->dir_fd;
+            pthread_mutex_unlock(&g_loader_slots_lock);
+            close(dfd);
+            return existing_fd;
+        }
         slot->dir_fd = dfd;
         slot->dir_dev = dst.st_dev;
         slot->dir_ino = dst.st_ino;
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        return dfd;
     }
-    return slot->dir_fd;
 }
 
 static void api_set_option(void *mod_handle, spawnisk_option_t opt)
 {
     struct spawnisk_mod_slot *slot = (struct spawnisk_mod_slot *)mod_handle;
 
-    if (!slot || !slot->active)
+    if (!slot || !slot_ptr_is_valid(slot))
         return;
-    if (opt == SPAWNISK_OPT_FORCE_DENYLIST_UNMOUNT)
-        slot->opt_force_unmount = true;
-    else if (opt == SPAWNISK_OPT_DLCLOSE_MODULE)
-        slot->opt_dlclose = true;
+    pthread_mutex_lock(&g_loader_slots_lock);
+    if (slot->active) {
+        if (opt == SPAWNISK_OPT_FORCE_DENYLIST_UNMOUNT)
+            slot->opt_force_unmount = true;
+        else if (opt == SPAWNISK_OPT_DLCLOSE_MODULE)
+            slot->opt_dlclose = true;
+    }
+    pthread_mutex_unlock(&g_loader_slots_lock);
 }
 
 static const spawnisk_api_table_t g_api_table = {
@@ -489,35 +865,139 @@ static bool is_safe_mode_enabled(void)
     return info.safe_mode_active != 0U;
 }
 
-/* Point 3 & 4 shared cleanup: release all open FDs, hooks, PLT slots & queue, and module handles */
-static void cleanup_all_slots_internal(bool unhook_inline)
+/* Point 3 & 4 shared cleanup: two-phase bridge+PLT restore, joint drain, then reclaim & dlclose only if all zero */
+static int cleanup_all_slots_internal(bool unhook_inline)
 {
+    int bridge_rc = 0;
+    int plt_rc = 0;
+    int drain_rc = 0;
+    int reclaim_rc = 0;
+    uint32_t timeout_ms;
+    bool hooks_retained;
+    void *dl_to_close[SPAWNISK_MAX_LOADED_MODS];
+    size_t dl_close_n = 0U;
+
+    pthread_mutex_lock(&g_loader_cleanup_lock);
+
+    /* Atomically set closing state first: rejects all new concurrent module callbacks (-ESHUTDOWN) */
+    pthread_mutex_lock(&g_loader_drain_lock);
+    g_loader_closing = true;
+    g_loader_generation++;
+    timeout_ms = g_loader_drain_timeout_ms;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+
+    /* Phase 1: Prepare bridge teardown (sets g_bridge_closing=true, restores active targets
+     * into retired ring without unmapping any trampoline or reopening g_bridge_closing). */
     if (unhook_inline)
-        spawnisk_bridge_unhook_all();
-    (void)spawnisk_plt_restore_all();
+        bridge_rc = spawnisk_bridge_unhook_prepare_all_checked();
+    plt_rc = spawnisk_plt_restore_all();
     spawnisk_plt_reset();
 
-    for (size_t i = 0U; i < g_mod_slot_count && i < SPAWNISK_MAX_LOADED_MODS; i++)
-        teardown_slot(&g_mod_slots[i], true);
-    g_mod_slot_count = 0U;
-    memset(g_mod_slots, 0, sizeof(g_mod_slots));
-    for (size_t i = 0U; i < SPAWNISK_MAX_LOADED_MODS; i++) {
-        g_mod_slots[i].dir_fd = -1;
-        for (size_t k = 0U; k < SPAWNISK_MAX_TRACKED_COMP_FD; k++)
-            g_mod_slots[i].comp_fds[k] = -1;
+    /* Only unrestored active bridge slots or retained PLT slots block drain;
+     * restored bridge trampolines remain parked in retired ring until Phase 2. */
+    hooks_retained = (bridge_rc < 0) || (plt_rc < 0) ||
+                     (spawnisk_bridge_active_count() > 0U) ||
+                     (spawnisk_plt_retained_count() > 0U);
+
+    if (!hooks_retained) {
+        drain_rc = loader_wait_inflight_drain(timeout_ms);
+        if (drain_rc == 0)
+            drain_rc = spawnisk_bridge_wait_inflight_drain(timeout_ms);
+        if (drain_rc == 0 && (spawnisk_get_inflight_count() != 0U ||
+                              spawnisk_bridge_inflight_count() != 0U ||
+                              spawnisk_bridge_active_count() != 0U ||
+                              spawnisk_plt_retained_count() != 0U))
+            drain_rc = -EBUSY;
     }
+
+    /* Phase 2: Reclaim retired bridge mappings, reopen bridge, and dlclose ONLY when
+     * ALL hooks restored cleanly AND BOTH loader and bridge in-flight counts are zero. */
+    if (!hooks_retained && drain_rc == 0) {
+        if (unhook_inline)
+            reclaim_rc = spawnisk_bridge_reclaim_retired_and_reopen();
+
+        if (reclaim_rc == 0 &&
+            spawnisk_get_inflight_count() == 0U &&
+            spawnisk_bridge_inflight_count() == 0U &&
+            spawnisk_bridge_retained_count() == 0U &&
+            spawnisk_plt_retained_count() == 0U) {
+            pthread_mutex_lock(&g_loader_slots_lock);
+            for (size_t i = 0U; i < g_mod_slot_count && i < SPAWNISK_MAX_LOADED_MODS; i++) {
+                void *dlh = teardown_slot_locked(&g_mod_slots[i], true);
+                if (dlh != NULL)
+                    dl_to_close[dl_close_n++] = dlh;
+                init_empty_slot(&g_mod_slots[i]);
+            }
+            g_mod_slot_count = 0U;
+            for (size_t i = 0U; i < SPAWNISK_MAX_LOADED_MODS; i++)
+                init_empty_slot(&g_mod_slots[i]);
+            pthread_mutex_unlock(&g_loader_slots_lock);
+
+            for (size_t i = 0U; i < dl_close_n; i++) {
+                dlclose(dl_to_close[i]);
+                __atomic_fetch_add(&g_dlclose_count, 1ULL, __ATOMIC_RELAXED);
+            }
+
+            pthread_mutex_lock(&g_loader_drain_lock);
+            g_loader_closing = false;
+            pthread_mutex_unlock(&g_loader_drain_lock);
+
+            __atomic_store_n(&g_last_cleanup_error, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_loader_cleanup_lock);
+            return 0;
+        }
+    }
+
+    /* Fail-safe retention: keep BOTH loader and bridge closing states active, preserve
+     * retired bridge mappings un-reclaimed, and preserve loaded handles in place (zero dlclose). */
+    {
+        int err = (bridge_rc < 0) ? bridge_rc :
+                  ((plt_rc < 0) ? plt_rc :
+                  ((drain_rc < 0) ? drain_rc :
+                  ((reclaim_rc < 0) ? reclaim_rc : -EBUSY)));
+        bool zero_inflight = (spawnisk_get_inflight_count() == 0U &&
+                              spawnisk_bridge_inflight_count() == 0U);
+
+        pthread_mutex_lock(&g_loader_slots_lock);
+        for (size_t i = 0U; i < g_mod_slot_count && i < SPAWNISK_MAX_LOADED_MODS; i++) {
+            if (zero_inflight)
+                close_slot_fds(&g_mod_slots[i]);
+            g_mod_slots[i].active = false;
+            g_mod_slots[i].opt_force_unmount = false;
+            g_mod_slots[i].opt_dlclose = false;
+            if (g_mod_slots[i].dl_handle != NULL)
+                g_mod_slots[i].retained = true;
+        }
+        pthread_mutex_unlock(&g_loader_slots_lock);
+
+        __atomic_store_n(&g_last_cleanup_error, err, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_loader_cleanup_lock);
+        return err;
+    }
+}
+
+__attribute__((visibility("default")))
+int spawnisk_rollback_all_checked(void)
+{
+    return cleanup_all_slots_internal(true);
 }
 
 __attribute__((visibility("default")))
 void spawnisk_rollback_all(void)
 {
-    cleanup_all_slots_internal(true);
+    (void)cleanup_all_slots_internal(true);
+}
+
+__attribute__((visibility("default")))
+int spawnisk_unload_all_checked(void)
+{
+    return cleanup_all_slots_internal(true);
 }
 
 __attribute__((visibility("default")))
 void spawnisk_unload_all(void)
 {
-    cleanup_all_slots_internal(true);
+    (void)cleanup_all_slots_internal(true);
 }
 
 __attribute__((visibility("default")))
@@ -525,11 +1005,33 @@ size_t spawnisk_get_active_mod_count(void)
 {
     size_t cnt = 0U;
 
+    pthread_mutex_lock(&g_loader_slots_lock);
     for (size_t i = 0U; i < g_mod_slot_count && i < SPAWNISK_MAX_LOADED_MODS; i++) {
         if (g_mod_slots[i].active)
             cnt++;
     }
+    pthread_mutex_unlock(&g_loader_slots_lock);
     return cnt;
+}
+
+__attribute__((visibility("default")))
+size_t spawnisk_get_retained_mod_count(void)
+{
+    size_t cnt = 0U;
+
+    pthread_mutex_lock(&g_loader_slots_lock);
+    for (size_t i = 0U; i < g_mod_slot_count && i < SPAWNISK_MAX_LOADED_MODS; i++) {
+        if (g_mod_slots[i].retained && g_mod_slots[i].dl_handle != NULL)
+            cnt++;
+    }
+    pthread_mutex_unlock(&g_loader_slots_lock);
+    return cnt;
+}
+
+__attribute__((visibility("default")))
+int spawnisk_get_last_cleanup_error(void)
+{
+    return __atomic_load_n(&g_last_cleanup_error, __ATOMIC_ACQUIRE);
 }
 
 static bool stage_dir_is_safe(const char *d)
@@ -559,20 +1061,30 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
     bool rollback_requested = false;
 
     char target_cert_hex[65];
+    char local_bundle[UNISU_MAX_BUNDLE_NAME];
+    char local_sandbox[256];
+    spawnisk_specialize_args_t local_args;
     uint32_t target_uid = 0U;
     uint32_t target_gid = 0U;
     uint64_t target_atok = 0ULL;
+    uint64_t my_gen = 0ULL;
+    int shutdown_err = 0;
 
     (void)mgr;
-    /* Guardrail Point 2: ALWAYS unhook inline hooks before dlclose() of prior generation */
-    cleanup_all_slots_internal(true);
+    /* Guardrail Point 2: ALWAYS unhook & drain prior generation cleanly; fail closed if retained */
+    {
+        int clean_rc = cleanup_all_slots_internal(true);
+        if (clean_rc != 0)
+            return clean_rc;
+    }
+    my_gen = loader_current_generation();
 
-    if (!extract_spawning_identity(spawning_ctx, g_cached_bundle, sizeof(g_cached_bundle),
+    if (!extract_spawning_identity(spawning_ctx, local_bundle, sizeof(local_bundle),
                                    &target_uid, &target_gid, &target_atok))
         return 0;
 
     /* Fail-closed AppSpawn sandbox boundary: reject malformed or path-traversal bundle names */
-    if (!spawnisk_bundle_name_valid(g_cached_bundle)) {
+    if (!spawnisk_bundle_name_valid(local_bundle)) {
         detach_all_unisu_mounts();
         return -EINVAL;
     }
@@ -594,22 +1106,31 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
         return -EINVAL;
     }
 
-    memset(&g_cached_args, 0, sizeof(g_cached_args));
-    g_cached_args.struct_size = sizeof(g_cached_args);
-    g_cached_args.proc_kind = SPAWNISK_PROC_APPSPAWN;
-    g_cached_args.uid = target_uid;
-    g_cached_args.gid = target_gid;
-    g_cached_args.access_token_id = target_atok;
+    snprintf(local_sandbox, sizeof(local_sandbox), "/mnt/sandbox/100/%s", local_bundle);
+    memset(&local_args, 0, sizeof(local_args));
+    local_args.struct_size = sizeof(local_args);
+    local_args.proc_kind = SPAWNISK_PROC_APPSPAWN;
+    local_args.uid = target_uid;
+    local_args.gid = target_gid;
+    local_args.access_token_id = target_atok;
+    local_args.bundle_name = local_bundle;
+    local_args.process_name = local_bundle;
+    local_args.apl = "normal";
+    local_args.sandbox_root = local_sandbox;
+    local_args.seinfo = "default";
+
+    pthread_mutex_lock(&g_loader_slots_lock);
+    snprintf(g_cached_bundle, sizeof(g_cached_bundle), "%s", local_bundle);
+    snprintf(g_cached_sandbox, sizeof(g_cached_sandbox), "%s", local_sandbox);
+    g_cached_args = local_args;
     g_cached_args.bundle_name = g_cached_bundle;
     g_cached_args.process_name = g_cached_bundle;
-    g_cached_args.apl = "normal";
-    snprintf(g_cached_sandbox, sizeof(g_cached_sandbox), "/mnt/sandbox/100/%s", g_cached_bundle);
     g_cached_args.sandbox_root = g_cached_sandbox;
-    g_cached_args.seinfo = "default";
+    pthread_mutex_unlock(&g_loader_slots_lock);
 
     dp = opendir_cloexec(mods_root);
     if (dp) {
-        while ((de = readdir(dp)) != NULL && g_mod_slot_count < SPAWNISK_MAX_LOADED_MODS) {
+        while ((de = readdir(dp)) != NULL) {
             char mod_path[256];
             char disable_p[300];
             char scope_p[300];
@@ -620,6 +1141,16 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
             size_t total_sr = 0U;
             char extra_b = 0;
             bool scope_bad = false;
+
+            if (spawnisk_loader_is_closing() || loader_current_generation() != my_gen) {
+                shutdown_err = -ESHUTDOWN;
+                break;
+            }
+            pthread_mutex_lock(&g_loader_slots_lock);
+            bool slots_full = (g_mod_slot_count >= SPAWNISK_MAX_LOADED_MODS);
+            pthread_mutex_unlock(&g_loader_slots_lock);
+            if (slots_full)
+                break;
 
             if (de->d_name[0] == '.')
                 continue;
@@ -664,7 +1195,7 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
                 continue;
             scope_buf[total_sr] = '\0';
 
-            if (!spawnisk_scope_eval_ex(scope_buf, g_cached_bundle, g_cached_args.uid,
+            if (!spawnisk_scope_eval_ex(scope_buf, local_bundle, local_args.uid,
                                         target_cert_hex[0] ? target_cert_hex : NULL))
                 continue;
 
@@ -687,36 +1218,71 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
             {
                 void *dlh = dlopen(so_p, RTLD_NOW | RTLD_LOCAL);
                 spawnisk_entry_fn_t entry_fn;
-                const spawnisk_module_abi_t *abi;
-                struct spawnisk_mod_slot *slot;
+                const spawnisk_module_abi_t *abi = NULL;
+                size_t slot_idx = SPAWNISK_MAX_LOADED_MODS;
+                int drc;
 
                 if (!dlh)
                     continue;
                 entry_fn = (spawnisk_entry_fn_t)dlsym(dlh, SPAWNISK_ENTRY_SYMBOL_NAME);
-                abi = entry_fn ? entry_fn() : NULL;
+                if (!entry_fn) {
+                    dlclose(dlh);
+                    continue;
+                }
+                drc = loader_dispatch_entry(entry_fn, &abi);
+                if (drc != 0) {
+                    dlclose(dlh);
+                    shutdown_err = drc;
+                    break;
+                }
                 if (!abi || abi->abi_version != SPAWNISK_API_VERSION) {
                     /* Point 3 (Error Rollback): release invalid module handle immediately */
                     dlclose(dlh);
                     continue;
                 }
 
-                slot = &g_mod_slots[g_mod_slot_count++];
-                slot->active = true;
-                slot->opt_force_unmount = false;
-                slot->opt_dlclose = false;
-                slot->dl_handle = dlh;
-                slot->dir_fd = -1;
-                slot->comp_fd_count = 0U;
-                snprintf(slot->mod_path, sizeof(slot->mod_path), "%s", mod_path);
-                slot->abi = abi;
+                pthread_mutex_lock(&g_loader_slots_lock);
+                pthread_mutex_lock(&g_loader_drain_lock);
+                bool closing_now = g_loader_closing || (g_loader_generation != my_gen);
+                pthread_mutex_unlock(&g_loader_drain_lock);
+                if (closing_now || g_mod_slot_count >= SPAWNISK_MAX_LOADED_MODS) {
+                    pthread_mutex_unlock(&g_loader_slots_lock);
+                    dlclose(dlh);
+                    if (closing_now) {
+                        shutdown_err = -ESHUTDOWN;
+                        break;
+                    }
+                    break;
+                }
+                slot_idx = g_mod_slot_count++;
+                init_empty_slot(&g_mod_slots[slot_idx]);
+                g_mod_slots[slot_idx].active = true;
+                g_mod_slots[slot_idx].retained = false;
+                g_mod_slots[slot_idx].opt_force_unmount = false;
+                g_mod_slots[slot_idx].opt_dlclose = false;
+                g_mod_slots[slot_idx].dl_handle = dlh;
+                g_mod_slots[slot_idx].entry_addr = (uintptr_t)(void *)entry_fn;
+                snprintf(g_mod_slots[slot_idx].mod_path, sizeof(g_mod_slots[slot_idx].mod_path), "%s", mod_path);
+                g_mod_slots[slot_idx].abi = abi;
+                pthread_mutex_unlock(&g_loader_slots_lock);
                 any_matched = true;
 
-                if (abi->on_load)
-                    abi->on_load(slot, &g_api_table);
-                if (abi->pre_app_specialize)
-                    abi->pre_app_specialize(slot, &g_cached_args);
-                if (slot->opt_force_unmount)
+                drc = loader_dispatch_on_load(slot_idx, &g_api_table);
+                if (drc != 0 || spawnisk_loader_is_closing() ||
+                    loader_current_generation() != my_gen) {
+                    shutdown_err = (drc != 0) ? drc : -ESHUTDOWN;
+                    break;
+                }
+                drc = loader_dispatch_pre_specialize(slot_idx, &local_args);
+                if (drc != 0 || spawnisk_loader_is_closing() ||
+                    loader_current_generation() != my_gen) {
+                    shutdown_err = (drc != 0) ? drc : -ESHUTDOWN;
+                    break;
+                }
+                pthread_mutex_lock(&g_loader_slots_lock);
+                if (g_mod_slots[slot_idx].opt_force_unmount)
                     force_unmount = true;
+                pthread_mutex_unlock(&g_loader_slots_lock);
 
                 /* Optional explicit fail-test rollback sentinel for 4-point zero-FD verification */
                 {
@@ -730,6 +1296,9 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
         }
         closedir(dp);
     }
+
+    if (shutdown_err != 0)
+        return shutdown_err;
 
     if (rollback_requested) {
         /* Point 3 (Error Rollback): guarantee 0 leaked FDs/handles on abort */
@@ -748,31 +1317,145 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
 __attribute__((visibility("default")))
 int spawnisk_reload_modules(void *mgr, void *spawning_ctx)
 {
-    cleanup_all_slots_internal(true);
+    int clean_rc = cleanup_all_slots_internal(true);
+    if (clean_rc != 0)
+        return clean_rc;
     return spawnisk_on_stage31_pre(mgr, spawning_ctx);
 }
 
-/* Point 4 (Unload / post-specialize): close all module dir_fds & honor dlclose */
+/* Point 4 (Unload / post-specialize): dispatch post callbacks via inflight barrier & honor dlclose only when safe */
 __attribute__((visibility("default")))
 int spawnisk_on_stage33_post(void *mgr, void *spawning_ctx)
 {
+    int post_rc = 0;
+    uint32_t timeout_ms;
+    uint64_t my_gen;
+    size_t slot_limit;
+    char local_bundle[UNISU_MAX_BUNDLE_NAME];
+    char local_sandbox[256];
+    spawnisk_specialize_args_t local_args;
+
     (void)mgr;
     (void)spawning_ctx;
 
+    pthread_mutex_lock(&g_loader_slots_lock);
+    pthread_mutex_lock(&g_loader_drain_lock);
+    if (g_loader_closing) {
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        return -ESHUTDOWN;
+    }
+    my_gen = g_loader_generation;
+    timeout_ms = g_loader_drain_timeout_ms;
+    pthread_mutex_unlock(&g_loader_drain_lock);
+
     g_cached_args.uid = (uint32_t)getuid();
     g_cached_args.gid = (uint32_t)getgid();
+    snprintf(local_bundle, sizeof(local_bundle), "%s", g_cached_bundle);
+    snprintf(local_sandbox, sizeof(local_sandbox), "%s", g_cached_sandbox);
+    local_args = g_cached_args;
+    local_args.bundle_name = local_bundle;
+    local_args.process_name = local_bundle;
+    local_args.sandbox_root = local_sandbox;
+    slot_limit = g_mod_slot_count;
+    pthread_mutex_unlock(&g_loader_slots_lock);
 
-    for (size_t i = 0U; i < g_mod_slot_count && i < SPAWNISK_MAX_LOADED_MODS; i++) {
-        struct spawnisk_mod_slot *slot = &g_mod_slots[i];
-        if (!slot->active)
+    for (size_t i = 0U; i < slot_limit && i < SPAWNISK_MAX_LOADED_MODS; i++) {
+        bool is_active = false;
+        bool want_dlclose = false;
+        uintptr_t entry_addr = 0U;
+        int drc;
+
+        pthread_mutex_lock(&g_loader_slots_lock);
+        pthread_mutex_lock(&g_loader_drain_lock);
+        bool aborted_before = g_loader_closing || (g_loader_generation != my_gen);
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        if (aborted_before) {
+            pthread_mutex_unlock(&g_loader_slots_lock);
+            return -ESHUTDOWN;
+        }
+        if (i < g_mod_slot_count && g_mod_slots[i].active)
+            is_active = true;
+        pthread_mutex_unlock(&g_loader_slots_lock);
+        if (!is_active)
             continue;
-        if (slot->abi && slot->abi->post_app_specialize)
-            slot->abi->post_app_specialize(slot, &g_cached_args);
-        close_slot_fds(slot);
-        if (slot->opt_dlclose)
-            teardown_slot(slot, true);
+
+        drc = loader_dispatch_post_specialize(i, &local_args);
+        if (drc != 0)
+            return drc;
+
+        pthread_mutex_lock(&g_loader_slots_lock);
+        pthread_mutex_lock(&g_loader_drain_lock);
+        bool aborted_after = g_loader_closing || (g_loader_generation != my_gen);
+        pthread_mutex_unlock(&g_loader_drain_lock);
+        if (aborted_after) {
+            pthread_mutex_unlock(&g_loader_slots_lock);
+            return -ESHUTDOWN;
+        }
+        if (i >= g_mod_slot_count || !g_mod_slots[i].active) {
+            pthread_mutex_unlock(&g_loader_slots_lock);
+            continue;
+        }
+        close_slot_fds(&g_mod_slots[i]);
+        want_dlclose = g_mod_slots[i].opt_dlclose;
+        entry_addr = g_mod_slots[i].entry_addr;
+        if (want_dlclose)
+            g_mod_slots[i].active = false;
+        pthread_mutex_unlock(&g_loader_slots_lock);
+
+        if (want_dlclose) {
+            bool has_live_refs = false;
+            if (entry_addr != 0U) {
+                if (spawnisk_plt_has_live_refs_in_dso(entry_addr) ||
+                    spawnisk_bridge_has_live_refs_in_dso(entry_addr))
+                    has_live_refs = true;
+            }
+            if (!has_live_refs && spawnisk_bridge_retired_count() > 0U)
+                has_live_refs = true;
+            if (has_live_refs) {
+                /* Refuse to dlclose a module whose code is still referenced by live hooks/trampolines */
+                pthread_mutex_lock(&g_loader_slots_lock);
+                pthread_mutex_lock(&g_loader_drain_lock);
+                bool same_gen = !g_loader_closing && (g_loader_generation == my_gen);
+                pthread_mutex_unlock(&g_loader_drain_lock);
+                if (same_gen && i < g_mod_slot_count)
+                    (void)teardown_slot_locked(&g_mod_slots[i], false);
+                pthread_mutex_unlock(&g_loader_slots_lock);
+                if (post_rc == 0)
+                    post_rc = -EBUSY;
+            } else {
+                int wrc = loader_wait_inflight_drain(timeout_ms);
+                if (wrc == 0)
+                    wrc = spawnisk_bridge_wait_inflight_drain(timeout_ms);
+                if (wrc == 0 && spawnisk_get_inflight_count() == 0U &&
+                    spawnisk_bridge_inflight_count() == 0U) {
+                    void *dlh = NULL;
+                    pthread_mutex_lock(&g_loader_slots_lock);
+                    pthread_mutex_lock(&g_loader_drain_lock);
+                    bool same_gen = !g_loader_closing && (g_loader_generation == my_gen);
+                    pthread_mutex_unlock(&g_loader_drain_lock);
+                    if (same_gen && i < g_mod_slot_count)
+                        dlh = teardown_slot_locked(&g_mod_slots[i], true);
+                    pthread_mutex_unlock(&g_loader_slots_lock);
+                    if (dlh != NULL) {
+                        dlclose(dlh);
+                        __atomic_fetch_add(&g_dlclose_count, 1ULL, __ATOMIC_RELAXED);
+                    }
+                } else {
+                    pthread_mutex_lock(&g_loader_slots_lock);
+                    pthread_mutex_lock(&g_loader_drain_lock);
+                    bool same_gen = !g_loader_closing && (g_loader_generation == my_gen);
+                    pthread_mutex_unlock(&g_loader_drain_lock);
+                    if (same_gen && i < g_mod_slot_count)
+                        (void)teardown_slot_locked(&g_mod_slots[i], false);
+                    pthread_mutex_unlock(&g_loader_slots_lock);
+                    if (post_rc == 0)
+                        post_rc = (wrc != 0) ? wrc : -EBUSY;
+                }
+            }
+        }
     }
-    return 0;
+    return post_rc;
 }
 
 __attribute__((constructor))

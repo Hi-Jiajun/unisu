@@ -29,9 +29,12 @@ struct arkposed_target_entry {
     bool                      used;
     bool                      patch_active;
     arkposed_exception_mode_t exc_mode;
-    char                      abc_module[96];
-    char                      record_name[128];
-    char                      method_name[64];
+    char                      abc_module[ARKPOSED_MAX_ABC_MODULE_LEN];
+    char                      bundle_name[ARKPOSED_MAX_BUNDLE_NAME_LEN];
+    char                      record_name[ARKPOSED_MAX_RECORD_NAME_LEN];
+    char                      class_name[ARKPOSED_MAX_CLASS_NAME_LEN];
+    char                      method_name[ARKPOSED_MAX_METHOD_NAME_LEN];
+    char                      signature[ARKPOSED_MAX_SIGNATURE_LEN];
     arkposed_base_fn_t        base_fn;
     uint32_t                  active_count;
     struct arkposed_hook_slot hooks[ARKPOSED_MAX_INTERCEPTORS];
@@ -81,7 +84,11 @@ int arkposed_runtime_init(void)
 {
     pthread_mutex_lock(&g_ark_lock);
     memset(g_targets, 0, sizeof(g_targets));
-    g_next_handle_id = 1ULL;
+    /* Keep handle IDs monotonically increasing across resets to prevent stale-handle reuse */
+    if (g_next_handle_id == 0ULL)
+        g_next_handle_id = 1ULL;
+    else
+        g_next_handle_id++;
     g_next_seq = 1ULL;
     pthread_mutex_unlock(&g_ark_lock);
     arkposed_dual_track_reset();
@@ -94,17 +101,75 @@ void arkposed_runtime_reset(void)
     (void)arkposed_runtime_init();
 }
 
+static int ark_validate_ident_field(const char *val, size_t cap, bool required, size_t *out_len)
+{
+    size_t len;
+
+    if (!val) {
+        if (required)
+            return -EINVAL;
+        *out_len = 0U;
+        return 0;
+    }
+    len = strnlen(val, cap);
+    if (len >= cap)
+        return -ENAMETOOLONG;
+    if (required && len == 0U)
+        return -EINVAL;
+    *out_len = len;
+    return 0;
+}
+
 __attribute__((visibility("default")))
 int arkposed_register_target(const arkposed_method_desc_t *desc, uint32_t *out_target_id)
 {
-    if (!desc || !desc->record_name || !desc->method_name || !desc->base_fn || !out_target_id)
+    size_t mod_len = 0U, bnd_len = 0U, rec_len = 0U, cls_len = 0U, mth_len = 0U, sig_len = 0U;
+    const char *abc_mod;
+    const char *bundle;
+    const char *record;
+    const char *cls;
+    const char *method;
+    const char *sig;
+    int rc;
+
+    if (!desc || !desc->base_fn || !out_target_id)
         return -EINVAL;
+
+    rc = ark_validate_ident_field(desc->abc_module, ARKPOSED_MAX_ABC_MODULE_LEN, true, &mod_len);
+    if (rc != 0)
+        return rc;
+    rc = ark_validate_ident_field(desc->record_name, ARKPOSED_MAX_RECORD_NAME_LEN, true, &rec_len);
+    if (rc != 0)
+        return rc;
+    rc = ark_validate_ident_field(desc->method_name, ARKPOSED_MAX_METHOD_NAME_LEN, true, &mth_len);
+    if (rc != 0)
+        return rc;
+    rc = ark_validate_ident_field(desc->bundle_name, ARKPOSED_MAX_BUNDLE_NAME_LEN, false, &bnd_len);
+    if (rc != 0)
+        return rc;
+    rc = ark_validate_ident_field(desc->class_name, ARKPOSED_MAX_CLASS_NAME_LEN, false, &cls_len);
+    if (rc != 0)
+        return rc;
+    rc = ark_validate_ident_field(desc->signature, ARKPOSED_MAX_SIGNATURE_LEN, false, &sig_len);
+    if (rc != 0)
+        return rc;
+
+    abc_mod = desc->abc_module;
+    bundle  = desc->bundle_name ? desc->bundle_name : "";
+    record  = desc->record_name;
+    cls     = desc->class_name ? desc->class_name : "";
+    method  = desc->method_name;
+    sig     = desc->signature ? desc->signature : "";
 
     pthread_mutex_lock(&g_ark_lock);
     for (uint32_t i = 0U; i < ARKPOSED_MAX_TARGETS; i++) {
         if (g_targets[i].used &&
-            strcmp(g_targets[i].record_name, desc->record_name) == 0 &&
-            strcmp(g_targets[i].method_name, desc->method_name) == 0) {
+            strcmp(g_targets[i].abc_module, abc_mod) == 0 &&
+            strcmp(g_targets[i].bundle_name, bundle) == 0 &&
+            strcmp(g_targets[i].record_name, record) == 0 &&
+            strcmp(g_targets[i].class_name, cls) == 0 &&
+            strcmp(g_targets[i].method_name, method) == 0 &&
+            strcmp(g_targets[i].signature, sig) == 0) {
             g_targets[i].base_fn = desc->base_fn;
             *out_target_id = i;
             pthread_mutex_unlock(&g_ark_lock);
@@ -116,10 +181,15 @@ int arkposed_register_target(const arkposed_method_desc_t *desc, uint32_t *out_t
         if (!g_targets[i].used) {
             memset(&g_targets[i], 0, sizeof(g_targets[i]));
             g_targets[i].used = true;
-            if (desc->abc_module)
-                snprintf(g_targets[i].abc_module, sizeof(g_targets[i].abc_module), "%s", desc->abc_module);
-            snprintf(g_targets[i].record_name, sizeof(g_targets[i].record_name), "%s", desc->record_name);
-            snprintf(g_targets[i].method_name, sizeof(g_targets[i].method_name), "%s", desc->method_name);
+            memcpy(g_targets[i].abc_module, abc_mod, mod_len + 1U);
+            if (bnd_len > 0U)
+                memcpy(g_targets[i].bundle_name, bundle, bnd_len + 1U);
+            memcpy(g_targets[i].record_name, record, rec_len + 1U);
+            if (cls_len > 0U)
+                memcpy(g_targets[i].class_name, cls, cls_len + 1U);
+            memcpy(g_targets[i].method_name, method, mth_len + 1U);
+            if (sig_len > 0U)
+                memcpy(g_targets[i].signature, sig, sig_len + 1U);
             g_targets[i].base_fn = desc->base_fn;
             *out_target_id = i;
             pthread_mutex_unlock(&g_ark_lock);
