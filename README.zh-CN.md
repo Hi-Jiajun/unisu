@@ -1,13 +1,13 @@
 [English](README.md) | **简体中文**
 
-# OmniSU：面向 OpenHarmony / HarmonyOS NEXT 的原生内核策略门禁与运行时扩展底座
+# OmniSU：面向 OpenHarmony / HarmonyOS NEXT 的原生内核策略门禁与运行时扩展框架
 
-[![CI 状态](https://github.com/Hi-Jiajun/unisu/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/unisu/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/unisu?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/unisu/releases) [![开源许可证: Multi-license](https://img.shields.io/badge/License-Multi--license-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/architecture/security-and-power)
+[![CI 状态](https://github.com/Hi-Jiajun/unisu/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/unisu/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/unisu?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/unisu/releases) [![开源许可证：Multi-license](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Multi--license-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/architecture/security-and-power)
 
-> **官方文档专题**：[安全架构、SELinux 与功耗控制 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/architecture/security-and-power)  
+> **官方文档专题**：[安全架构、SELinux 与功耗控制：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/architecture/security-and-power)  
 > **严格许可证物理隔离**：内核模块（`kmod/`）遵循 `GPL-2.0-only`，用户态组件（`userspace/`、`spawnisk/`、`arkposed/`、`manager-app/`）遵循 `Apache-2.0`，二者严格通过标准 UAPI 与 Socket 通信。
 
-`OmniSU`（公开仓库名保持 `Hi-Jiajun/unisu`，原名 `UniSU`）是一套面向已解锁 ARM64 设备（Linux 6.x GKI 内核 + `aarch64-linux-ohos` musl 用户态）独立开发的原生特权治理与可扩展运行时底座。
+`OmniSU`（公开仓库名保持 `Hi-Jiajun/unisu`，原名 `UniSU`）是一套面向已解锁 ARM64 设备（Linux 6.x GKI 内核 + `aarch64-linux-ohos` musl 用户态）独立开发的原生特权治理与可扩展运行时框架。
 
 ---
 
@@ -16,7 +16,7 @@
 | 目录 | 开源许可证 | 核心职责 |
 | :--- | :--- | :--- |
 | [`kmod/`](kmod/) | `GPL-2.0-only` | 零 GOT Linux 6.x KMI 伴侣内核模块（`omnisu.ko`）、实时 SELinux 域解析桥、纯 C HAP 密码学验签器、RCU 策略表与可选 SRCU 薄钩子补丁。 |
-| [`include/`](include/) | 双许可 / `Linux-syscall-note` | 系统调用 UAPI（`omnisu_uapi.h` 遵循 `GPL-2.0 WITH Linux-syscall-note`）以及 `Apache-2.0 OR GPL-2.0-only` 双许可共享头文件。 |
+| [`include/`](include/) | 双许可 / `Linux-syscall-note` | 系统调用 UAPI（`omnisu_uapi.h` 遵循 `GPL-2.0-only WITH Linux-syscall-note`）以及 `Apache-2.0 OR GPL-2.0-only` 双许可共享头文件。 |
 | [`userspace/`](userspace/) | `Apache-2.0` | `AF_UNIX` `SO_PEERCRED` 并发凭证代理、最小叶子 Systemless 引擎、`stage_libs.erofs` 运行态与 TSan 零竞争 `/dev/__parameters__` seqlock `resetprop`。 |
 | [`spawnisk/`](spawnisk/) | `Apache-2.0` | 原生 OpenHarmony `AddAppSpawnHook` 孵化插件、按包名作用域隔离、APS2 ELF 解码器与 ARM64 `BTI c + PACIBSP` 动态 Inline Hook 引擎。 |
 | [`arkposed/`](arkposed/) 与 [`manager-app/`](manager-app/) | `Apache-2.0` | `ArkPosed` 双轨引擎（ELF PLT/GOT + Panda `.abc` 字节码拼接）、`@omnisu/arkposed-api` 与确定性 Stage API 26 管理器 HAP 打包工具。 |
@@ -37,7 +37,7 @@
 
 ---
 
-## 3. 快速上手（30 秒离线门禁与单测）
+## 3. 快速上手（离线门禁与单测）
 
 ```bash
 make hygiene && make host-test
@@ -46,7 +46,7 @@ python3 -B scripts/verify_selinux_cil.py --cil selinux/omnisu_root.cil --standal
 
 ---
 
-## 4. 上下游协同与关联生态仓库
+## 4. 相关仓库
 
 - **官方文档站点**：[安全与功耗架构专题](https://paeoniaos.github.io/docs/zh/architecture/security-and-power)
 - **PaeoniaOS 核心与芯片内核**：[`PaeoniaOS/core`](https://github.com/PaeoniaOS/core)、[`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)

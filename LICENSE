@@ -7,7 +7,7 @@ This repository maintains a strict kernel/userspace license boundary:
 1. Kernel Module (`Kbuild`, `kmod/`):
    Licensed under GNU General Public License v2.0 only (`GPL-2.0-only`).
    Full text: `LICENSES/GPL-2.0-only.txt`.
-   - Shared syscall UAPI header `include/omnisu_uapi.h` carries `GPL-2.0 WITH Linux-syscall-note`.
+   - Shared syscall UAPI header `include/omnisu_uapi.h` carries `GPL-2.0-only WITH Linux-syscall-note`.
    - Shared portable headers `include/omnisu_core_logic.h`, `include/omnisu_hap_crypto.h`, and
      `include/omnisu_hap_cms.h` are dual-licensed `Apache-2.0 OR GPL-2.0-only` (or `GPL-2.0-only OR Apache-2.0`)
      so userspace Apache-2.0 components and kernel GPL-2.0-only modules share validation & CMS crypto helpers
