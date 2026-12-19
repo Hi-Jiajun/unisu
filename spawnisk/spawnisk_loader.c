@@ -29,9 +29,9 @@
 #include <unistd.h>
 
 #include "spawnisk_internal.h"
-#include "unisu_ctl_client.h"
-#include "unisu_hap_cms.h"
-#include "unisu_uapi.h"
+#include "omnisu_ctl_client.h"
+#include "omnisu_hap_cms.h"
+#include "omnisu_uapi.h"
 
 #define SPAWNISK_MAX_LOADED_MODS     32U
 #define SPAWNISK_MAX_TRACKED_COMP_FD 8U
@@ -75,7 +75,7 @@ static size_t g_mod_slot_count = 0U;
 static int g_last_cleanup_error = 0;
 static uint64_t g_dlclose_count = 0ULL;
 static spawnisk_specialize_args_t g_cached_args;
-static char g_cached_bundle[UNISU_MAX_BUNDLE_NAME];
+static char g_cached_bundle[OMNISU_MAX_BUNDLE_NAME];
 static char g_cached_sandbox[256];
 
 static pthread_mutex_t g_loader_drain_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -468,7 +468,7 @@ static DIR *opendir_cloexec(const char *path)
 static int api_connect_companion(void *mod_handle)
 {
     struct spawnisk_mod_slot *slot = (struct spawnisk_mod_slot *)mod_handle;
-    const char *sock_path = getenv("UNISU_SOCK_PATH");
+    const char *sock_path = getenv("OMNISU_SOCK_PATH");
     struct sockaddr_un addr;
     struct stat sst;
     int sfd;
@@ -481,7 +481,7 @@ static int api_connect_companion(void *mod_handle)
     if (!can_connect)
         return -1;
     if (!sock_path || sock_path[0] == '\0')
-        sock_path = "/dev/unix/socket/unisu_sock";
+        sock_path = "/dev/unix/socket/omnisu_sock";
 
     sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd < 0)
@@ -602,28 +602,28 @@ static bool in_isolated_mnt_ns(void)
     return strcmp(self_ns, init_ns) != 0;
 }
 
-static void detach_all_unisu_mounts(void)
+static void detach_all_omnisu_mounts(void)
 {
-    const char *ctl_path = getenv("UNISU_CTL_PATH");
-    struct unisu_mount_entry_req req;
+    const char *ctl_path = getenv("OMNISU_CTL_PATH");
+    struct omnisu_mount_entry_req req;
     int fd;
 
     /* Never detach global system mounts if caller is still in init mount namespace */
     if (!in_isolated_mnt_ns())
         return;
 
-    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_SPAWN_DAEMON);
+    fd = omnisu_open_ctl_fd(ctl_path, OMNISU_ROLE_SPAWN_DAEMON);
     if (fd < 0)
         return;
 
     memset(&req, 0, sizeof(req));
     req.index = 0U;
-    if (ioctl(fd, UNISU_IOC_GET_MOUNT_AT, &req) == 0 && req.total_count > 0U) {
+    if (ioctl(fd, OMNISU_IOC_GET_MOUNT_AT, &req) == 0 && req.total_count > 0U) {
         for (uint32_t rev = req.total_count; rev > 0U; rev--) {
-            struct unisu_mount_entry_req item;
+            struct omnisu_mount_entry_req item;
             memset(&item, 0, sizeof(item));
             item.index = rev - 1U;
-            if (ioctl(fd, UNISU_IOC_GET_MOUNT_AT, &item) == 0 && item.target_path[0] == '/')
+            if (ioctl(fd, OMNISU_IOC_GET_MOUNT_AT, &item) == 0 && item.target_path[0] == '/')
                 (void)umount2(item.target_path, MNT_DETACH);
         }
     }
@@ -737,15 +737,15 @@ static int resolve_target_cert_sha256(char out_hex[65])
 
     /* Always fail closed if SPAWNISK_TARGET_CERT_SHA256 is set with malformed hex */
     if (cert_env && cert_env[0] != '\0') {
-        if (unisu_hap_parse_hex_sha256(cert_env, env_raw) != 0)
+        if (omnisu_hap_parse_hex_sha256(cert_env, env_raw) != 0)
             return -EACCES;
         has_env_cert = true;
     }
 
     if (hap_path && hap_path[0] != '\0') {
         struct stat st;
-        struct unisu_cms_verify_result res;
-        struct unisu_cms_verify_opts vopts;
+        struct omnisu_cms_verify_result res;
+        struct omnisu_cms_verify_opts vopts;
         uint8_t *anchor = NULL;
         size_t anchor_len = 0U;
         const char *effective_ca = (ca_path && ca_path[0] != '\0') ? ca_path : NULL;
@@ -756,8 +756,8 @@ static int resolve_target_cert_sha256(char out_hex[65])
         if (hap_path[0] != '/' || strstr(hap_path, "..") != NULL)
             return -EACCES;
         if (!effective_ca && require_root_ca) {
-            const char *def_ca = getenv("UNISU_DEFAULT_ROOT_CA_DER");
-            effective_ca = (def_ca && def_ca[0] != '\0') ? def_ca : UNISU_DEFAULT_ROOT_CA_DER;
+            const char *def_ca = getenv("OMNISU_DEFAULT_ROOT_CA_DER");
+            effective_ca = (def_ca && def_ca[0] != '\0') ? def_ca : OMNISU_DEFAULT_ROOT_CA_DER;
         }
         if (effective_ca) {
             struct stat ast;
@@ -769,7 +769,7 @@ static int resolve_target_cert_sha256(char out_hex[65])
             if (afd < 0)
                 return -EACCES;
             if (fstat(afd, &ast) != 0 || !S_ISREG(ast.st_mode) || ast.st_size <= 0 ||
-                (size_t)ast.st_size > UNISU_CMS_MAX_DER_LEN) {
+                (size_t)ast.st_size > OMNISU_CMS_MAX_DER_LEN) {
                 close(afd);
                 return -EACCES;
             }
@@ -824,17 +824,17 @@ static int resolve_target_cert_sha256(char out_hex[65])
         vopts.trust_anchor_len = anchor_len;
         vopts.now_epoch = (__s64)now_epoch;
         if (require_root_ca)
-            vopts.flags |= UNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
-        rc = unisu_hap_parse_and_verify_opts((const uint8_t *)mapped, (size_t)st.st_size,
+            vopts.flags |= OMNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
+        rc = omnisu_hap_parse_and_verify_opts((const uint8_t *)mapped, (size_t)st.st_size,
                                              &vopts, &res);
         (void)munmap(mapped, (size_t)st.st_size);
         free(anchor);
         if (rc != 0 || !res.sig_verified || !res.chain_verified || !res.merkle_verified ||
             (require_root_ca && !res.anchor_verified))
             return -EACCES; /* Fail-closed: tampered, expired, or unanchored HAP refuses injection */
-        if (has_env_cert && !unisu_hap_ct_memeq(res.leaf_cert_sha256, env_raw, 32U))
+        if (has_env_cert && !omnisu_hap_ct_memeq(res.leaf_cert_sha256, env_raw, 32U))
             return -EACCES; /* Fail-closed: HAP cert disagrees with explicit cert pin */
-        unisu_hap_format_hex_sha256(res.leaf_cert_sha256, out_hex);
+        omnisu_hap_format_hex_sha256(res.leaf_cert_sha256, out_hex);
         return 0;
     }
 
@@ -843,21 +843,21 @@ static int resolve_target_cert_sha256(char out_hex[65])
         return -EACCES;
 
     if (has_env_cert)
-        unisu_hap_format_hex_sha256(env_raw, out_hex);
+        omnisu_hap_format_hex_sha256(env_raw, out_hex);
     return 0;
 }
 
 static bool is_safe_mode_enabled(void)
 {
-    const char *ctl_path = getenv("UNISU_CTL_PATH");
-    struct unisu_info_resp info;
+    const char *ctl_path = getenv("OMNISU_CTL_PATH");
+    struct omnisu_info_resp info;
     int fd;
 
-    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_SPAWN_DAEMON);
+    fd = omnisu_open_ctl_fd(ctl_path, OMNISU_ROLE_SPAWN_DAEMON);
     if (fd < 0)
         return false;
     memset(&info, 0, sizeof(info));
-    if (ioctl(fd, UNISU_IOC_GET_INFO, &info) != 0) {
+    if (ioctl(fd, OMNISU_IOC_GET_INFO, &info) != 0) {
         close(fd);
         return false;
     }
@@ -1051,9 +1051,9 @@ static bool stage_dir_is_safe(const char *d)
 __attribute__((visibility("default")))
 int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
 {
-    const char *mods_root = getenv("UNISU_MODULES_DIR");
-    const char *stage_env = getenv("UNISU_STAGE_LIBS_DIR");
-    const char *stage_dir = stage_dir_is_safe(stage_env) ? stage_env : UNISU_STAGE_LIBS_MNT;
+    const char *mods_root = getenv("OMNISU_MODULES_DIR");
+    const char *stage_env = getenv("OMNISU_STAGE_LIBS_DIR");
+    const char *stage_dir = stage_dir_is_safe(stage_env) ? stage_env : OMNISU_STAGE_LIBS_MNT;
     DIR *dp;
     struct dirent *de;
     bool any_matched = false;
@@ -1061,7 +1061,7 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
     bool rollback_requested = false;
 
     char target_cert_hex[65];
-    char local_bundle[UNISU_MAX_BUNDLE_NAME];
+    char local_bundle[OMNISU_MAX_BUNDLE_NAME];
     char local_sandbox[256];
     spawnisk_specialize_args_t local_args;
     uint32_t target_uid = 0U;
@@ -1085,24 +1085,24 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
 
     /* Fail-closed AppSpawn sandbox boundary: reject malformed or path-traversal bundle names */
     if (!spawnisk_bundle_name_valid(local_bundle)) {
-        detach_all_unisu_mounts();
+        detach_all_omnisu_mounts();
         return -EINVAL;
     }
 
     if (is_safe_mode_enabled()) {
-        detach_all_unisu_mounts();
+        detach_all_omnisu_mounts();
         return 0;
     }
 
     if (resolve_target_cert_sha256(target_cert_hex) != 0) {
-        detach_all_unisu_mounts();
+        detach_all_omnisu_mounts();
         return -EACCES;
     }
 
     if (!mods_root || mods_root[0] == '\0')
-        mods_root = UNISU_DEFAULT_MODULES_DIR;
+        mods_root = OMNISU_DEFAULT_MODULES_DIR;
     if (mods_root[0] != '/' || strstr(mods_root, "..") != NULL) {
-        detach_all_unisu_mounts();
+        detach_all_omnisu_mounts();
         return -EINVAL;
     }
 
@@ -1303,12 +1303,12 @@ int spawnisk_on_stage31_pre(void *mgr, void *spawning_ctx)
     if (rollback_requested) {
         /* Point 3 (Error Rollback): guarantee 0 leaked FDs/handles on abort */
         spawnisk_rollback_all();
-        detach_all_unisu_mounts();
+        detach_all_omnisu_mounts();
         return -ECANCELED;
     }
 
     if (!any_matched || force_unmount)
-        detach_all_unisu_mounts();
+        detach_all_omnisu_mounts();
 
     return 0;
 }
@@ -1331,7 +1331,7 @@ int spawnisk_on_stage33_post(void *mgr, void *spawning_ctx)
     uint32_t timeout_ms;
     uint64_t my_gen;
     size_t slot_limit;
-    char local_bundle[UNISU_MAX_BUNDLE_NAME];
+    char local_bundle[OMNISU_MAX_BUNDLE_NAME];
     char local_sandbox[256];
     spawnisk_specialize_args_t local_args;
 

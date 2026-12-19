@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * Index.ets - Four-Tab HarmonyOS NEXT Stage UI (ArkUI ViewPU) for UniSU,
+ * Index.ets - Four-Tab HarmonyOS NEXT Stage UI (ArkUI ViewPU) for OmniSU,
  * Spawnisk & ArkPosed:
- *   Tab 0: Overview & 4-Mode HDC Direct Root Gate (ATL3 biometric protected)
- *   Tab 1: 4D App Profiles (SU / Umount / Caps)
- *   Tab 2: Systemless Modules
- *   Tab 3: ArkPosed Per-App Scope Isolation (API 101)
+ *   Tab 0: 总览与 4 档 HDC 直通 Root 控制（ATL3 生物识别保护）
+ *   Tab 1: 应用权限配置（SU / 隔离 / Caps）
+ *   Tab 2: 无痕模块管理
+ *   Tab 3: ArkPosed 应用作用域隔离（API 101）
  *
- * Pure es2abc-compilable ArkUI ViewPU with OLED dark theme default and
- * four-edge cutout / navigation-bar safe-area adaptation.
+ * Pure es2abc-compilable ArkUI ViewPU using real If/ForEach incremental updates,
+ * zero hardcoded mock lists, OLED dark immersion, and ellipsis-safe layout.
  */
-import mgrNapi from "@app:com.uniohos.unisu/entry/unisu_mgr_napi";
+import mgrNapi from "@app:org.omnisu.manager/entry/omnisu_mgr_napi";
 import { BiometricGate, AuthCancelToken, DEFAULT_AUTH_TIMEOUT_MS } from "../security/BiometricGate";
 import type { AuthStatus } from "../security/BiometricGate";
 import {
@@ -36,9 +36,12 @@ declare const Row: any;
 declare const Scroll: any;
 declare const Text: any;
 declare const Button: any;
+declare const If: any;
+declare const ForEach: any;
+declare const SafeAreaType: any;
+declare const SafeAreaEdge: any;
 declare const HorizontalAlign: any;
 declare const VerticalAlign: any;
-declare const FlexAlign: any;
 declare const FontWeight: any;
 declare const Visibility: any;
 declare const ButtonType: any;
@@ -71,6 +74,8 @@ export interface StatusSnapshot {
   hdc_remaining_ms: number;
   safe_mode: number;
   audit_count: number;
+  profiles?: AppProfileItem[];
+  modules?: ModuleItem[];
 }
 
 interface PersistedScopeReadResult {
@@ -100,6 +105,10 @@ export interface ScopeEntry {
   enabled: boolean;
 }
 
+const OMNISU_KMOD_PATH: string = "/vendor_dlkm/lib/modules/omnisu.ko";
+const ARKPOSED_SCOPE_MODULE_ID: string = "arkposed_core";
+const ARKPOSED_SCOPE_CONF_PATH: string = "/data/omnisu/modules/arkposed_core/spawnisk/scope.conf";
+
 const HARD_EXCLUDED_SERVICES: string[] = [
   "init",
   "samgr",
@@ -108,22 +117,22 @@ const HARD_EXCLUDED_SERVICES: string[] = [
 ];
 
 const HDC_MODE_ITEMS: Array<{ mode: number; ttlSec: number; label: string; shortLabel: string }> = [
-  { mode: 0, ttlSec: 0, label: "OFF", shortLabel: "OFF" },
-  { mode: 1, ttlSec: 900, label: "TTL 900s", shortLabel: "TTL 15m" },
-  { mode: 2, ttlSec: 0, label: "BOOT", shortLabel: "BOOT" },
-  { mode: 3, ttlSec: 0, label: "PERMANENT", shortLabel: "PERM" }
+  { mode: 0, ttlSec: 0, label: "关闭", shortLabel: "关闭" },
+  { mode: 1, ttlSec: 900, label: "限时 900 秒", shortLabel: "限时15分" },
+  { mode: 2, ttlSec: 0, label: "本次启动", shortLabel: "本次" },
+  { mode: 3, ttlSec: 0, label: "永久", shortLabel: "永久" }
 ];
 
 const TAB_SPECS: Array<{ idx: number; tag: string; title: string }> = [
-  { idx: 0, tag: "OV", title: "Overview" },
-  { idx: 1, tag: "PR", title: "Profiles" },
-  { idx: 2, tag: "MD", title: "Modules" },
-  { idx: 3, tag: "AP", title: "ArkPosed" }
+  { idx: 0, tag: "01", title: "总览" },
+  { idx: 1, tag: "02", title: "授权" },
+  { idx: 2, tag: "03", title: "模块" },
+  { idx: 3, tag: "04", title: "ArkPosed" }
 ];
 
 function defaultSnapshot(): StatusSnapshot {
   return {
-    abi_version: 2,
+    abi_version: 0,
     kmod_flags: 0,
     active_profiles: 0,
     active_mounts: 0,
@@ -132,6 +141,32 @@ function defaultSnapshot(): StatusSnapshot {
     safe_mode: 0,
     audit_count: 0
   };
+}
+
+function hdcModeLabel(mode: string): string {
+  if (mode === "off") return "关闭";
+  if (mode === "ttl") return "限时";
+  if (mode === "boot") return "本次启动";
+  if (mode === "permanent") return "永久";
+  return "未知";
+}
+
+function errorStageLabel(stage: string): string {
+  if (stage === "open_ctl") return "打开控制节点失败（open_ctl）";
+  if (stage === "get_info") return "读取状态失败（get_info）";
+  if (stage === "get_mount_at") return "读取挂载失败（get_mount_at）";
+  if (stage === "bridge_unavailable") return "控制桥不可用（bridge_unavailable）";
+  if (stage === "empty_response") return "响应为空（empty_response）";
+  if (stage === "incomplete_snapshot") return "快照不完整（incomplete_snapshot）";
+  if (stage === "parse_error") return "响应解析失败（parse_error）";
+  if (stage === "load_scope") return "读取作用域文件失败（load_scope）";
+  if (stage === "not_loaded") return "尚未加载（not_loaded）";
+  if (stage === "query_failed") return "状态查询失败（query_failed）";
+  return stage.length > 0 ? stage : "未知阶段";
+}
+
+function profileStableKey(item: AppProfileItem): string {
+  return item.bundleName + ":" + String(item.uid);
 }
 
 function isHardExcludedTarget(name: string): boolean {
@@ -180,6 +215,49 @@ function isFiniteNum(v: any): boolean {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+function parseProfilesPayload(rawList: any): AppProfileItem[] | null {
+  if (!Array.isArray(rawList)) return null;
+  const out: AppProfileItem[] = [];
+  for (let i = 0; i < rawList.length; ++i) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object") continue;
+    const uidVal = Number(item.uid);
+    const bn = typeof item.bundleName === "string" ? item.bundleName.trim() : "";
+    if (!Number.isFinite(uidVal) || uidVal < 0 || bn.length === 0) continue;
+    const caps = (typeof item.capsHex === "string" && item.capsHex.trim().length > 0)
+      ? item.capsHex.trim()
+      : "0x0";
+    out.push({
+      uid: Math.floor(uidVal),
+      bundleName: bn,
+      allowSu: Boolean(item.allowSu),
+      unmountModules: Boolean(item.unmountModules),
+      capsHex: caps
+    });
+  }
+  return out;
+}
+
+function parseModulesPayload(rawList: any): ModuleItem[] | null {
+  if (!Array.isArray(rawList)) return null;
+  const out: ModuleItem[] = [];
+  for (let i = 0; i < rawList.length; ++i) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (id.length === 0) continue;
+    const kind = (typeof item.kind === "string" && item.kind.trim().length > 0)
+      ? item.kind.trim()
+      : "无痕模块";
+    out.push({
+      id: id,
+      kind: kind,
+      enabled: Boolean(item.enabled)
+    });
+  }
+  return out;
+}
+
 export class Index extends ViewPU {
   private obsList: any[];
   private safeAreaCb: ((topVp: number, botVp: number, leftVp: number, rightVp: number) => void) | undefined = undefined;
@@ -217,17 +295,18 @@ export class Index extends ViewPU {
   private __auditCount: any;
   private __authBusy: any;
 
+  /* Immutable observable arrays for safe ViewPU ForEach incremental updates (no stale index obs[]). */
   private profilesData: AppProfileItem[];
-  private __profileSuObs: any[];
-  private __profileUmountObs: any[];
+  private __profilesList: any;
 
   private modulesData: ModuleItem[];
-  private __moduleEnabledObs: any[];
+  private __modulesList: any;
 
   private scopeData: ScopeEntry[];
-  private __scopeEnabledObs: any[];
+  private __scopeList: any;
   private __extraScopeCount: any;
   private __scopeLoadState: any;
+  private __scopeLoadErrorCode: any;
   private __scopeLoadErrorText: any;
   private userEditedScopeEntries: Record<string, ScopeEditIntent>;
   private scopeLoadState: ScopeLoadState;
@@ -255,7 +334,7 @@ export class Index extends ViewPU {
     this.__darkMode = this.mkObs(getDarkMode(), "darkMode");
 
     this.__currentTab = this.mkObs(0, "currentTab");
-    this.__statusText = this.mkObs("Ready", "statusText");
+    this.__statusText = this.mkObs("就绪", "statusText");
     this.__queryErrorText = this.mkObs("", "queryErrorText");
     this.__statusState = this.mkObs("error", "statusState");
     this.__statusErrorCode = this.mkObs(0, "statusErrorCode");
@@ -283,36 +362,18 @@ export class Index extends ViewPU {
     this.__auditCount = this.mkObs(snap.audit_count, "auditCount");
     this.__authBusy = this.mkObs(false, "authBusy");
 
-    this.profilesData = [
-      { uid: 2000, bundleName: "com.ohos.shell", allowSu: true, unmountModules: false, capsHex: "0x1ffffffffff" },
-      { uid: 20020100, bundleName: "com.example.cleanapp", allowSu: false, unmountModules: true, capsHex: "0x0" }
-    ];
-    this.__profileSuObs = [];
-    this.__profileUmountObs = [];
-    for (let i = 0; i < this.profilesData.length; ++i) {
-      this.__profileSuObs.push(this.mkObs(this.profilesData[i].allowSu, "profSu" + String(i)));
-      this.__profileUmountObs.push(this.mkObs(this.profilesData[i].unmountModules, "profUm" + String(i)));
-    }
+    /* Zero hardcoded mock entries: lists remain empty until real backend data arrives. */
+    this.profilesData = [];
+    this.__profilesList = this.mkObs([], "profilesList");
 
-    this.modulesData = [
-      { id: "unisu_font_pack", kind: "Systemless Leaf", enabled: true },
-      { id: "arkposed_core", kind: "Spawnisk + ArkPosed", enabled: true }
-    ];
-    this.__moduleEnabledObs = [];
-    for (let j = 0; j < this.modulesData.length; ++j) {
-      this.__moduleEnabledObs.push(this.mkObs(this.modulesData[j].enabled, "modEn" + String(j)));
-    }
+    this.modulesData = [];
+    this.__modulesList = this.mkObs([], "modulesList");
 
-    this.scopeData = [
-      { bundleName: "com.uniohos.demo.target", enabled: true },
-      { bundleName: "com.example.cleanapp", enabled: false }
-    ];
-    this.__scopeEnabledObs = [];
-    for (let k = 0; k < this.scopeData.length; ++k) {
-      this.__scopeEnabledObs.push(this.mkObs(this.scopeData[k].enabled, "scopeEn" + String(k)));
-    }
+    this.scopeData = [];
+    this.__scopeList = this.mkObs([], "scopeList");
     this.__extraScopeCount = this.mkObs(0, "extraScopeCount");
     this.__scopeLoadState = this.mkObs("load_failed", "scopeLoadState");
+    this.__scopeLoadErrorCode = this.mkObs(0, "scopeLoadErrorCode");
     this.__scopeLoadErrorText = this.mkObs("", "scopeLoadErrorText");
     this.userEditedScopeEntries = {};
     this.scopeLoadState = "load_failed";
@@ -344,6 +405,81 @@ export class Index extends ViewPU {
     const p = new ObservedPropertySimplePU(initVal, this, name);
     this.obsList.push(p);
     return p;
+  }
+
+  private replaceProfiles(items: AppProfileItem[]): void {
+    const next: AppProfileItem[] = [];
+    for (let i = 0; i < items.length; ++i) {
+      next.push({
+        uid: items[i].uid,
+        bundleName: items[i].bundleName,
+        allowSu: Boolean(items[i].allowSu),
+        unmountModules: Boolean(items[i].unmountModules),
+        capsHex: items[i].capsHex
+      });
+    }
+    this.profilesData = next;
+    this.__profilesList.set(next);
+  }
+
+  private replaceModules(items: ModuleItem[]): void {
+    const next: ModuleItem[] = [];
+    for (let j = 0; j < items.length; ++j) {
+      next.push({
+        id: items[j].id,
+        kind: items[j].kind,
+        enabled: Boolean(items[j].enabled)
+      });
+    }
+    this.modulesData = next;
+    this.__modulesList.set(next);
+  }
+
+  private replaceScope(items: ScopeEntry[]): void {
+    const next: ScopeEntry[] = [];
+    for (let k = 0; k < items.length; ++k) {
+      next.push({
+        bundleName: items[k].bundleName,
+        enabled: Boolean(items[k].enabled)
+      });
+    }
+    this.scopeData = next;
+    this.__scopeList.set(next);
+  }
+
+  private findProfileByKey(key: string): AppProfileItem | null {
+    const list = this.__profilesList.get() as AppProfileItem[];
+    for (let i = 0; i < list.length; ++i) {
+      if (profileStableKey(list[i]) === key) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  private findModuleById(id: string): ModuleItem | null {
+    const list = this.__modulesList.get() as ModuleItem[];
+    for (let i = 0; i < list.length; ++i) {
+      if (list[i].id === id) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  private findScopeByBundle(bundleName: string): ScopeEntry | null {
+    const list = this.__scopeList.get() as ScopeEntry[];
+    for (let i = 0; i < list.length; ++i) {
+      if (list[i].bundleName === bundleName) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  private bridgeDisplayText(): string {
+    const bVerStr = String(this.__bridgeVer.get());
+    return bVerStr === "unavailable" ? "离线" : ("v" + bVerStr);
   }
 
   private pal(): ThemePalette {
@@ -397,7 +533,7 @@ export class Index extends ViewPU {
     const scopeOk = this.loadArkPosedScope();
     if (!scopeOk && this.scopeLoadState === "load_failed") {
       this.__scopeLoadErrorText.set(
-        "ArkPosed scope load failed (err " + String(this.scopeLoadErrorCode) + "); reload before saving"
+        "ArkPosed 作用域加载失败（错误 " + String(this.scopeLoadErrorCode) + "），请先重新加载"
       );
     }
   }
@@ -424,16 +560,27 @@ export class Index extends ViewPU {
   private markStatusQueryFailed(errCode: number, errDetail: string, msg?: string): void {
     if (this.pageDeleted) return;
     const nextState: StatusQueryState = this.hasValidSnapshot ? "stale" : "error";
+    if (nextState === "error") {
+      this.replaceProfiles([]);
+      this.replaceModules([]);
+    }
     this.__statusState.set(nextState);
     this.__statusErrorCode.set(errCode);
     this.__statusErrorDetail.set(errDetail);
     if (msg && msg.length > 0) {
       this.__queryErrorText.set(msg);
     } else if (nextState === "stale") {
-      this.__queryErrorText.set("Status query failed (" + errDetail + ", err " + String(errCode) + "); showing stale snapshot");
+      this.__queryErrorText.set(
+        "状态查询失败（" + errorStageLabel(errDetail) + "，错误 " + String(errCode) + "），当前显示缓存快照"
+      );
     } else {
-      this.__queryErrorText.set("Kernel policy node offline or unauthorized");
+      this.__queryErrorText.set("内核策略节点离线或未授权");
     }
+  }
+
+  public refreshAll(): void {
+    this.refreshStatus();
+    this.loadArkPosedScope();
   }
 
   public refreshStatus(_preserveStatusOnError: boolean = false): void {
@@ -444,7 +591,7 @@ export class Index extends ViewPU {
         this.markStatusQueryFailed(
           -38,
           "bridge_unavailable",
-          this.hasValidSnapshot ? "Native bridge unavailable (showing stale snapshot)" : "Native bridge unavailable"
+          this.hasValidSnapshot ? "原生控制桥不可用（当前显示缓存快照）" : "原生控制桥不可用"
         );
         return;
       }
@@ -485,6 +632,10 @@ export class Index extends ViewPU {
             this.__hdcRemainingMs.set(Number(parsed.hdc_remaining_ms));
             this.__safeMode.set(Number(parsed.safe_mode));
             this.__auditCount.set(Number(parsed.audit_count));
+            const nextProfs = parsed.profiles !== undefined ? parseProfilesPayload(parsed.profiles) : null;
+            this.replaceProfiles(nextProfs !== null ? nextProfs : []);
+            const nextMods = parsed.modules !== undefined ? parseModulesPayload(parsed.modules) : null;
+            this.replaceModules(nextMods !== null ? nextMods : []);
             this.hasValidSnapshot = true;
             this.__mountsAvailable.set(true);
             this.__statusState.set("ok");
@@ -516,7 +667,7 @@ export class Index extends ViewPU {
       let passed = false;
       try {
         passed = await BiometricGate.authenticateForPrivilegedAction(
-          "Confirm HDC Direct Root (" + label + ")",
+          "确认开启 HDC 直通 Root（" + label + "）",
           {
             timeoutMs: this.authTimeoutMs,
             cancelToken: token,
@@ -539,7 +690,7 @@ export class Index extends ViewPU {
       this.__authBusy.set(false);
       if (!passed) {
         this.__statusText.set(
-          authStatus === "timeout" ? "Biometric ATL3 check timed out" : "Biometric ATL3 check canceled"
+          authStatus === "timeout" ? "生物识别 ATL3 验证超时" : "生物识别 ATL3 验证已取消"
         );
         return;
       }
@@ -547,40 +698,80 @@ export class Index extends ViewPU {
     if (!this.pageAlive || this.pageDeleted) return;
     try {
       const rc = mgrNapi.setHdcMode(mode, ttlSec, 0);
-      this.__statusText.set(rc === 0 ? ("HDC mode updated: " + label) : ("HDC mode failed: " + String(rc)));
+      this.__statusText.set(
+        rc === 0 ? ("HDC 模式已更新: " + label) : ("HDC 模式切换失败: " + String(rc))
+      );
     } catch (_eSet) {
-      this.__statusText.set("HDC mode IPC failed");
+      this.__statusText.set("HDC 模式 IPC 调用失败");
     }
     this.refreshStatus(true);
   }
 
-  public toggleProfileSu(idx: number): void {
+  public toggleProfileSuByKey(key: string): void {
     if (!this.pageAlive || this.pageDeleted) return;
     if (this.__authBusy.get() || this.activeAuthToken !== undefined) return;
-    if (idx < 0 || idx >= this.profilesData.length) return;
-    const next = !Boolean(this.__profileSuObs[idx].get());
-    this.profilesData[idx].allowSu = next;
-    this.__profileSuObs[idx].set(next);
+    const next: AppProfileItem[] = [];
+    let changed = false;
+    for (let i = 0; i < this.profilesData.length; ++i) {
+      const src = this.profilesData[i];
+      if (profileStableKey(src) === key) {
+        changed = true;
+        next.push({
+          uid: src.uid,
+          bundleName: src.bundleName,
+          allowSu: !Boolean(src.allowSu),
+          unmountModules: src.unmountModules,
+          capsHex: src.capsHex
+        });
+      } else {
+        next.push(src);
+      }
+    }
+    if (changed) {
+      this.profilesData = next;
+      this.__profilesList.set(next);
+    }
   }
 
-  public toggleProfileUmount(idx: number): void {
+  public toggleProfileUmountByKey(key: string): void {
     if (!this.pageAlive || this.pageDeleted) return;
     if (this.__authBusy.get() || this.activeAuthToken !== undefined) return;
-    if (idx < 0 || idx >= this.profilesData.length) return;
-    const next = !Boolean(this.__profileUmountObs[idx].get());
-    this.profilesData[idx].unmountModules = next;
-    this.__profileUmountObs[idx].set(next);
+    const next: AppProfileItem[] = [];
+    let changed = false;
+    for (let i = 0; i < this.profilesData.length; ++i) {
+      const src = this.profilesData[i];
+      if (profileStableKey(src) === key) {
+        changed = true;
+        next.push({
+          uid: src.uid,
+          bundleName: src.bundleName,
+          allowSu: src.allowSu,
+          unmountModules: !Boolean(src.unmountModules),
+          capsHex: src.capsHex
+        });
+      } else {
+        next.push(src);
+      }
+    }
+    if (changed) {
+      this.profilesData = next;
+      this.__profilesList.set(next);
+    }
   }
 
-  public async applyProfile(idx: number): Promise<void> {
+  public async applyProfileByKey(key: string): Promise<void> {
     if (!this.pageAlive || this.pageDeleted) return;
-    if (idx < 0 || idx >= this.profilesData.length) return;
     if (this.__authBusy.get() || this.activeAuthToken !== undefined) return;
-    const item = this.profilesData[idx];
-    const allowSu = Boolean(this.__profileSuObs[idx].get());
-    const unmountModules = Boolean(this.__profileUmountObs[idx].get());
-    item.allowSu = allowSu;
-    item.unmountModules = unmountModules;
+    let item: AppProfileItem | null = null;
+    for (let i = 0; i < this.profilesData.length; ++i) {
+      if (profileStableKey(this.profilesData[i]) === key) {
+        item = this.profilesData[i];
+        break;
+      }
+    }
+    if (!item) return;
+    const allowSu = Boolean(item.allowSu);
+    const unmountModules = Boolean(item.unmountModules);
 
     if (allowSu) {
       const token = new AuthCancelToken();
@@ -592,7 +783,7 @@ export class Index extends ViewPU {
       let passed = false;
       try {
         passed = await BiometricGate.authenticateForPrivilegedAction(
-          "Authorize SU for " + item.bundleName,
+          "确认授权 SU：" + item.bundleName,
           {
             timeoutMs: this.authTimeoutMs,
             cancelToken: token,
@@ -615,7 +806,7 @@ export class Index extends ViewPU {
       this.__authBusy.set(false);
       if (!passed) {
         this.__statusText.set(
-          authStatus === "timeout" ? "Biometric ATL3 check timed out" : "Biometric ATL3 check canceled"
+          authStatus === "timeout" ? "生物识别 ATL3 验证超时" : "生物识别 ATL3 验证已取消"
         );
         return;
       }
@@ -624,32 +815,63 @@ export class Index extends ViewPU {
     try {
       const rc = mgrNapi.upsertProfile(item.uid, item.bundleName, allowSu, unmountModules, item.capsHex);
       this.__statusText.set(
-        rc === 0 ? ("Updated profile: " + item.bundleName) : ("Profile update error: " + String(rc))
+        rc === 0 ? ("配置已更新: " + item.bundleName) : ("配置更新失败: " + String(rc))
       );
     } catch (_eProf) {
-      this.__statusText.set("Profile IPC failed");
+      this.__statusText.set("配置 IPC 调用失败");
     }
     this.refreshStatus(true);
   }
 
-  public toggleModule(idx: number, nextState: boolean): void {
+  public toggleProfileSu(idx: number): void {
+    if (idx < 0 || idx >= this.profilesData.length) return;
+    this.toggleProfileSuByKey(profileStableKey(this.profilesData[idx]));
+  }
+
+  public toggleProfileUmount(idx: number): void {
+    if (idx < 0 || idx >= this.profilesData.length) return;
+    this.toggleProfileUmountByKey(profileStableKey(this.profilesData[idx]));
+  }
+
+  public async applyProfile(idx: number): Promise<void> {
+    if (idx < 0 || idx >= this.profilesData.length) return;
+    await this.applyProfileByKey(profileStableKey(this.profilesData[idx]));
+  }
+
+  public toggleModuleById(moduleId: string, nextState: boolean): void {
     if (this.pageDeleted) return;
-    if (idx < 0 || idx >= this.modulesData.length) return;
-    const item = this.modulesData[idx];
+    let found = false;
+    for (let i = 0; i < this.modulesData.length; ++i) {
+      if (this.modulesData[i].id === moduleId) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return;
     try {
-      const rc = mgrNapi.setModuleEnabled(item.id, nextState);
+      const rc = mgrNapi.setModuleEnabled(moduleId, nextState);
       if (rc === 0) {
-        item.enabled = nextState;
-        this.__moduleEnabledObs[idx].set(nextState);
+        const next: ModuleItem[] = [];
+        for (let i = 0; i < this.modulesData.length; ++i) {
+          const src = this.modulesData[i];
+          next.push(src.id === moduleId ? { id: src.id, kind: src.kind, enabled: nextState } : src);
+        }
+        this.modulesData = next;
+        this.__modulesList.set(next);
         this.__statusText.set(
-          "Module " + item.id + ": " + (nextState ? "enabled" : "disabled (reboot to apply)")
+          "模块 " + moduleId + ": " + (nextState ? "已启用" : "已禁用（重启后生效）")
         );
       } else {
-        this.__statusText.set("Module toggle failed: " + String(rc));
+        this.__statusText.set("模块切换失败: " + String(rc));
       }
     } catch (_eMod) {
-      this.__statusText.set("Module toggle IPC failed");
+      this.__statusText.set("模块切换 IPC 调用失败");
     }
+  }
+
+  public toggleModule(idx: number, nextState: boolean): void {
+    if (idx < 0 || idx >= this.modulesData.length) return;
+    this.toggleModuleById(this.modulesData[idx].id, nextState);
   }
 
   private readPersistedScopeFromBridge(): PersistedScopeReadResult {
@@ -658,7 +880,7 @@ export class Index extends ViewPU {
         /* Fail-closed: never overwrite persisted scope without loading real existing rules first */
         return { available: false, ok: false, exists: false, lines: [], errorCode: -38 };
       }
-      const raw = String(mgrNapi.getModuleScope("arkposed_core") || "");
+      const raw = String(mgrNapi.getModuleScope(ARKPOSED_SCOPE_MODULE_ID) || "");
       if (raw.length === 0) {
         return { available: true, ok: false, exists: false, lines: [], errorCode: -5 };
       }
@@ -709,15 +931,57 @@ export class Index extends ViewPU {
       this.scopeLoadState = "load_failed";
       this.scopeLoadErrorCode = disk.errorCode;
       this.__scopeLoadState.set("load_failed");
+      this.__scopeLoadErrorCode.set(disk.errorCode);
       this.__scopeLoadErrorText.set(
-        "ArkPosed scope load failed (err " + String(disk.errorCode) + "); reload before saving"
+        "ArkPosed 作用域加载失败（错误 " + String(disk.errorCode) + "），请先重新加载"
       );
+      this.replaceScope([]);
+      this.__extraScopeCount.set(0);
       return false;
     }
     this.scopeLoadErrorCode = 0;
+    this.__scopeLoadErrorCode.set(0);
     this.__scopeLoadErrorText.set("");
     this.persistedScopeLines = disk.lines.slice();
+
+    const enabledOnDisk: Record<string, boolean> = {};
+    const orderedBundles: string[] = [];
+    const seenBundles: Record<string, boolean> = {};
+
+    if (disk.exists) {
+      for (let i = 0; i < disk.lines.length; ++i) {
+        const bn = parseScopeRuleBundle(disk.lines[i]);
+        if (bn !== null && !isHardExcludedTarget(bn)) {
+          enabledOnDisk[bn] = true;
+          if (!seenBundles[bn]) {
+            orderedBundles.push(bn);
+            seenBundles[bn] = true;
+          }
+        }
+      }
+    }
+
+    const editedKeys = Object.keys(this.userEditedScopeEntries);
+    for (let e = 0; e < editedKeys.length; ++e) {
+      const ebn = editedKeys[e];
+      if (!isHardExcludedTarget(ebn) && !seenBundles[ebn]) {
+        orderedBundles.push(ebn);
+        seenBundles[ebn] = true;
+      }
+    }
+
+    const nextScope: ScopeEntry[] = [];
+    for (let j = 0; j < orderedBundles.length; ++j) {
+      const bn = orderedBundles[j];
+      const hasEdit = Object.prototype.hasOwnProperty.call(this.userEditedScopeEntries, bn);
+      const eff = hasEdit
+        ? (this.userEditedScopeEntries[bn] === "enable")
+        : Boolean(enabledOnDisk[bn]);
+      nextScope.push({ bundleName: bn, enabled: eff });
+    }
+    this.replaceScope(nextScope);
     this.__extraScopeCount.set(disk.exists ? this.countExtraPersistedRules(disk.lines) : 0);
+
     if (!disk.exists) {
       this.scopeLoadState = "absent";
       this.__scopeLoadState.set("absent");
@@ -725,47 +989,71 @@ export class Index extends ViewPU {
     }
     this.scopeLoadState = "loaded";
     this.__scopeLoadState.set("loaded");
-    const enabledOnDisk: Record<string, boolean> = {};
-    for (let i = 0; i < disk.lines.length; ++i) {
-      const bn = parseScopeRuleBundle(disk.lines[i]);
-      if (bn !== null && !isHardExcludedTarget(bn)) {
-        enabledOnDisk[bn] = true;
-      }
-    }
-    for (let i = 0; i < this.scopeData.length; ++i) {
-      const bn = this.scopeData[i].bundleName;
-      if (Object.prototype.hasOwnProperty.call(this.userEditedScopeEntries, bn)) {
-        const userEn = this.userEditedScopeEntries[bn] === "enable";
-        this.scopeData[i].enabled = userEn;
-        this.__scopeEnabledObs[i].set(userEn);
-        continue;
-      }
-      const eff = Boolean(enabledOnDisk[bn]);
-      this.scopeData[i].enabled = eff;
-      this.__scopeEnabledObs[i].set(eff);
-    }
     return true;
   }
 
-  public toggleScopeEntry(idx: number): void {
+  public toggleScopeEntryByBundle(bundleName: string): void {
     if (this.pageDeleted) return;
+    if (isHardExcludedTarget(bundleName)) return;
+    const next: ScopeEntry[] = [];
+    let nextEnabled = false;
+    let found = false;
+    for (let i = 0; i < this.scopeData.length; ++i) {
+      const src = this.scopeData[i];
+      if (src.bundleName === bundleName) {
+        found = true;
+        nextEnabled = !Boolean(src.enabled);
+        next.push({ bundleName: src.bundleName, enabled: nextEnabled });
+      } else {
+        next.push(src);
+      }
+    }
+    if (!found) return;
+    this.scopeData = next;
+    this.__scopeList.set(next);
+    this.userEditedScopeEntries[bundleName] = nextEnabled ? "enable" : "disable";
+  }
+
+  public toggleScopeEntry(idx: number): void {
     if (idx < 0 || idx >= this.scopeData.length) return;
-    const next = !Boolean(this.__scopeEnabledObs[idx].get());
-    const bn = this.scopeData[idx].bundleName;
-    this.scopeData[idx].enabled = next;
-    this.__scopeEnabledObs[idx].set(next);
-    this.userEditedScopeEntries[bn] = next ? "enable" : "disable";
+    this.toggleScopeEntryByBundle(this.scopeData[idx].bundleName);
+  }
+
+  public setScopeEntryIntent(bundleName: string, enabled: boolean): boolean {
+    if (this.pageDeleted) return false;
+    const clean = bundleName.trim();
+    if (clean.length === 0 || isHardExcludedTarget(clean)) {
+      return false;
+    }
+    this.userEditedScopeEntries[clean] = enabled ? "enable" : "disable";
+    const next: ScopeEntry[] = [];
+    let updated = false;
+    for (let i = 0; i < this.scopeData.length; ++i) {
+      const src = this.scopeData[i];
+      if (src.bundleName === clean) {
+        next.push({ bundleName: clean, enabled: enabled });
+        updated = true;
+      } else {
+        next.push(src);
+      }
+    }
+    if (!updated) {
+      next.push({ bundleName: clean, enabled: enabled });
+    }
+    this.scopeData = next;
+    this.__scopeList.set(next);
+    return true;
   }
 
   public syncArkPosedScope(): void {
     if (this.pageDeleted) return;
     if (!mgrNapi || typeof mgrNapi.mergeModuleScope !== "function") {
-      this.__statusText.set("ArkPosed scope bridge unavailable");
+      this.__statusText.set("ArkPosed 作用域控制桥不可用");
       return;
     }
 
     if (this.scopeLoadState === "load_failed") {
-      const errMsg = "ArkPosed scope load failed (err " + String(this.scopeLoadErrorCode) + "); reload before saving";
+      const errMsg = "ArkPosed 作用域加载失败（错误 " + String(this.scopeLoadErrorCode) + "），请先重新加载";
       this.__scopeLoadErrorText.set(errMsg);
       this.__statusText.set(errMsg);
       return;
@@ -777,9 +1065,8 @@ export class Index extends ViewPU {
     const seenDisable: Record<string, boolean> = {};
 
     /*
-     * P1-16: Submit strictly user-edited intent deltas in both 'loaded' and 'absent'
-     * states. Never auto-include unedited UI sample defaults (e.g. com.uniohos.demo.target),
-     * so concurrent scope.conf creation by another client cannot be overwritten with defaults.
+     * Submit strictly user-edited intent deltas in both 'loaded' and 'absent' states.
+     * No built-in sample bundles exist, so concurrent scope.conf changes are never clobbered.
      */
     const editedKeys = Object.keys(this.userEditedScopeEntries);
     for (let i = 0; i < editedKeys.length; ++i) {
@@ -798,11 +1085,11 @@ export class Index extends ViewPU {
 
     if (this.scopeLoadState === "absent") {
       if (enableList.length === 0) {
-        this.__statusText.set("Scope requires >=1 non-system bundle (or disable arkposed_core in Modules)");
+        this.__statusText.set("作用域至少需保留 1 个非系统应用（或在模块页禁用）");
         return;
       }
     } else if (enableList.length === 0 && disableList.length === 0) {
-      this.__statusText.set("ArkPosed scope up to date");
+      this.__statusText.set("ArkPosed 作用域已是最新");
       return;
     }
 
@@ -810,16 +1097,16 @@ export class Index extends ViewPU {
     const disablePayload = disableList.length > 0 ? (disableList.join("\n") + "\n") : "";
     try {
       /*
-       * P1-16: Delegate read + differential merge + atomic commit into a single
+       * Delegate read + differential merge + atomic commit into a single
        * flock-serialized native N-API transaction (spawnisk/scope.conf).
        */
-      const rc = mgrNapi.mergeModuleScope("arkposed_core", enablePayload, disablePayload);
+      const rc = mgrNapi.mergeModuleScope(ARKPOSED_SCOPE_MODULE_ID, enablePayload, disablePayload);
       if (rc === 0) {
         this.userEditedScopeEntries = {};
         const reloaded = this.loadArkPosedScope();
         if (!reloaded) {
           this.__statusText.set(
-            "ArkPosed scope saved; reload failed (err " + String(this.scopeLoadErrorCode) + ")"
+            "ArkPosed 作用域已保存，但重新加载失败（错误 " + String(this.scopeLoadErrorCode) + "）"
           );
           return;
         }
@@ -832,12 +1119,12 @@ export class Index extends ViewPU {
         if (syncedPos === 0) {
           syncedPos = enableList.length;
         }
-        this.__statusText.set("ArkPosed scope synced (" + String(syncedPos) + " apps)");
+        this.__statusText.set("ArkPosed 作用域已同步（" + String(syncedPos) + " 项）");
       } else {
-        this.__statusText.set("ArkPosed scope error: " + String(rc));
+        this.__statusText.set("ArkPosed 作用域保存失败: " + String(rc));
       }
     } catch (_eScope) {
-      this.__statusText.set("ArkPosed scope IPC failed");
+      this.__statusText.set("ArkPosed 作用域 IPC 调用失败");
     }
   }
 
@@ -863,10 +1150,10 @@ export class Index extends ViewPU {
     onClick: () => void,
     useWeight: boolean,
     minW: number = 0,
-    padH: number = 4,
+    padH: number = 6,
     fullWidth: boolean = false
   ): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Button.createWithChild({ type: ButtonType.Normal });
       if (fullWidth) {
         Button.width("100%");
@@ -884,7 +1171,7 @@ export class Index extends ViewPU {
       Button.borderRadius(17);
       Button.onClick(() => { onClick(); });
     }, Button);
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Text.create(labelGetter());
       Text.fontSize(11.5);
       Text.fontWeight(FontWeight.Medium);
@@ -897,8 +1184,121 @@ export class Index extends ViewPU {
     Button.pop();
   }
 
+  private renderDiagnosticCard(
+    titleFn: () => string,
+    reasonFn: () => string,
+    pathFn: () => string,
+    detailFn: () => string,
+    retryLabelFn: () => string,
+    onRetry: () => void
+  ): void {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Column.create({ space: 8 });
+      Column.width("100%");
+      Column.padding(14);
+      Column.backgroundColor(this.pal().cardBg);
+      Column.borderRadius(16);
+      Column.border({ width: 1, color: this.pal().danger });
+      Column.alignItems(HorizontalAlign.Start);
+    }, Column);
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create(titleFn());
+      Text.fontSize(14);
+      Text.fontWeight(FontWeight.Bold);
+      Text.fontColor(this.pal().danger);
+      Text.wordBreak(WordBreak.BREAK_WORD);
+    }, Text);
+    Text.pop();
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create(reasonFn());
+      Text.fontSize(12);
+      Text.fontColor(this.pal().textSecondary);
+      Text.wordBreak(WordBreak.BREAK_WORD);
+    }, Text);
+    Text.pop();
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create(pathFn());
+      Text.fontSize(12);
+      Text.fontColor(this.pal().textPrimary);
+      Text.wordBreak(WordBreak.BREAK_WORD);
+    }, Text);
+    Text.pop();
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create(detailFn());
+      Text.fontSize(12);
+      Text.fontColor(this.pal().textMuted);
+      Text.wordBreak(WordBreak.BREAK_WORD);
+    }, Text);
+    Text.pop();
+
+    this.renderPillButton(
+      retryLabelFn,
+      () => this.pal().accentSoft,
+      () => this.pal().accent,
+      () => { onRetry(); },
+      false,
+      88,
+      12,
+      true
+    );
+
+    Column.pop();
+  }
+
+  private renderEmptyStateCard(
+    titleFn: () => string,
+    descFn: () => string,
+    showRetry: boolean
+  ): void {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Column.create({ space: 8 });
+      Column.width("100%");
+      Column.padding(14);
+      Column.backgroundColor(this.pal().cardBg);
+      Column.borderRadius(16);
+      Column.border({ width: 1, color: this.pal().cardBorder });
+      Column.alignItems(HorizontalAlign.Start);
+    }, Column);
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create(titleFn());
+      Text.fontSize(14);
+      Text.fontWeight(FontWeight.Medium);
+      Text.fontColor(this.pal().textPrimary);
+      Text.wordBreak(WordBreak.BREAK_WORD);
+    }, Text);
+    Text.pop();
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create(descFn());
+      Text.fontSize(12);
+      Text.fontColor(this.pal().textSecondary);
+      Text.wordBreak(WordBreak.BREAK_WORD);
+    }, Text);
+    Text.pop();
+
+    if (showRetry) {
+      this.renderPillButton(
+        () => "刷新状态",
+        () => this.pal().surfaceBg,
+        () => this.pal().textPrimary,
+        () => { this.refreshAll(); },
+        false,
+        88,
+        12,
+        true
+      );
+    }
+
+    Column.pop();
+  }
+
   private renderNavTab(idx: number, tag: string, title: string): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Button.createWithChild({ type: ButtonType.Normal });
       Button.layoutWeight(1);
       Button.height(46);
@@ -912,15 +1312,15 @@ export class Index extends ViewPU {
       });
     }, Button);
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 2 });
       Column.width("100%");
       Column.alignItems(HorizontalAlign.Center);
     }, Column);
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Text.create(tag);
-      Text.fontSize(11);
+      Text.fontSize(10.5);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.__currentTab.get() === idx ? this.pal().accent : this.pal().textMuted);
       Text.maxLines(1);
@@ -928,7 +1328,7 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Text.create(title);
       Text.fontSize(11);
       Text.fontWeight(this.__currentTab.get() === idx ? FontWeight.Bold : FontWeight.Normal);
@@ -943,15 +1343,30 @@ export class Index extends ViewPU {
     Button.pop();
   }
 
+  private renderKernelDiagnosticBranch(): void {
+    this.renderDiagnosticCard(
+      () => "内核模块未加载或控制通道不可达",
+      () => "当前无法连接 OmniSU 内核策略节点，已隐藏所有演示占位数据。请确认内核模块已加载后重试。",
+      () => ("模块路径: " + OMNISU_KMOD_PATH),
+      () => (
+        "桥接状态: " + this.bridgeDisplayText() +
+        "（错误 " + String(this.__statusErrorCode.get()) +
+        "，" + errorStageLabel(String(this.__statusErrorDetail.get())) + "）"
+      ),
+      () => "重新检测",
+      () => { this.refreshAll(); }
+    );
+  }
+
   private renderOverviewTab(): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 12 });
       Column.width("100%");
       Column.visibility(this.__currentTab.get() === 0 ? Visibility.Visible : Visibility.None);
     }, Column);
 
     /* Kernel Governance Telemetry Card */
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 8 });
       Column.width("100%");
       Column.padding(14);
@@ -961,24 +1376,24 @@ export class Index extends ViewPU {
       Column.alignItems(HorizontalAlign.Start);
     }, Column);
 
-    this.observeComponentCreation2(() => {
-      Text.create("UniSU Native Kernel Governance");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("OmniSU 原生内核治理");
       Text.fontSize(17);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.pal().textPrimary);
-      Text.maxFontScale(1.3);
+      Text.maxFontScale(1.25);
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const st = String(this.__statusState.get());
       const errCode = Number(this.__statusErrorCode.get());
-      const errDetail = String(this.__statusErrorDetail.get());
+      const errDetail = errorStageLabel(String(this.__statusErrorDetail.get()));
       const stateLabel = st === "ok"
-        ? "Telemetry: LIVE"
+        ? "状态: 已连接"
         : (st === "stale"
-          ? ("Telemetry: STALE CACHE (err " + String(errCode) + ", " + errDetail + ")")
-          : ("Telemetry: UNAVAILABLE (err " + String(errCode) + ", " + errDetail + ")"));
+          ? ("状态: 缓存数据（错误 " + String(errCode) + "，" + errDetail + "）")
+          : ("状态: 不可用（错误 " + String(errCode) + "，" + errDetail + "）"));
       Text.create(stateLabel);
       Text.fontSize(12);
       Text.fontWeight(FontWeight.Medium);
@@ -989,15 +1404,14 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const st = String(this.__statusState.get());
-      const bVerStr = String(this.__bridgeVer.get());
-      const bDisp = bVerStr === "unavailable" ? "offline" : ("v" + bVerStr);
+      const bDisp = this.bridgeDisplayText();
       const line = st === "error"
-        ? ("ABI N/A | Flags: N/A | Bridge: " + bDisp + " [UNAVAILABLE]")
+        ? ("ABI: 不可用 | 标志: 不可用 | 桥接: " + bDisp + " [不可用]")
         : ("ABI v" + String(this.__abiVersion.get()) +
-           " | Flags: 0x" + Number(this.__kmodFlags.get()).toString(16) +
-           " | Bridge: " + bDisp + (st === "stale" ? " [STALE]" : ""));
+           " | 标志: 0x" + Number(this.__kmodFlags.get()).toString(16) +
+           " | 桥接: " + bDisp + (st === "stale" ? " [缓存]" : ""));
       Text.create(line);
       Text.fontSize(12);
       Text.fontColor(this.pal().textSecondary);
@@ -1005,16 +1419,16 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const st = String(this.__statusState.get());
       const mAvail = Boolean(this.__mountsAvailable.get());
       const metricsLine = st === "error"
-        ? "Profiles: N/A | Mounts: N/A | SafeMode: N/A | Audits: N/A"
-        : ("Profiles: " + String(this.__activeProfiles.get()) +
-           " | Mounts: " + (mAvail ? String(this.__activeMounts.get()) : "N/A") +
-           " | SafeMode: " + String(this.__safeMode.get()) +
-           " | Audits: " + String(this.__auditCount.get()) +
-           (st === "stale" ? " [STALE]" : ""));
+        ? "配置: 不可用 | 挂载: 不可用 | 安全模式: 不可用 | 审计: 不可用"
+        : ("配置: " + String(this.__activeProfiles.get()) +
+           " | 挂载: " + (mAvail ? String(this.__activeMounts.get()) : "不可用") +
+           " | 安全模式: " + String(this.__safeMode.get()) +
+           " | 审计: " + String(this.__auditCount.get()) +
+           (st === "stale" ? " [缓存]" : ""));
       Text.create(metricsLine);
       Text.fontSize(13);
       Text.fontColor(this.pal().textPrimary);
@@ -1022,14 +1436,14 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const st = String(this.__statusState.get());
       const remSec = Math.floor(Number(this.__hdcRemainingMs.get()) / 1000);
       const hdcLine = st === "error"
-        ? "HDC Direct Root: UNAVAILABLE"
-        : ("HDC Direct Root: " + String(this.__hdcMode.get()).toUpperCase() +
-           (remSec > 0 ? (" (" + String(remSec) + "s left)") : "") +
-           (st === "stale" ? " [STALE]" : ""));
+        ? "HDC 直通 Root: 不可用"
+        : ("HDC 直通 Root: " + hdcModeLabel(String(this.__hdcMode.get())) +
+           (remSec > 0 ? ("（剩余 " + String(remSec) + " 秒）") : "") +
+           (st === "stale" ? " [缓存]" : ""));
       Text.create(hdcLine);
       Text.fontSize(13);
       Text.fontWeight(FontWeight.Medium);
@@ -1045,8 +1459,20 @@ export class Index extends ViewPU {
 
     Column.pop();
 
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      If.create();
+      if (String(this.__statusState.get()) === "error") {
+        this.ifElseBranchUpdateFunction(0, () => {
+          this.renderKernelDiagnosticBranch();
+        });
+      } else {
+        this.ifElseBranchUpdateFunction(1, () => {});
+      }
+    }, If);
+    If.pop();
+
     /* 4-Mode HDC Direct Root Control Card (ATL3 Protected) */
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 10 });
       Column.width("100%");
       Column.padding(14);
@@ -1056,8 +1482,8 @@ export class Index extends ViewPU {
       Column.alignItems(HorizontalAlign.Start);
     }, Column);
 
-    this.observeComponentCreation2(() => {
-      Text.create("HDC Direct Root Gate (ATL3 Biometric Protected)");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("HDC 直通 Root 开关（ATL3 生物识别保护）");
       Text.fontSize(14);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.pal().textPrimary);
@@ -1065,15 +1491,15 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
-      Text.create("Non-OFF modes require hardware fingerprint or PIN ATL3 authentication.");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("开启非关闭档位需通过硬件指纹或锁屏密码 ATL3 鉴权。");
       Text.fontSize(12);
       Text.fontColor(this.pal().textSecondary);
       Text.wordBreak(WordBreak.BREAK_WORD);
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Row.create({ space: 5 });
       Row.width("100%");
     }, Row);
@@ -1104,175 +1530,326 @@ export class Index extends ViewPU {
   }
 
   private renderProfilesTab(): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 10 });
       Column.width("100%");
       Column.visibility(this.__currentTab.get() === 1 ? Visibility.Visible : Visibility.None);
     }, Column);
 
-    this.observeComponentCreation2(() => {
-      Text.create("4D App Privilege Profiles");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("应用权限配置");
       Text.fontSize(16);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.pal().textPrimary);
     }, Text);
     Text.pop();
 
-    for (let i = 0; i < this.profilesData.length; ++i) {
-      const idx = i;
-      const item = this.profilesData[idx];
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      If.create();
+      if (String(this.__statusState.get()) === "error") {
+        this.ifElseBranchUpdateFunction(0, () => {
+          this.renderDiagnosticCard(
+            () => "无法读取应用权限配置",
+            () => "OmniSU 内核模块未加载或控制节点不可达，不会显示任何占位应用列表。",
+            () => ("模块路径: " + OMNISU_KMOD_PATH),
+            () => (
+              "桥接状态: " + this.bridgeDisplayText() +
+              "（错误 " + String(this.__statusErrorCode.get()) +
+              "，" + errorStageLabel(String(this.__statusErrorDetail.get())) + "）"
+            ),
+            () => "重新检测",
+            () => { this.refreshAll(); }
+          );
+        });
+      } else if ((this.__profilesList.get() as AppProfileItem[]).length === 0) {
+        this.ifElseBranchUpdateFunction(1, () => {
+          this.renderEmptyStateCard(
+            () => "暂无可显示的应用配置",
+            () => {
+              const cnt = Number(this.__activeProfiles.get());
+              return cnt > 0
+                ? ("内核报告存在 " + String(cnt) + " 条已授权配置，当前控制桥未返回明细列表，可通过命令行 omnisu profile get --uid <UID> 查询指定应用。")
+                : "当前内核中尚未配置任何应用授权条目。";
+            },
+            true
+          );
+        });
+      } else {
+        this.ifElseBranchUpdateFunction(2, () => {
+          this.observeComponentCreation2((feElmtId: number, _feInit: boolean) => {
+            ForEach.create();
+            const forEachItemGenFunction = (item: AppProfileItem) => {
+              const pKey = profileStableKey(item);
+              this.observeComponentCreation2((_cId: number, _cInit: boolean) => {
+                Column.create({ space: 8 });
+                Column.width("100%");
+                Column.padding(14);
+                Column.backgroundColor(this.pal().cardBg);
+                Column.borderRadius(16);
+                Column.border({ width: 1, color: this.pal().cardBorder });
+                Column.alignItems(HorizontalAlign.Start);
+              }, Column);
 
-      this.observeComponentCreation2(() => {
-        Column.create({ space: 8 });
-        Column.width("100%");
-        Column.padding(14);
-        Column.backgroundColor(this.pal().cardBg);
-        Column.borderRadius(16);
-        Column.border({ width: 1, color: this.pal().cardBorder });
-        Column.alignItems(HorizontalAlign.Start);
-      }, Column);
+              this.observeComponentCreation2((_tId: number, _tInit: boolean) => {
+                const cur = this.findProfileByKey(pKey);
+                Text.create(cur ? cur.bundleName : "");
+                Text.width("100%");
+                Text.fontSize(14);
+                Text.fontWeight(FontWeight.Medium);
+                Text.fontColor(this.pal().textPrimary);
+                Text.maxLines(1);
+                Text.textOverflow({ overflow: TextOverflow.Ellipsis });
+                Text.wordBreak(WordBreak.NORMAL);
+              }, Text);
+              Text.pop();
 
-      this.observeComponentCreation2(() => {
-        Text.create(item.bundleName);
-        Text.fontSize(15);
-        Text.fontWeight(FontWeight.Medium);
-        Text.fontColor(this.pal().textPrimary);
-        Text.wordBreak(WordBreak.BREAK_ALL);
-      }, Text);
-      Text.pop();
+              this.observeComponentCreation2((_mId: number, _mInit: boolean) => {
+                const cur = this.findProfileByKey(pKey);
+                const meta = cur
+                  ? ("UID " + String(cur.uid) +
+                     " | SU: " + (cur.allowSu ? "开" : "关") +
+                     " | 卸载模块: " + (cur.unmountModules ? "开" : "关") +
+                     " | 能力: " + cur.capsHex)
+                  : "";
+                Text.create(meta);
+                Text.fontSize(12);
+                Text.fontColor(this.pal().textSecondary);
+                Text.wordBreak(WordBreak.BREAK_WORD);
+              }, Text);
+              Text.pop();
 
-      this.observeComponentCreation2(() => {
-        Text.create(
-          "UID " + String(item.uid) +
-          " | SU=" + String(this.__profileSuObs[idx].get()) +
-          " | Umount=" + String(this.__profileUmountObs[idx].get()) +
-          " | Caps=" + item.capsHex
-        );
-        Text.fontSize(12);
-        Text.fontColor(this.pal().textSecondary);
-        Text.wordBreak(WordBreak.BREAK_WORD);
-      }, Text);
-      Text.pop();
+              this.observeComponentCreation2((_rId: number, _rInit: boolean) => {
+                Row.create({ space: 5 });
+                Row.width("100%");
+              }, Row);
 
-      this.observeComponentCreation2(() => {
-        Row.create({ space: 5 });
-        Row.width("100%");
-      }, Row);
+              this.renderPillButton(
+                () => {
+                  const cur = this.findProfileByKey(pKey);
+                  return (cur && cur.allowSu) ? "SU: 开" : "SU: 关";
+                },
+                () => {
+                  const cur = this.findProfileByKey(pKey);
+                  return (cur && cur.allowSu) ? this.pal().dangerSoft : this.pal().pillInactiveBg;
+                },
+                () => {
+                  const cur = this.findProfileByKey(pKey);
+                  return (cur && cur.allowSu) ? this.pal().danger : this.pal().textSecondary;
+                },
+                () => { this.toggleProfileSuByKey(pKey); },
+                true,
+                0,
+                4
+              );
 
-      this.renderPillButton(
-        () => (this.__profileSuObs[idx].get() ? "SU: ON" : "SU: OFF"),
-        () => (this.__profileSuObs[idx].get() ? this.pal().dangerSoft : this.pal().pillInactiveBg),
-        () => (this.__profileSuObs[idx].get() ? this.pal().danger : this.pal().textSecondary),
-        () => { this.toggleProfileSu(idx); },
-        true,
-        0,
-        4
-      );
+              this.renderPillButton(
+                () => {
+                  const cur = this.findProfileByKey(pKey);
+                  return (cur && cur.unmountModules) ? "隔离: 开" : "隔离: 关";
+                },
+                () => {
+                  const cur = this.findProfileByKey(pKey);
+                  return (cur && cur.unmountModules) ? this.pal().accentSoft : this.pal().pillInactiveBg;
+                },
+                () => {
+                  const cur = this.findProfileByKey(pKey);
+                  return (cur && cur.unmountModules) ? this.pal().accent : this.pal().textSecondary;
+                },
+                () => { this.toggleProfileUmountByKey(pKey); },
+                true,
+                0,
+                4
+              );
 
-      this.renderPillButton(
-        () => (this.__profileUmountObs[idx].get() ? "Umount: ON" : "Umount: OFF"),
-        () => (this.__profileUmountObs[idx].get() ? this.pal().accentSoft : this.pal().pillInactiveBg),
-        () => (this.__profileUmountObs[idx].get() ? this.pal().accent : this.pal().textSecondary),
-        () => { this.toggleProfileUmount(idx); },
-        true,
-        0,
-        4
-      );
+              this.renderPillButton(
+                () => "应用",
+                () => this.pal().accent,
+                () => "#FFFFFF",
+                () => { this.applyProfileByKey(pKey); },
+                false,
+                56,
+                8
+              );
 
-      this.renderPillButton(
-        () => "Apply",
-        () => this.pal().accent,
-        () => "#FFFFFF",
-        () => { this.applyProfile(idx); },
-        false,
-        58,
-        8
-      );
-
-      Row.pop();
-      Column.pop();
-    }
+              Row.pop();
+              Column.pop();
+            };
+            this.forEachUpdateFunction(
+              feElmtId,
+              this.__profilesList.get(),
+              forEachItemGenFunction,
+              (item: AppProfileItem) => profileStableKey(item),
+              false,
+              false
+            );
+          }, ForEach);
+          ForEach.pop();
+        });
+      }
+    }, If);
+    If.pop();
 
     Column.pop();
   }
 
   private renderModulesTab(): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 10 });
       Column.width("100%");
       Column.visibility(this.__currentTab.get() === 2 ? Visibility.Visible : Visibility.None);
     }, Column);
 
-    this.observeComponentCreation2(() => {
-      Text.create("Systemless Leaf Modules");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("无痕模块管理");
       Text.fontSize(16);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.pal().textPrimary);
     }, Text);
     Text.pop();
 
-    for (let j = 0; j < this.modulesData.length; ++j) {
-      const idx = j;
-      const mod = this.modulesData[idx];
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      If.create();
+      if (String(this.__statusState.get()) === "error") {
+        this.ifElseBranchUpdateFunction(0, () => {
+          this.renderDiagnosticCard(
+            () => "无法读取无痕模块列表",
+            () => "OmniSU 内核模块未加载或控制节点不可达，不会显示任何占位模块条目。",
+            () => ("模块路径: " + OMNISU_KMOD_PATH),
+            () => (
+              "桥接状态: " + this.bridgeDisplayText() +
+              "（错误 " + String(this.__statusErrorCode.get()) +
+              "，" + errorStageLabel(String(this.__statusErrorDetail.get())) + "）"
+            ),
+            () => "重新检测",
+            () => { this.refreshAll(); }
+          );
+        });
+      } else if ((this.__modulesList.get() as ModuleItem[]).length === 0) {
+        this.ifElseBranchUpdateFunction(1, () => {
+          this.renderEmptyStateCard(
+            () => "暂无可显示的模块",
+            () => {
+              const mCnt = Boolean(this.__mountsAvailable.get()) ? Number(this.__activeMounts.get()) : 0;
+              return mCnt > 0
+                ? ("内核报告存在 " + String(mCnt) + " 处活跃挂载，当前控制桥未返回模块明细列表。")
+                : "当前未检测到已安装的无痕模块。";
+            },
+            true
+          );
+        });
+      } else {
+        this.ifElseBranchUpdateFunction(2, () => {
+          this.observeComponentCreation2((feElmtId: number, _feInit: boolean) => {
+            ForEach.create();
+            const forEachItemGenFunction = (mod: ModuleItem) => {
+              const modId = mod.id;
+              this.observeComponentCreation2((_rId: number, _rInit: boolean) => {
+                Row.create({ space: 10 });
+                Row.width("100%");
+                Row.padding(14);
+                Row.backgroundColor(this.pal().cardBg);
+                Row.borderRadius(16);
+                Row.border({ width: 1, color: this.pal().cardBorder });
+                Row.alignItems(VerticalAlign.Center);
+              }, Row);
 
-      this.observeComponentCreation2(() => {
-        Row.create({ space: 10 });
-        Row.width("100%");
-        Row.padding(14);
-        Row.backgroundColor(this.pal().cardBg);
-        Row.borderRadius(16);
-        Row.border({ width: 1, color: this.pal().cardBorder });
-        Row.alignItems(VerticalAlign.Center);
-      }, Row);
+              this.observeComponentCreation2((_cId: number, _cInit: boolean) => {
+                Column.create({ space: 4 });
+                Column.layoutWeight(1);
+                Column.flexShrink(1);
+                Column.constraintSize({ minWidth: 0 });
+                Column.alignItems(HorizontalAlign.Start);
+              }, Column);
 
-      this.observeComponentCreation2(() => {
-        Column.create({ space: 4 });
-        Column.layoutWeight(1);
-        Column.flexShrink(1);
-        Column.alignItems(HorizontalAlign.Start);
-      }, Column);
+              this.observeComponentCreation2((_tId: number, _tInit: boolean) => {
+                const cur = this.findModuleById(modId);
+                Text.create(cur ? cur.id : "");
+                Text.width("100%");
+                Text.fontSize(14);
+                Text.fontWeight(FontWeight.Medium);
+                Text.fontColor(this.pal().textPrimary);
+                Text.maxLines(1);
+                Text.textOverflow({ overflow: TextOverflow.Ellipsis });
+                Text.wordBreak(WordBreak.NORMAL);
+              }, Text);
+              Text.pop();
 
-      this.observeComponentCreation2(() => {
-        Text.create(mod.id);
-        Text.fontSize(15);
-        Text.fontWeight(FontWeight.Medium);
-        Text.fontColor(this.pal().textPrimary);
-        Text.wordBreak(WordBreak.BREAK_ALL);
-      }, Text);
-      Text.pop();
+              this.observeComponentCreation2((_kId: number, _kInit: boolean) => {
+                const cur = this.findModuleById(modId);
+                Text.create(cur ? cur.kind : "");
+                Text.fontSize(12);
+                Text.fontColor(this.pal().textSecondary);
+                Text.maxLines(1);
+                Text.textOverflow({ overflow: TextOverflow.Ellipsis });
+              }, Text);
+              Text.pop();
 
-      this.observeComponentCreation2(() => {
-        Text.create(mod.kind);
-        Text.fontSize(12);
-        Text.fontColor(this.pal().textSecondary);
-      }, Text);
-      Text.pop();
+              Column.pop();
 
-      Column.pop();
+              this.renderPillButton(
+                () => {
+                  const cur = this.findModuleById(modId);
+                  return (cur && cur.enabled) ? "已启用" : "已禁用";
+                },
+                () => {
+                  const cur = this.findModuleById(modId);
+                  return (cur && cur.enabled) ? this.pal().success : this.pal().pillInactiveBg;
+                },
+                () => {
+                  const cur = this.findModuleById(modId);
+                  return (cur && cur.enabled) ? "#FFFFFF" : this.pal().textSecondary;
+                },
+                () => {
+                  const cur = this.findModuleById(modId);
+                  if (cur) {
+                    this.toggleModuleById(modId, !Boolean(cur.enabled));
+                  }
+                },
+                false,
+                72
+              );
 
-      this.renderPillButton(
-        () => (this.__moduleEnabledObs[idx].get() ? "Enabled" : "Disabled"),
-        () => (this.__moduleEnabledObs[idx].get() ? this.pal().success : this.pal().pillInactiveBg),
-        () => (this.__moduleEnabledObs[idx].get() ? "#FFFFFF" : this.pal().textSecondary),
-        () => { this.toggleModule(idx, !Boolean(this.__moduleEnabledObs[idx].get())); },
-        false,
-        82
-      );
-
-      Row.pop();
-    }
+              Row.pop();
+            };
+            this.forEachUpdateFunction(
+              feElmtId,
+              this.__modulesList.get(),
+              forEachItemGenFunction,
+              (mod: ModuleItem) => mod.id,
+              false,
+              false
+            );
+          }, ForEach);
+          ForEach.pop();
+        });
+      }
+    }, If);
+    If.pop();
 
     Column.pop();
   }
 
   private renderArkPosedTab(): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 10 });
       Column.width("100%");
       Column.visibility(this.__currentTab.get() === 3 ? Visibility.Visible : Visibility.None);
     }, Column);
 
-    this.observeComponentCreation2(() => {
+    /* Always show kernel offline diagnostic & retry card when kmod is offline, even if scope.conf is ENOENT. */
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      If.create();
+      if (String(this.__statusState.get()) === "error") {
+        this.ifElseBranchUpdateFunction(0, () => {
+          this.renderKernelDiagnosticBranch();
+        });
+      } else {
+        this.ifElseBranchUpdateFunction(1, () => {});
+      }
+    }, If);
+    If.pop();
+
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 8 });
       Column.width("100%");
       Column.padding(14);
@@ -1282,8 +1859,8 @@ export class Index extends ViewPU {
       Column.alignItems(HorizontalAlign.Start);
     }, Column);
 
-    this.observeComponentCreation2(() => {
-      Text.create("ArkPosed Per-App Scope Isolation (API 101)");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("ArkPosed 应用作用域隔离（API 101）");
       Text.fontSize(16);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.pal().textPrimary);
@@ -1291,20 +1868,20 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
-      Text.create("Core system services (init, samgr, accesstoken_service, storage_daemon) are hard-excluded.");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("核心系统服务（init、samgr、accesstoken_service、storage_daemon）已硬性排除。");
       Text.fontSize(12);
       Text.fontColor(this.pal().textSecondary);
       Text.wordBreak(WordBreak.BREAK_WORD);
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const extraCnt = Number(this.__extraScopeCount.get());
       Text.create(
         extraCnt > 0
-          ? ("Preserved external persisted rules: " + String(extraCnt) + " (differential merge active)")
-          : "Differential merge preserves any rules outside this list."
+          ? ("已保留外部持久化规则: " + String(extraCnt) + " 条（差量合并生效中）")
+          : "差量合并会自动保留当前列表之外的已有规则。"
       );
       Text.fontSize(12);
       Text.fontColor(this.pal().textMuted);
@@ -1312,7 +1889,7 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const sErr = String(this.__scopeLoadErrorText.get());
       Text.create(sErr);
       Text.width("100%");
@@ -1323,42 +1900,113 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    for (let k = 0; k < this.scopeData.length; ++k) {
-      const idx = k;
-      const entry = this.scopeData[idx];
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      If.create();
+      if (String(this.__scopeLoadState.get()) === "load_failed" &&
+          (this.__scopeList.get() as ScopeEntry[]).length === 0) {
+        this.ifElseBranchUpdateFunction(0, () => {
+          this.renderDiagnosticCard(
+            () => "未能读取 ArkPosed 作用域配置",
+            () => "无法访问作用域规则文件，不会显示任何占位应用。",
+            () => ("规则文件: " + ARKPOSED_SCOPE_CONF_PATH),
+            () => (
+              "桥接状态: " + this.bridgeDisplayText() +
+              "（错误 " + String(this.__scopeLoadErrorCode.get()) +
+              "，" + errorStageLabel("load_scope") + "）"
+            ),
+            () => "重新加载",
+            () => { this.refreshAll(); }
+          );
+        });
+      } else if ((this.__scopeList.get() as ScopeEntry[]).length === 0) {
+        this.ifElseBranchUpdateFunction(1, () => {
+          this.renderEmptyStateCard(
+            () => "暂无作用域应用",
+            () => ("当前尚未配置 ArkPosed 应用包名规则（规则文件: " + ARKPOSED_SCOPE_CONF_PATH + "）。"),
+            true
+          );
+        });
+      } else {
+        this.ifElseBranchUpdateFunction(2, () => {
+          this.observeComponentCreation2((feElmtId: number, _feInit: boolean) => {
+            ForEach.create();
+            const forEachItemGenFunction = (entry: ScopeEntry) => {
+              const bn = entry.bundleName;
+              this.observeComponentCreation2((_rId: number, _rInit: boolean) => {
+                Row.create({ space: 8 });
+                Row.width("100%");
+                Row.padding({ top: 8, bottom: 8 });
+                Row.border({ width: { top: 1 }, color: this.pal().divider });
+                Row.alignItems(VerticalAlign.Center);
+              }, Row);
 
-      this.observeComponentCreation2(() => {
-        Row.create({ space: 8 });
-        Row.width("100%");
-        Row.padding({ top: 8, bottom: 8 });
-        Row.border({ width: { top: 1 }, color: this.pal().divider });
-        Row.alignItems(VerticalAlign.Center);
-      }, Row);
+              this.observeComponentCreation2((_cId: number, _cInit: boolean) => {
+                Column.create({ space: 2 });
+                Column.layoutWeight(1);
+                Column.flexShrink(1);
+                Column.constraintSize({ minWidth: 0 });
+                Column.alignItems(HorizontalAlign.Start);
+              }, Column);
 
-      this.observeComponentCreation2(() => {
-        Text.create("Scoped Bundle: " + entry.bundleName);
-        Text.layoutWeight(1);
-        Text.flexShrink(1);
-        Text.fontSize(13);
-        Text.fontColor(this.pal().textPrimary);
-        Text.wordBreak(WordBreak.BREAK_ALL);
-      }, Text);
-      Text.pop();
+              this.observeComponentCreation2((_lId: number, _lInit: boolean) => {
+                Text.create("作用域应用");
+                Text.fontSize(11);
+                Text.fontColor(this.pal().textMuted);
+                Text.maxLines(1);
+              }, Text);
+              Text.pop();
 
-      this.renderPillButton(
-        () => (this.__scopeEnabledObs[idx].get() ? "In Scope" : "Excluded"),
-        () => (this.__scopeEnabledObs[idx].get() ? this.pal().accentSoft : this.pal().pillInactiveBg),
-        () => (this.__scopeEnabledObs[idx].get() ? this.pal().accent : this.pal().textMuted),
-        () => { this.toggleScopeEntry(idx); },
-        false,
-        82
-      );
+              this.observeComponentCreation2((_bId: number, _bInit: boolean) => {
+                const cur = this.findScopeByBundle(bn);
+                Text.create(cur ? cur.bundleName : "");
+                Text.width("100%");
+                Text.fontSize(13);
+                Text.fontColor(this.pal().textPrimary);
+                Text.maxLines(1);
+                Text.textOverflow({ overflow: TextOverflow.Ellipsis });
+                Text.wordBreak(WordBreak.NORMAL);
+              }, Text);
+              Text.pop();
 
-      Row.pop();
-    }
+              Column.pop();
+
+              this.renderPillButton(
+                () => {
+                  const cur = this.findScopeByBundle(bn);
+                  return (cur && cur.enabled) ? "已纳入" : "已排除";
+                },
+                () => {
+                  const cur = this.findScopeByBundle(bn);
+                  return (cur && cur.enabled) ? this.pal().accentSoft : this.pal().pillInactiveBg;
+                },
+                () => {
+                  const cur = this.findScopeByBundle(bn);
+                  return (cur && cur.enabled) ? this.pal().accent : this.pal().textMuted;
+                },
+                () => { this.toggleScopeEntryByBundle(bn); },
+                false,
+                72
+              );
+
+              Row.pop();
+            };
+            this.forEachUpdateFunction(
+              feElmtId,
+              this.__scopeList.get(),
+              forEachItemGenFunction,
+              (entry: ScopeEntry) => entry.bundleName,
+              false,
+              false
+            );
+          }, ForEach);
+          ForEach.pop();
+        });
+      }
+    }, If);
+    If.pop();
 
     this.renderPillButton(
-      () => "Sync Scope to Spawnisk",
+      () => "同步作用域至 Spawnisk",
       () => this.pal().accent,
       () => "#FFFFFF",
       () => { this.syncArkPosedScope(); },
@@ -1373,15 +2021,16 @@ export class Index extends ViewPU {
   }
 
   initialRender(): void {
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create();
       Column.width("100%");
       Column.height("100%");
       Column.backgroundColor(this.pal().pageBg);
+      Column.expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
     }, Column);
 
     /* 1. Fixed Safe-Area Header Bar (Respects Cutout + Status Bar) */
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 6 });
       Column.width("100%");
       Column.flexShrink(0);
@@ -1395,17 +2044,17 @@ export class Index extends ViewPU {
       Column.border({ width: { bottom: 1 }, color: this.pal().divider });
     }, Column);
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Row.create({ space: 6 });
       Row.width("100%");
       Row.alignItems(VerticalAlign.Center);
     }, Row);
 
-    this.observeComponentCreation2(() => {
-      Text.create("UniSU Manager");
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
+      Text.create("OmniSU 管理器");
       Text.layoutWeight(1);
       Text.flexShrink(1);
-      Text.fontSize(18);
+      Text.fontSize(17);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor(this.pal().textPrimary);
       Text.maxLines(1);
@@ -1415,28 +2064,28 @@ export class Index extends ViewPU {
     Text.pop();
 
     this.renderPillButton(
-      () => (this.__darkMode.get() ? "Dark" : "Light"),
+      () => (this.__darkMode.get() ? "深色" : "浅色"),
       () => this.pal().surfaceBg,
       () => this.pal().textPrimary,
-      () => { setDarkMode(!Boolean(this.__darkMode.get())); },
+      () => { setDarkMode(!Boolean(this.__darkMode.get()), true); },
       false,
-      54,
+      52,
       8
     );
 
     this.renderPillButton(
-      () => "Refresh",
+      () => "刷新",
       () => this.pal().accentSoft,
       () => this.pal().accent,
-      () => { this.refreshStatus(); },
+      () => { this.refreshAll(); },
       false,
-      64,
+      56,
       8
     );
 
     Row.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Text.create(this.__statusText.get());
       Text.width("100%");
       Text.fontSize(12);
@@ -1447,7 +2096,7 @@ export class Index extends ViewPU {
     }, Text);
     Text.pop();
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       const qErr = String(this.__queryErrorText.get());
       Text.create(qErr);
       Text.width("100%");
@@ -1463,7 +2112,7 @@ export class Index extends ViewPU {
     Column.pop();
 
     /* 2. Scrollable 4-Tab Content Workspace (Clipped Under Header) */
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Scroll.create();
       Scroll.layoutWeight(1);
       Scroll.width("100%");
@@ -1473,7 +2122,7 @@ export class Index extends ViewPU {
       Scroll.edgeEffect(EdgeEffect.Spring);
     }, Scroll);
 
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Column.create({ space: 12 });
       Column.width("100%");
       Column.padding({
@@ -1493,7 +2142,7 @@ export class Index extends ViewPU {
     Scroll.pop();
 
     /* 3. Bottom 4-Tab Native Navigation Bar (Respects Gesture Indicator) */
-    this.observeComponentCreation2(() => {
+    this.observeComponentCreation2((_elmtId: number, _isInitialRender: boolean) => {
       Row.create({ space: 4 });
       Row.width("100%");
       Row.flexShrink(0);
@@ -1519,7 +2168,7 @@ export class Index extends ViewPU {
 }
 
 registerNamedRoute(() => new Index(undefined, {}), "", {
-  bundleName: "com.uniohos.unisu",
+  bundleName: "org.omnisu.manager",
   moduleName: "entry",
   pagePath: "pages/Index",
   pageFullPath: "entry/src/main/ets/pages/Index",

@@ -60,8 +60,8 @@ static bti_pac_fn_t g_orig_mt_non_cmodx = NULL;
 static bti_pac_fn_t g_orig_mt_far = NULL;
 
 static char g_lib_dir[256] = "/lib";
-static char g_work_dir[256] = "/data/uniohos";
-static char g_scope_file[512] = "/data/uniohos/modules/demo_spawnisk/spawnisk/scope.conf";
+static char g_work_dir[256] = "/data/omnisu";
+static char g_scope_file[512] = "/data/omnisu/modules/demo_spawnisk/spawnisk/scope.conf";
 static char g_comp_sock[128] = "/dev/unix/socket/spw_comp_test.sock";
 static bool g_custom_lib_dir = false;
 static bool g_custom_work_dir = false;
@@ -143,14 +143,14 @@ static void rmdir_up_to(const char *leaf_dir, const char *stop_dir)
 
 static void maybe_reexec_with_lib_dir(int argc, char **argv)
 {
-    const char *reexec = getenv("_UNISU_TEST_LD_REEXEC");
+    const char *reexec = getenv("_OMNISU_TEST_LD_REEXEC");
     const char *cur_ld;
     size_t lib_len;
     char new_ld[1024];
 
     (void)argc;
     if (reexec && strcmp(reexec, "1") == 0) {
-        (void)unsetenv("_UNISU_TEST_LD_REEXEC");
+        (void)unsetenv("_OMNISU_TEST_LD_REEXEC");
         return;
     }
     if (!g_custom_lib_dir)
@@ -170,13 +170,13 @@ static void maybe_reexec_with_lib_dir(int argc, char **argv)
             return;
     }
     if (setenv("LD_LIBRARY_PATH", new_ld, 1) != 0 ||
-        setenv("_UNISU_TEST_LD_REEXEC", "1", 1) != 0)
+        setenv("_OMNISU_TEST_LD_REEXEC", "1", 1) != 0)
         return;
 
     (void)execv("/proc/self/exe", argv);
     if (argv && argv[0] && argv[0][0] != '\0')
         (void)execvp(argv[0], argv);
-    (void)unsetenv("_UNISU_TEST_LD_REEXEC");
+    (void)unsetenv("_OMNISU_TEST_LD_REEXEC");
 }
 
 static int parse_bool_env(const char *name, bool *out_val)
@@ -206,7 +206,7 @@ static int join_path(char *dst, size_t cap, const char *dir, const char *rel)
 static void print_usage(const char *prog)
 {
     printf("Usage: %s [--lib-dir <dir>] [--work-dir <dir>] [--skip-kmod] [--help]\n"
-           "Env overrides: UNISU_TEST_LIB_DIR, UNISU_TEST_WORK_DIR, UNISU_TEST_SKIP_KMOD=1\n",
+           "Env overrides: OMNISU_TEST_LIB_DIR, OMNISU_TEST_WORK_DIR, OMNISU_TEST_SKIP_KMOD=1\n",
            prog ? prog : "spawnisk_ondevice_test");
 }
 
@@ -281,27 +281,27 @@ static int parse_cli_and_env(int argc, char **argv, bool *out_help)
     }
 
     if (!cli_has_lib) {
-        const char *env_lib = getenv("UNISU_TEST_LIB_DIR");
+        const char *env_lib = getenv("OMNISU_TEST_LIB_DIR");
         if (env_lib && env_lib[0] != '\0') {
             if (validate_and_copy_dir(env_lib, g_lib_dir, sizeof(g_lib_dir), 200U) != 0) {
-                fprintf(stderr, "Invalid UNISU_TEST_LIB_DIR: '%s'\n", env_lib);
+                fprintf(stderr, "Invalid OMNISU_TEST_LIB_DIR: '%s'\n", env_lib);
                 return -EINVAL;
             }
             g_custom_lib_dir = true;
         }
     }
     if (!cli_has_work) {
-        const char *env_work = getenv("UNISU_TEST_WORK_DIR");
+        const char *env_work = getenv("OMNISU_TEST_WORK_DIR");
         if (env_work && env_work[0] != '\0') {
             if (validate_and_copy_dir(env_work, g_work_dir, sizeof(g_work_dir), max_work) != 0) {
-                fprintf(stderr, "Invalid UNISU_TEST_WORK_DIR (max %zu bytes): '%s'\n", max_work, env_work);
+                fprintf(stderr, "Invalid OMNISU_TEST_WORK_DIR (max %zu bytes): '%s'\n", max_work, env_work);
                 return -EINVAL;
             }
             g_custom_work_dir = true;
         }
     }
     if (!cli_has_skip) {
-        if (parse_bool_env("UNISU_TEST_SKIP_KMOD", &g_skip_kmod) != 0)
+        if (parse_bool_env("OMNISU_TEST_SKIP_KMOD", &g_skip_kmod) != 0)
             return -EINVAL;
     }
     return 0;
@@ -774,7 +774,7 @@ static int run_suite15_s3b_mt_8thread_50round_far_and_atomic_hook(void *loader_h
         const char *scope_file = g_scope_file;
         const char *cert_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         const char *s3_scope =
-            "bundle:com.uniohos.demo.target\n"
+            "bundle:org.omnisu.demo.target\n"
             "uid:20010555\n"
             "cert_sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
             "deny_bundle:com.clean.banking\n";
@@ -800,7 +800,7 @@ static int run_suite15_s3b_mt_8thread_50round_far_and_atomic_hook(void *loader_h
             return -17;
         }
 
-        snprintf(tlv.bundle_name, sizeof(tlv.bundle_name), "com.uniohos.demo.target");
+        snprintf(tlv.bundle_name, sizeof(tlv.bundle_name), "org.omnisu.demo.target");
         (void)setenv("SPAWNISK_TARGET_UID", "20010999", 1); /* Wrong UID */
         (void)setenv("SPAWNISK_TARGET_CERT_SHA256", cert_hex, 1);
         if (g_hook_stage31(NULL, &ctx) != 0 || get_mods() != 0U) {
@@ -1174,7 +1174,7 @@ static int run_suite14_four_point_zero_fd_leak(void *loader_h)
         return -1;
 
     memset(&tlv, 0, sizeof(tlv));
-    snprintf(tlv.bundle_name, sizeof(tlv.bundle_name), "com.uniohos.demo.target");
+    snprintf(tlv.bundle_name, sizeof(tlv.bundle_name), "org.omnisu.demo.target");
     memset(&ctx, 0, sizeof(ctx));
     ctx.msg_node = &tlv;
 
@@ -1191,7 +1191,7 @@ static int run_suite14_four_point_zero_fd_leak(void *loader_h)
         close(lfd);
         return -1;
     }
-    (void)setenv("UNISU_SOCK_PATH", comp_sock, 1);
+    (void)setenv("OMNISU_SOCK_PATH", comp_sock, 1);
     (void)setenv("SPAWNISK_TEST_COMPANION", "1", 1);
 
     fd0 = count_self_fds();
@@ -1248,7 +1248,7 @@ static int run_suite14_four_point_zero_fd_leak(void *loader_h)
     }
 
     (void)unsetenv("SPAWNISK_TEST_COMPANION");
-    (void)unsetenv("UNISU_SOCK_PATH");
+    (void)unsetenv("OMNISU_SOCK_PATH");
     close(lfd);
     (void)unlink(comp_sock);
     fd5 = count_self_fds();
@@ -1264,7 +1264,7 @@ fail_s14:
     (void)unsetenv("SPAWNISK_FORCE_ROLLBACK");
     (void)unsetenv("SPAWNISK_TEST_COMPANION_CAP");
     (void)unsetenv("SPAWNISK_TEST_COMPANION");
-    (void)unsetenv("UNISU_SOCK_PATH");
+    (void)unsetenv("OMNISU_SOCK_PATH");
     do_unload();
     if (lfd >= 0)
         close(lfd);
@@ -1284,8 +1284,8 @@ int main(int argc, char **argv)
     char entry_dst[512];
     char sample_src[384];
     char loader_so[384];
-    const char *scope_txt = "com.uniohos.demo.target\n";
-    const char *stage_entry = "/system/lib64/unisu_stage/demo_spawnisk_entry.so";
+    const char *scope_txt = "org.omnisu.demo.target\n";
+    const char *stage_entry = "/system/lib64/omnisu_stage/demo_spawnisk_entry.so";
     void *loader_h = NULL;
     int sfd;
     int score = 0;
@@ -1326,7 +1326,7 @@ int main(int argc, char **argv)
     mods_dir_existed = (access(mods_dir, F_OK) == 0);
     main_fd0 = count_self_fds();
 
-    /* Isolate all Spawnisk/UniSU loader env vars from ambient caller environment */
+    /* Isolate all Spawnisk/OmniSU loader env vars from ambient caller environment */
     (void)unsetenv("SPAWNISK_TARGET_BUNDLE");
     (void)unsetenv("SPAWNISK_TARGET_UID");
     (void)unsetenv("SPAWNISK_TARGET_CERT_SHA256");
@@ -1337,13 +1337,13 @@ int main(int argc, char **argv)
     (void)unsetenv("SPAWNISK_TEST_COMPANION");
     (void)unsetenv("SPAWNISK_TEST_COMPANION_CAP");
     (void)unsetenv("SPAWNISK_FORCE_ROLLBACK");
-    (void)unsetenv("UNISU_MODULES_DIR");
-    (void)unsetenv("UNISU_STAGE_LIBS_DIR");
-    (void)unsetenv("UNISU_SOCK_PATH");
-    (void)unsetenv("UNISU_CTL_PATH");
-    (void)unsetenv("UNISU_DEFAULT_ROOT_CA_DER");
+    (void)unsetenv("OMNISU_MODULES_DIR");
+    (void)unsetenv("OMNISU_STAGE_LIBS_DIR");
+    (void)unsetenv("OMNISU_SOCK_PATH");
+    (void)unsetenv("OMNISU_CTL_PATH");
+    (void)unsetenv("OMNISU_DEFAULT_ROOT_CA_DER");
     if (g_custom_work_dir)
-        (void)setenv("UNISU_MODULES_DIR", mods_dir, 1);
+        (void)setenv("OMNISU_MODULES_DIR", mods_dir, 1);
 
     mk_parents(g_scope_file);
     (void)unlink(g_scope_file);
@@ -1365,8 +1365,8 @@ int main(int argc, char **argv)
             ret = 2;
             goto cleanup_main;
         }
-        /* Always bypass /system/lib64/unisu_stage regardless of --work-dir (including /tmp/...) */
-        (void)setenv("UNISU_STAGE_LIBS_DIR", "/nonexistent_unisu_stage_disabled", 1);
+        /* Always bypass /system/lib64/omnisu_stage regardless of --work-dir (including /tmp/...) */
+        (void)setenv("OMNISU_STAGE_LIBS_DIR", "/nonexistent_omnisu_stage_disabled", 1);
     } else if (access(stage_entry, R_OK) != 0) {
         if (copy_file_simple(sample_src, entry_dst, 0755) != 0) {
             ret = 2;
@@ -1406,7 +1406,7 @@ int main(int argc, char **argv)
      * adds +100 iff uid == 0 (uid=0 -> 1117, non-root e.g. uid=2000 -> 1017). */
     cur_uid = getuid();
     expect_score = (cur_uid == 0U) ? 1117 : 1017;
-    if (run_simulated_spawn("com.uniohos.demo.target", &score) != 0 || score != expect_score) {
+    if (run_simulated_spawn("org.omnisu.demo.target", &score) != 0 || score != expect_score) {
         fprintf(stderr, "Suite 12 failed: score=%d expect=%d uid=%u euid=%u\n",
                 score, expect_score, (unsigned)cur_uid, (unsigned)geteuid());
         ret = 7;
@@ -1462,6 +1462,6 @@ cleanup_main:
         return 12;
     }
 
-    printf("UNISU_SPAWNISK_ONDEVICE_SUITE_SUMMARY: suites=5 failed=0 result=ALL_PASS\n");
+    printf("OMNISU_SPAWNISK_ONDEVICE_SUITE_SUMMARY: suites=5 failed=0 result=ALL_PASS\n");
     return 0;
 }

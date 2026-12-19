@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * unisu_main.c - Independent 0-GOT HarmonyOS NEXT Policy, Stealth prctl(167) ->
+ * omnisu_main.c - Independent 0-GOT HarmonyOS NEXT Policy, Stealth prctl(167) ->
  * anon_inode_getfd Control Channel, 4-Mode HDC Session Gate, SELinux Context
  * Inspector, and Audit Ring Companion Module.
  *
  * Uses exported Linux 6.18 GKI KMI symbols plus a zero-offset one-shot
- * kprobe(__nocfi) resolver for security_secctx_to_secid in unisu_sepolicy.c
+ * kprobe(__nocfi) resolver for security_secctx_to_secid in omnisu_sepolicy.c
  * (zero GOT relocations, zero hardcoded struct offsets, full KCFI/BTI/PAC).
  *
  * Stealth control channel (S1):
- *   - Zero /dev/unisu_ctl device node exposed in /dev by default.
- *   - Intercepts prctl(UNISU_PRCTL_OPTION, &req, sizeof(req), 0, 0) via
+ *   - Zero /dev/omnisu_ctl device node exposed in /dev by default.
+ *   - Intercepts prctl(OMNISU_PRCTL_OPTION, &req, sizeof(req), 0, 0) via
  *     register_kprobe("security_task_prctl") + task_work_add(TWA_RESUME)
- *     (or direct in-tree thin hook when CONFIG_UNISU_PRCTL_HOOK is enabled).
- *   - Issues O_CLOEXEC anon_inode:[unisu-ctl] FDs (S_PRIVATE, zero chr_file
+ *     (or direct in-tree thin hook when CONFIG_OMNISU_PRCTL_HOOK is enabled).
+ *   - Issues O_CLOEXEC anon_inode:[omnisu-ctl] FDs (S_PRIVATE, zero chr_file
  *     xperm AVC under SELinux Enforcing=1) strictly bound to
  *     (owner_uid, owner_euid, owner_tgid/PID, owner_secid+secontext, role_mask).
  *   - Every ioctl re-verifies full binding + per-ioctl RBAC fail-closed.
@@ -28,36 +28,40 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
-#ifndef CONFIG_UNISU_PRCTL_HOOK
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
 #include <linux/kprobes.h>
 #endif
 #include <linux/module.h>
+#include <linux/nsproxy.h>
 #include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
-#ifndef CONFIG_UNISU_PRCTL_HOOK
+#include <linux/sched/task.h>
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
 #include <linux/sched/signal.h>
 #endif
 #include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/string.h>
-#ifndef CONFIG_UNISU_PRCTL_HOOK
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
 #include <linux/task_work.h>
 #endif
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
-#ifndef CONFIG_UNISU_PRCTL_HOOK
+#include <linux/user_namespace.h>
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
 #include <linux/wait.h>
 #endif
 
-#include "unisu_internal.h"
+#include "omnisu_internal.h"
 
 static atomic_t g_prctl_shutting_down = ATOMIC_INIT(0);
 static atomic_t g_active_anon_fds = ATOMIC_INIT(0);
 
-#ifndef CONFIG_UNISU_PRCTL_HOOK
-struct unisu_prctl_work {
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
+struct omnisu_prctl_work {
 	struct callback_head twork;
 	void __user *ureq;
 	u32 caller_tgid;
@@ -69,11 +73,35 @@ static DECLARE_WAIT_QUEUE_HEAD(g_prctl_drain_wq);
 static bool g_prctl_kp_registered;
 #endif
 
-static void unisu_fill_caller_identity(struct unisu_caller_identity *cid)
+static bool omnisu_task_is_host_ns(struct task_struct *tsk, const struct cred *cred,
+				   bool check_current_nsproxy)
+{
+	struct pid_namespace *pns;
+
+	if (!tsk || !cred || !cred->user_ns)
+		return false;
+	if (cred->user_ns != &init_user_ns || cred->user_ns->level != 0)
+		return false;
+	pns = task_active_pid_ns(tsk);
+	if (!pns || pns->level != 0U)
+		return false;
+	if (check_current_nsproxy) {
+		struct nsproxy *nsp = tsk->nsproxy;
+
+		if (!nsp || nsp->pid_ns_for_children != pns)
+			return false;
+	}
+	return true;
+}
+
+static void omnisu_fill_caller_identity(struct omnisu_caller_identity *cid)
 {
 	struct lsm_context lctx = { };
 	const struct cred *cred = current_cred();
 	struct task_struct *leader = current->group_leader ? current->group_leader : current;
+	struct pid_namespace *pns = task_active_pid_ns(current);
+	struct nsproxy *nsp = current->nsproxy;
+	struct nsproxy *init_nsp = READ_ONCE(init_task.nsproxy);
 
 	memset(cid, 0, sizeof(*cid));
 	cid->uid = __kuid_val(cred->uid);
@@ -84,6 +112,27 @@ static void unisu_fill_caller_identity(struct unisu_caller_identity *cid)
 	/* Always bind to global init_pid_ns TGID/PID (never namespace-virtual vnr) */
 	cid->tgid = (u32)task_tgid_nr(current);
 	cid->pid = (u32)task_pid_nr(current);
+	if (cred->user_ns) {
+		cid->user_ns_level = (u32)cred->user_ns->level;
+		cid->user_ns_inum = cred->user_ns->ns.inum;
+	} else {
+		cid->user_ns_level = ~0U;
+	}
+	if (pns) {
+		cid->pid_ns_level = pns->level;
+		cid->pid_ns_inum = pns->ns.inum;
+	} else {
+		cid->pid_ns_level = ~0U;
+	}
+	if (nsp) {
+		cid->mnt_ns_cookie = (u64)(uintptr_t)nsp->mnt_ns;
+		if (pns && nsp->pid_ns_for_children != pns)
+			cid->ns_flags |= OMNISU_CALLER_NS_CHILD_PID_DIFF;
+		if (init_nsp && nsp->mnt_ns != init_nsp->mnt_ns)
+			cid->ns_flags |= OMNISU_CALLER_NS_NON_INIT_MNT;
+	} else {
+		cid->ns_flags |= OMNISU_CALLER_NS_CHILD_PID_DIFF;
+	}
 	cid->self_exec_id = READ_ONCE(leader->self_exec_id);
 	cid->start_time = READ_ONCE(leader->start_time);
 	security_cred_getsecid(cred, &cid->secid);
@@ -99,39 +148,86 @@ static void unisu_fill_caller_identity(struct unisu_caller_identity *cid)
 	}
 }
 
-static void unisu_fill_default_admin_profile(struct unisu_app_profile *prof, u32 app_uid)
+static void omnisu_fill_default_admin_profile(struct omnisu_app_profile *prof, u32 app_uid)
 {
 	memset(prof, 0, sizeof(*prof));
-	prof->version = UNISU_ABI_VERSION;
+	prof->version = OMNISU_ABI_VERSION;
 	prof->app_uid = app_uid;
-	prof->flags = UNISU_PROF_FLAG_ALLOW_SU | UNISU_PROF_FLAG_GLOBAL_MNT_NS;
+	prof->flags = OMNISU_PROF_FLAG_ALLOW_SU | OMNISU_PROF_FLAG_GLOBAL_MNT_NS;
 	prof->target_uid = 0U;
 	prof->target_gid = 0U;
-	prof->capabilities = UNISU_CAP_FULL_SET;
-	prof->token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
+	prof->capabilities = OMNISU_CAP_FULL_SET;
+	prof->token_mode = OMNISU_TOKEN_BIND_SYSTEM_CORE;
 	strscpy(prof->bundle_name, "com.ohos.hdc.direct", sizeof(prof->bundle_name));
-	strscpy(prof->selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN, sizeof(prof->selinux_domain));
+	strscpy(prof->selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN, sizeof(prof->selinux_domain));
 }
 
-static int unisu_handle_eval_session(struct unisu_eval_req *req, u64 now_ns)
+static int omnisu_handle_eval_session(struct omnisu_eval_req *req, u64 now_ns)
 {
 	struct lsm_context lctx = { };
 	char caller_comm[TASK_COMM_LEN];
 	char detail[48];
 	u32 secid = 0U;
+	const char *reject_reason = NULL;
+	bool inc_ns_reject = false;
+	struct task_struct *tsk;
 
-	unisu_kpm_notify_eval();
+	omnisu_kpm_notify_eval();
 	strscpy(caller_comm, current->comm, sizeof(caller_comm));
-	if (req->caller_pid != 0U) {
-		struct task_struct *tsk;
+	memset(&req->resolved_profile, 0, sizeof(req->resolved_profile));
 
-		rcu_read_lock();
-		tsk = pid_task(find_vpid((int)req->caller_pid), PIDTYPE_PID);
-		if (tsk && __kuid_val(__task_cred(tsk)->uid) == req->caller_uid) {
-			strscpy(caller_comm, tsk->comm, sizeof(caller_comm));
-			security_cred_getsecid(__task_cred(tsk), &secid);
+	if (req->caller_pid == 0U || req->caller_pid > (u32)INT_MAX) {
+		req->decision_errno = -EACCES;
+		omnisu_store_inc_ns_rejected();
+		omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+					  0U, -EACCES, caller_comm, "ns-peer-invalid");
+		return 0;
+	}
+
+	rcu_read_lock();
+	tsk = pid_task(find_vpid((int)req->caller_pid), PIDTYPE_PID);
+	if (!tsk) {
+		reject_reason = "ns-peer-missing";
+	} else {
+		const struct cred *tcred = __task_cred(tsk);
+		struct pid_namespace *pns;
+		bool nsproxy_missing = false;
+		bool child_pid_ns_diff = false;
+
+		strscpy(caller_comm, tsk->comm, sizeof(caller_comm));
+		pns = task_active_pid_ns(tsk);
+		task_lock(tsk);
+		if (!tsk->nsproxy)
+			nsproxy_missing = true;
+		else if (!pns || tsk->nsproxy->pid_ns_for_children != pns)
+			child_pid_ns_diff = true;
+		task_unlock(tsk);
+
+		if (!tcred || !tcred->user_ns ||
+		    tcred->user_ns != &init_user_ns || tcred->user_ns->level != 0 ||
+		    !pns || pns->level != 0U || child_pid_ns_diff) {
+			reject_reason = "ns-container-deny";
+			inc_ns_reject = true;
+		} else if (nsproxy_missing) {
+			reject_reason = "ns-peer-exiting";
+		} else if (__kuid_val(tcred->euid) != req->caller_uid ||
+			   !uid_eq(tcred->uid, tcred->euid) ||
+			   !uid_eq(tcred->uid, tcred->suid) ||
+			   !uid_eq(tcred->uid, tcred->fsuid)) {
+			reject_reason = "peer-uid-mismatch";
+		} else {
+			security_cred_getsecid(tcred, &secid);
 		}
-		rcu_read_unlock();
+	}
+	rcu_read_unlock();
+
+	if (reject_reason) {
+		req->decision_errno = -EACCES;
+		if (inc_ns_reject)
+			omnisu_store_inc_ns_rejected();
+		omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+					  0U, -EACCES, caller_comm, reject_reason);
+		return 0;
 	}
 	if (secid == 0U)
 		security_cred_getsecid(current_cred(), &secid);
@@ -144,71 +240,71 @@ static int unisu_handle_eval_session(struct unisu_eval_req *req, u64 now_ns)
 		strscpy(detail, "ctx=unlabeled", sizeof(detail));
 	}
 
-	memset(&req->resolved_profile, 0, sizeof(req->resolved_profile));
-
 	if (req->caller_uid == 0U) {
-		unisu_fill_default_admin_profile(&req->resolved_profile, 0U);
+		omnisu_fill_default_admin_profile(&req->resolved_profile, 0U);
 		req->decision_errno = 0;
-		unisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+		omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
 					 0U, 0, caller_comm, detail);
 		return 0;
 	}
 
 	/* Path A: HDC Direct Mode (equivalent to Android adb root / HarmonyOS hdc smode) */
-	if (req->is_hdc_daemon != 0U && req->caller_uid == UNISU_SHELL_UID) {
-		if (unisu_store_try_consume_hdc(now_ns)) {
-			unisu_fill_default_admin_profile(&req->resolved_profile,
-							 UNISU_SHELL_UID);
+	if (req->is_hdc_daemon != 0U && req->caller_uid == OMNISU_SHELL_UID) {
+		if (omnisu_store_try_consume_hdc(now_ns)) {
+			omnisu_fill_default_admin_profile(&req->resolved_profile,
+							 OMNISU_SHELL_UID);
 			req->decision_errno = 0;
-			unisu_store_record_audit(now_ns, req->caller_pid,
+			omnisu_store_record_audit(now_ns, req->caller_pid,
 						 req->caller_uid, 0U, 0,
 						 caller_comm, "hdc-direct-allow");
 			return 0;
 		}
 		req->decision_errno = -EACCES;
-		unisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+		omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
 					 0U, -EACCES, caller_comm, "hdc-direct-off");
 		return 0;
 	}
 
 	/* Path B: Explicit App Profile lookup (including Shell UID 2000 su rule) */
-	if (unisu_store_lookup_profile(req->caller_uid, &req->resolved_profile) == 0 &&
-	    (req->resolved_profile.flags & UNISU_PROF_FLAG_ALLOW_SU) != 0U) {
+	if (omnisu_store_lookup_profile(req->caller_uid, &req->resolved_profile) == 0 &&
+	    (req->resolved_profile.flags & OMNISU_PROF_FLAG_ALLOW_SU) != 0U) {
 		req->decision_errno = 0;
-		unisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+		omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
 					 req->resolved_profile.target_uid, 0,
 					 caller_comm, detail);
 		return 0;
 	}
 
 	/* Fallback: if Shell (UID 2000) runs su while HDC Direct Mode is ON, also allow */
-	if (req->caller_uid == UNISU_SHELL_UID && unisu_store_try_consume_hdc(now_ns)) {
-		unisu_fill_default_admin_profile(&req->resolved_profile, UNISU_SHELL_UID);
+	if (req->caller_uid == OMNISU_SHELL_UID && omnisu_store_try_consume_hdc(now_ns)) {
+		omnisu_fill_default_admin_profile(&req->resolved_profile, OMNISU_SHELL_UID);
 		req->decision_errno = 0;
-		unisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+		omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
 					 0U, 0, caller_comm, "hdc-su-allow");
 		return 0;
 	}
 
 	req->decision_errno = -EACCES;
-	unisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
+	omnisu_store_record_audit(now_ns, req->caller_pid, req->caller_uid,
 				 0U, -EACCES, caller_comm, "profile-deny");
 	return 0;
 }
 
-static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long omnisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	struct unisu_fd_binding *binding = filp ? filp->private_data : NULL;
-	struct unisu_caller_identity cur_cid;
+	struct omnisu_fd_binding *binding = filp ? filp->private_data : NULL;
+	struct omnisu_caller_identity cur_cid;
 	const char *deny_reason = NULL;
 	void __user *uarg = (void __user *)arg;
 	u64 now_ns = ktime_get_boottime_ns();
 	int verify_rc;
 
-	unisu_fill_caller_identity(&cur_cid);
-	verify_rc = unisu_fd_binding_verify(binding, &cur_cid, cmd, &deny_reason);
+	omnisu_fill_caller_identity(&cur_cid);
+	verify_rc = omnisu_fd_binding_verify(binding, &cur_cid, cmd, &deny_reason);
 	if (verify_rc != 0) {
-		unisu_store_record_audit(now_ns, cur_cid.tgid, cur_cid.uid,
+		if (!omnisu_caller_is_host_ns(&cur_cid))
+			omnisu_store_inc_ns_rejected();
+		omnisu_store_record_audit(now_ns, cur_cid.tgid, cur_cid.uid,
 					 binding ? binding->owner_uid : 0U,
 					 verify_rc, current->comm,
 					 deny_reason ? deny_reason : "fd-deny");
@@ -216,169 +312,169 @@ static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	}
 
 	/* Live revocation guard: if non-root Manager UID was revoked or cert unverified, invalidate FD */
-	if (binding->owner_uid != 0U && (binding->granted_role & UNISU_ROLE_MANAGER_APP) != 0U &&
-	    unisu_store_get_active_manager_uid() != binding->owner_uid) {
-		unisu_store_record_audit(now_ns, cur_cid.tgid, cur_cid.uid,
+	if (binding->owner_uid != 0U && (binding->granted_role & OMNISU_ROLE_MANAGER_APP) != 0U &&
+	    omnisu_store_get_active_manager_uid() != binding->owner_uid) {
+		omnisu_store_record_audit(now_ns, cur_cid.tgid, cur_cid.uid,
 					 binding->owner_uid, -EPERM,
 					 current->comm, "fd-mgr-revoked");
 		return -EPERM;
 	}
 
 	switch (cmd) {
-	case UNISU_IOC_GET_INFO: {
-		struct unisu_info_resp resp;
+	case OMNISU_IOC_GET_INFO: {
+		struct omnisu_info_resp resp;
 
-		unisu_store_fill_info(&resp, now_ns);
+		omnisu_store_fill_info(&resp, now_ns);
 		if (copy_to_user(uarg, &resp, sizeof(resp)) != 0UL)
 			return -EFAULT;
 		return 0;
 	}
-	case UNISU_IOC_SET_MANAGER: {
-		struct unisu_app_profile *prof;
+	case OMNISU_IOC_SET_MANAGER: {
+		struct omnisu_app_profile *prof;
 		int rc;
 
 		prof = memdup_user(uarg, sizeof(*prof));
 		if (IS_ERR(prof))
 			return PTR_ERR(prof);
-		rc = unisu_store_set_manager(prof);
+		rc = omnisu_store_set_manager(prof);
 		kfree(prof);
 		return rc;
 	}
-	case UNISU_IOC_UPSERT_PROFILE: {
-		struct unisu_app_profile *prof;
+	case OMNISU_IOC_UPSERT_PROFILE: {
+		struct omnisu_app_profile *prof;
 		int rc;
 
 		prof = memdup_user(uarg, sizeof(*prof));
 		if (IS_ERR(prof))
 			return PTR_ERR(prof);
-		rc = unisu_store_upsert_profile(prof);
+		rc = omnisu_store_upsert_profile(prof);
 		kfree(prof);
 		return rc;
 	}
-	case UNISU_IOC_DELETE_PROFILE: {
+	case OMNISU_IOC_DELETE_PROFILE: {
 		u32 target_uid = 0U;
 
 		if (copy_from_user(&target_uid, uarg, sizeof(target_uid)) != 0UL)
 			return -EFAULT;
-		return unisu_store_delete_profile(target_uid);
+		return omnisu_store_delete_profile(target_uid);
 	}
-	case UNISU_IOC_GET_PROFILE: {
-		struct unisu_app_profile *prof;
+	case OMNISU_IOC_GET_PROFILE: {
+		struct omnisu_app_profile *prof;
 		int rc;
 
 		prof = memdup_user(uarg, sizeof(*prof));
 		if (IS_ERR(prof))
 			return PTR_ERR(prof);
-		rc = unisu_store_lookup_profile(prof->app_uid, prof);
+		rc = omnisu_store_lookup_profile(prof->app_uid, prof);
 		if (rc == 0 && copy_to_user(uarg, prof, sizeof(*prof)) != 0UL)
 			rc = -EFAULT;
 		kfree(prof);
 		return rc;
 	}
-	case UNISU_IOC_SET_HDC_MODE: {
-		struct unisu_hdc_mode_req req;
+	case OMNISU_IOC_SET_HDC_MODE: {
+		struct omnisu_hdc_mode_req req;
 
 		if (copy_from_user(&req, uarg, sizeof(req)) != 0UL)
 			return -EFAULT;
-		return unisu_store_set_hdc_mode(&req, now_ns);
+		return omnisu_store_set_hdc_mode(&req, now_ns);
 	}
-	case UNISU_IOC_POP_AUDIT:
-		return unisu_store_pop_audit_user((struct unisu_audit_record __user *)uarg);
-	case UNISU_IOC_SET_SAFE_MODE: {
+	case OMNISU_IOC_POP_AUDIT:
+		return omnisu_store_pop_audit_user((struct omnisu_audit_record __user *)uarg);
+	case OMNISU_IOC_SET_SAFE_MODE: {
 		u32 sm = 0U;
 
 		if (copy_from_user(&sm, uarg, sizeof(sm)) != 0UL)
 			return -EFAULT;
-		unisu_store_set_safe_mode(sm);
+		omnisu_store_set_safe_mode(sm);
 		return 0;
 	}
-	case UNISU_IOC_SET_BIN_PATH: {
-		struct unisu_bin_path_req *req;
+	case OMNISU_IOC_SET_BIN_PATH: {
+		struct omnisu_bin_path_req *req;
 		int rc;
 
 		req = memdup_user(uarg, sizeof(*req));
 		if (IS_ERR(req))
 			return PTR_ERR(req);
-		rc = unisu_store_set_bin_path(req->path);
+		rc = omnisu_store_set_bin_path(req->path);
 		kfree(req);
 		return rc;
 	}
-	case UNISU_IOC_EVAL_SESSION: {
-		struct unisu_eval_req *req;
+	case OMNISU_IOC_EVAL_SESSION: {
+		struct omnisu_eval_req *req;
 		int rc;
 
 		req = memdup_user(uarg, sizeof(*req));
 		if (IS_ERR(req))
 			return PTR_ERR(req);
-		rc = unisu_handle_eval_session(req, now_ns);
+		rc = omnisu_handle_eval_session(req, now_ns);
 		if (rc == 0 && copy_to_user(uarg, req, sizeof(*req)) != 0UL)
 			rc = -EFAULT;
 		kfree(req);
 		return rc;
 	}
-	case UNISU_IOC_ADD_MOUNT_PATH: {
-		struct unisu_mount_entry_req *mreq;
+	case OMNISU_IOC_ADD_MOUNT_PATH: {
+		struct omnisu_mount_entry_req *mreq;
 		int rc;
 
 		mreq = memdup_user(uarg, sizeof(*mreq));
 		if (IS_ERR(mreq))
 			return PTR_ERR(mreq);
-		rc = unisu_store_add_mount(mreq);
+		rc = omnisu_store_add_mount(mreq);
 		kfree(mreq);
 		return rc;
 	}
-	case UNISU_IOC_CLEAR_MOUNTS:
-		unisu_store_clear_mounts();
+	case OMNISU_IOC_CLEAR_MOUNTS:
+		omnisu_store_clear_mounts();
 		return 0;
 
-	case UNISU_IOC_DEL_MOUNT_PATH: {
-		struct unisu_mount_entry_req *mreq;
+	case OMNISU_IOC_DEL_MOUNT_PATH: {
+		struct omnisu_mount_entry_req *mreq;
 		int rc;
 
 		mreq = memdup_user(uarg, sizeof(*mreq));
 		if (IS_ERR(mreq))
 			return PTR_ERR(mreq);
-		rc = unisu_store_del_mount(mreq);
+		rc = omnisu_store_del_mount(mreq);
 		kfree(mreq);
 		return rc;
 	}
 
-	case UNISU_IOC_GET_MOUNT_AT: {
-		struct unisu_mount_entry_req *mreq;
+	case OMNISU_IOC_GET_MOUNT_AT: {
+		struct omnisu_mount_entry_req *mreq;
 		int rc;
 
 		mreq = memdup_user(uarg, sizeof(*mreq));
 		if (IS_ERR(mreq))
 			return PTR_ERR(mreq);
-		rc = unisu_store_get_mount_at(mreq);
+		rc = omnisu_store_get_mount_at(mreq);
 		if (rc == 0 && copy_to_user(uarg, mreq, sizeof(*mreq)) != 0UL)
 			rc = -EFAULT;
 		kfree(mreq);
 		return rc;
 	}
-	case UNISU_IOC_GET_KPM_INFO: {
-		struct unisu_kpm_info_req kreq;
+	case OMNISU_IOC_GET_KPM_INFO: {
+		struct omnisu_kpm_info_req kreq;
 		int rc;
 
 		if (copy_from_user(&kreq, uarg, sizeof(kreq)) != 0UL)
 			return -EFAULT;
-		rc = unisu_store_get_kpm_info(&kreq);
+		rc = omnisu_store_get_kpm_info(&kreq);
 		if (rc == 0 && copy_to_user(uarg, &kreq, sizeof(kreq)) != 0UL)
 			return -EFAULT;
 		return rc;
 	}
-	case UNISU_IOC_DETACH_SELF_MOUNTS:
+	case OMNISU_IOC_DETACH_SELF_MOUNTS:
 		return -EOPNOTSUPP;
 
-	case UNISU_IOC_VERIFY_MANAGER_CERT: {
-		struct unisu_cert_verify_req *creq;
+	case OMNISU_IOC_VERIFY_MANAGER_CERT: {
+		struct omnisu_cert_verify_req *creq;
 		u8 *payload;
 		int rc;
 
 		creq = memdup_user(uarg, sizeof(*creq));
 		if (IS_ERR(creq))
 			return PTR_ERR(creq);
-		rc = unisu_validate_cert_verify_req(creq);
+		rc = omnisu_validate_cert_verify_req(creq);
 		if (rc != 0) {
 			kfree(creq);
 			return rc;
@@ -394,7 +490,7 @@ static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			kfree(creq);
 			return -EFAULT;
 		}
-		rc = unisu_store_verify_manager_cert(creq, payload, creq->payload_len,
+		rc = omnisu_store_verify_manager_cert(creq, payload, creq->payload_len,
 						     now_ns, cur_cid.tgid, cur_cid.uid,
 						     current->comm);
 		kvfree(payload);
@@ -404,18 +500,33 @@ static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		return rc;
 	}
 
-	case UNISU_IOC_SEPOLICY_OP: {
-		struct unisu_sepol_req *sreq;
+	case OMNISU_IOC_SEPOLICY_OP: {
+		struct omnisu_sepol_req *sreq;
 		int rc;
 
 		sreq = memdup_user(uarg, sizeof(*sreq));
 		if (IS_ERR(sreq))
 			return PTR_ERR(sreq);
-		rc = unisu_sepol_handle_ioctl(sreq, binding->granted_role, now_ns,
-					      cur_cid.tgid, cur_cid.uid, current->comm);
+		rc = omnisu_sepol_handle_ioctl(sreq, binding->granted_role, now_ns,
+					       cur_cid.tgid, cur_cid.uid, current->comm);
 		if (rc == 0 && copy_to_user(uarg, sreq, sizeof(*sreq)) != 0UL)
 			rc = -EFAULT;
 		kfree(sreq);
+		return rc;
+	}
+
+	case OMNISU_IOC_NS_POLICY_OP: {
+		struct omnisu_ns_policy_req *nreq;
+		int rc;
+
+		nreq = memdup_user(uarg, sizeof(*nreq));
+		if (IS_ERR(nreq))
+			return PTR_ERR(nreq);
+		rc = omnisu_store_handle_ns_policy(nreq, binding->granted_role, now_ns,
+						   cur_cid.tgid, cur_cid.uid, current->comm);
+		if (rc == 0 && copy_to_user(uarg, nreq, sizeof(*nreq)) != 0UL)
+			rc = -EFAULT;
+		kfree(nreq);
 		return rc;
 	}
 
@@ -424,14 +535,14 @@ static long unisu_anon_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	}
 }
 
-static long unisu_anon_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long omnisu_anon_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	return unisu_anon_ioctl(filp, cmd, (unsigned long)compat_ptr(arg));
+	return omnisu_anon_ioctl(filp, cmd, (unsigned long)compat_ptr(arg));
 }
 
-static int unisu_anon_release(struct inode *inode, struct file *filp)
+static int omnisu_anon_release(struct inode *inode, struct file *filp)
 {
-	struct unisu_fd_binding *binding = filp->private_data;
+	struct omnisu_fd_binding *binding = filp->private_data;
 
 	(void)inode;
 	if (binding) {
@@ -443,48 +554,48 @@ static int unisu_anon_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static const struct file_operations g_unisu_anon_fops = {
+static const struct file_operations g_omnisu_anon_fops = {
 	.owner          = THIS_MODULE,
-	.release        = unisu_anon_release,
-	.unlocked_ioctl = unisu_anon_ioctl,
-	.compat_ioctl   = unisu_anon_compat_ioctl,
+	.release        = omnisu_anon_release,
+	.unlocked_ioctl = omnisu_anon_ioctl,
+	.compat_ioctl   = omnisu_anon_compat_ioctl,
 };
 
-static int unisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
+static int omnisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
 {
-	struct unisu_prctl_req req;
-	struct unisu_caller_identity cid;
+	struct omnisu_prctl_req req;
+	struct omnisu_caller_identity cid;
 	u64 now_ns = ktime_get_boottime_ns();
-	u32 granted_role = UNISU_ROLE_NONE;
-	u32 mgr_uid = unisu_store_get_active_manager_uid();
-	u64 base_out_flags = UNISU_PRCTL_OUT_CTX_BOUND | UNISU_PRCTL_OUT_ANON_INODE |
-			     (in_tree_hook ? UNISU_PRCTL_OUT_IN_TREE_HOOK : 0ULL);
+	u32 granted_role = OMNISU_ROLE_NONE;
+	u32 mgr_uid = omnisu_store_get_active_manager_uid();
+	u64 base_out_flags = OMNISU_PRCTL_OUT_CTX_BOUND | OMNISU_PRCTL_OUT_ANON_INODE |
+			     (in_tree_hook ? OMNISU_PRCTL_OUT_IN_TREE_HOOK : 0ULL);
 	int rc;
 
 	if (copy_from_user(&req, ureq, sizeof(req)) != 0UL)
 		return -EFAULT;
 
-	unisu_fill_caller_identity(&cid);
+	omnisu_fill_caller_identity(&cid);
 
 	/* Stealth fail-closed: completely unauthorized callers get untouched buffer */
-	if (unisu_caller_allowed_roles(&cid, mgr_uid) == UNISU_ROLE_NONE)
+	if (omnisu_caller_allowed_roles(&cid, mgr_uid) == OMNISU_ROLE_NONE)
 		return -EPERM;
 
-	rc = unisu_prctl_validate_and_authorize(&req, &cid, mgr_uid, &granted_role);
+	rc = omnisu_prctl_validate_and_authorize(&req, &cid, mgr_uid, &granted_role);
 	if (rc != 0) {
-		req.abi_version = UNISU_ABI_VERSION;
-		req.granted_role = UNISU_ROLE_NONE;
+		req.abi_version = OMNISU_ABI_VERSION;
+		req.granted_role = OMNISU_ROLE_NONE;
 		req.status = rc;
 		req.result_fd = -1;
 		req.flags = 0ULL;
-		unisu_store_record_audit(now_ns, cid.tgid, cid.uid, 0U, rc,
+		omnisu_store_record_audit(now_ns, cid.tgid, cid.uid, 0U, rc,
 					 current->comm, "prctl-invalid-or-deny");
 		(void)copy_to_user(ureq, &req, sizeof(req));
 		return rc;
 	}
 
-	if (req.cmd == UNISU_CMD_PING_VERSION) {
-		req.abi_version = UNISU_ABI_VERSION;
+	if (req.cmd == OMNISU_CMD_PING_VERSION) {
+		req.abi_version = OMNISU_ABI_VERSION;
 		req.granted_role = granted_role;
 		req.status = 0;
 		req.result_fd = -1;
@@ -494,31 +605,31 @@ static int unisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
 		return 0;
 	}
 
-	/* UNISU_CMD_GET_CTL_FD: atomic zero-leak O_CLOEXEC anon_inode allocation */
+	/* OMNISU_CMD_GET_CTL_FD: atomic zero-leak O_CLOEXEC anon_inode allocation */
 	{
-		struct unisu_fd_binding *binding;
+		struct omnisu_fd_binding *binding;
 		struct file *file;
 		int fd;
 
 		binding = kzalloc(sizeof(*binding), GFP_KERNEL);
 		if (!binding) {
-			req.abi_version = UNISU_ABI_VERSION;
-			req.granted_role = UNISU_ROLE_NONE;
+			req.abi_version = OMNISU_ABI_VERSION;
+			req.granted_role = OMNISU_ROLE_NONE;
 			req.status = -ENOMEM;
 			req.result_fd = -1;
 			req.flags = 0ULL;
 			(void)copy_to_user(ureq, &req, sizeof(req));
 			return -ENOMEM;
 		}
-		unisu_fd_binding_init(binding, &cid, granted_role,
+		omnisu_fd_binding_init(binding, &cid, granted_role,
 				      (u32)(O_RDWR | O_CLOEXEC), now_ns);
 
 		fd = get_unused_fd_flags(O_CLOEXEC);
 		if (fd < 0) {
 			memzero_explicit(binding, sizeof(*binding));
 			kfree(binding);
-			req.abi_version = UNISU_ABI_VERSION;
-			req.granted_role = UNISU_ROLE_NONE;
+			req.abi_version = OMNISU_ABI_VERSION;
+			req.granted_role = OMNISU_ROLE_NONE;
 			req.status = fd;
 			req.result_fd = -1;
 			req.flags = 0ULL;
@@ -526,15 +637,15 @@ static int unisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
 			return fd;
 		}
 
-		file = anon_inode_getfile("[unisu-ctl]", &g_unisu_anon_fops,
+		file = anon_inode_getfile("[omnisu-ctl]", &g_omnisu_anon_fops,
 					  binding, O_RDWR | O_CLOEXEC);
 		if (IS_ERR(file)) {
 			rc = (int)PTR_ERR(file);
 			put_unused_fd(fd);
 			memzero_explicit(binding, sizeof(*binding));
 			kfree(binding);
-			req.abi_version = UNISU_ABI_VERSION;
-			req.granted_role = UNISU_ROLE_NONE;
+			req.abi_version = OMNISU_ABI_VERSION;
+			req.granted_role = OMNISU_ROLE_NONE;
 			req.status = rc;
 			req.result_fd = -1;
 			req.flags = 0ULL;
@@ -543,11 +654,11 @@ static int unisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
 		}
 		atomic_inc(&g_active_anon_fds);
 
-		req.abi_version = UNISU_ABI_VERSION;
+		req.abi_version = OMNISU_ABI_VERSION;
 		req.granted_role = granted_role;
 		req.status = 0;
 		req.result_fd = fd;
-		req.flags = base_out_flags | UNISU_PRCTL_OUT_CLOEXEC;
+		req.flags = base_out_flags | OMNISU_PRCTL_OUT_CLOEXEC;
 
 		/* Copy back to userspace BEFORE fd_install so EFAULT leaks zero FDs */
 		if (copy_to_user(ureq, &req, sizeof(req)) != 0UL) {
@@ -561,11 +672,11 @@ static int unisu_prctl_process_user_req(void __user *ureq, bool in_tree_hook)
 	}
 }
 
-#ifndef CONFIG_UNISU_PRCTL_HOOK
-static void unisu_prctl_task_work(struct callback_head *cb)
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
+static void omnisu_prctl_task_work(struct callback_head *cb)
 {
-	struct unisu_prctl_work *work =
-		container_of(cb, struct unisu_prctl_work, twork);
+	struct omnisu_prctl_work *work =
+		container_of(cb, struct omnisu_prctl_work, twork);
 	const struct cred *cred = current_cred();
 
 	if (atomic_read(&g_prctl_shutting_down) == 0 &&
@@ -577,7 +688,7 @@ static void unisu_prctl_task_work(struct callback_head *cb)
 	    uid_eq(cred->uid, cred->euid) &&
 	    uid_eq(cred->uid, cred->suid) &&
 	    uid_eq(cred->uid, cred->fsuid)) {
-		(void)unisu_prctl_process_user_req(work->ureq, false);
+		(void)omnisu_prctl_process_user_req(work->ureq, false);
 	}
 
 	kfree(work);
@@ -586,13 +697,13 @@ static void unisu_prctl_task_work(struct callback_head *cb)
 	module_put(THIS_MODULE);
 }
 
-static int __kprobes unisu_prctl_kprobe_pre(struct kprobe *p, struct pt_regs *regs)
+static int __kprobes omnisu_prctl_kprobe_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	u32 opt;
 	unsigned long arg2, arg3, arg4, arg5;
 	const struct cred *cred;
 	u32 uid, mgr;
-	struct unisu_prctl_work *work;
+	struct omnisu_prctl_work *work;
 
 	(void)p;
 #ifdef CONFIG_ARM64
@@ -612,27 +723,31 @@ static int __kprobes unisu_prctl_kprobe_pre(struct kprobe *p, struct pt_regs *re
 	return 0;
 #endif
 
-	if (likely(opt != UNISU_PRCTL_OPTION))
+	if (likely(opt != OMNISU_PRCTL_OPTION))
 		return 0;
 	if (unlikely(atomic_read(&g_prctl_shutting_down) != 0))
 		return 0;
 	if (unlikely((current->flags & (PF_KTHREAD | PF_EXITING)) ||
 		     !current->mm || !current->files))
 		return 0;
-	if (arg2 == 0UL || arg3 != sizeof(struct unisu_prctl_req) ||
+	if (arg2 == 0UL || arg3 != sizeof(struct omnisu_prctl_req) ||
 	    arg4 != 0UL || arg5 != 0UL)
 		return 0;
-	if (!access_ok((void __user *)arg2, sizeof(struct unisu_prctl_req)))
+	if (!access_ok((void __user *)arg2, sizeof(struct omnisu_prctl_req)))
 		return 0;
 
-	/* Fast lockless UID eligibility gate: zero alloc / zero touch for untrusted apps */
+	/* Fast lockless host-ns + UID gate: 100% stealth drop for Android container / non-host namespaces */
 	cred = current_cred();
+	if (!omnisu_task_is_host_ns(current, cred, true)) {
+		omnisu_store_inc_ns_rejected();
+		return 0;
+	}
 	uid = __kuid_val(cred->uid);
-	mgr = unisu_store_get_active_manager_uid();
+	mgr = omnisu_store_get_active_manager_uid();
 	if (!uid_eq(cred->uid, cred->euid) || !uid_eq(cred->uid, cred->suid) ||
 	    !uid_eq(cred->uid, cred->fsuid))
 		return 0;
-	if (uid != 0U && uid != UNISU_NWEBSPAWN_UID && (mgr == ~0U || uid != mgr))
+	if (uid != 0U && uid != OMNISU_NWEBSPAWN_UID && (mgr == ~0U || uid != mgr))
 		return 0;
 
 	if (!try_module_get(THIS_MODULE))
@@ -657,7 +772,7 @@ static int __kprobes unisu_prctl_kprobe_pre(struct kprobe *p, struct pt_regs *re
 	work->ureq = (void __user *)arg2;
 	work->caller_tgid = (u32)task_tgid_nr(current);
 	work->caller_uid = uid;
-	init_task_work(&work->twork, unisu_prctl_task_work);
+	init_task_work(&work->twork, omnisu_prctl_task_work);
 
 	if (task_work_add(current, &work->twork, TWA_RESUME) != 0) {
 		kfree(work);
@@ -670,83 +785,87 @@ static int __kprobes unisu_prctl_kprobe_pre(struct kprobe *p, struct pt_regs *re
 
 static struct kprobe g_prctl_kp = {
 	.symbol_name = "security_task_prctl",
-	.pre_handler = unisu_prctl_kprobe_pre,
+	.pre_handler = omnisu_prctl_kprobe_pre,
 };
 #else
-static int unisu_direct_prctl_hook(int option, unsigned long arg2, unsigned long arg3,
+static int omnisu_direct_prctl_hook(int option, unsigned long arg2, unsigned long arg3,
 				   unsigned long arg4, unsigned long arg5)
 {
-	struct unisu_caller_identity cid;
+	struct omnisu_caller_identity cid;
 	u32 mgr_uid;
 
-	if ((u32)option != UNISU_PRCTL_OPTION)
+	if ((u32)option != OMNISU_PRCTL_OPTION)
 		return -ENOSYS;
 	if (unlikely(atomic_read(&g_prctl_shutting_down) != 0))
 		return -ENOSYS;
 	if (unlikely((current->flags & (PF_KTHREAD | PF_EXITING)) ||
 		     !current->mm || !current->files))
 		return -ENOSYS;
-	if (arg2 == 0UL || arg3 != sizeof(struct unisu_prctl_req) ||
+	if (arg2 == 0UL || arg3 != sizeof(struct omnisu_prctl_req) ||
 	    arg4 != 0UL || arg5 != 0UL ||
-	    !access_ok((void __user *)arg2, sizeof(struct unisu_prctl_req)))
+	    !access_ok((void __user *)arg2, sizeof(struct omnisu_prctl_req)))
 		return -ENOSYS;
 
-	/* Stealth parity: unauthorized callers fall through to standard sys_prctl -EINVAL */
-	unisu_fill_caller_identity(&cid);
-	mgr_uid = unisu_store_get_active_manager_uid();
-	if (unisu_caller_allowed_roles(&cid, mgr_uid) == UNISU_ROLE_NONE)
+	/* Stealth parity: non-host namespaces & unauthorized callers fall through to -EINVAL */
+	if (!omnisu_task_is_host_ns(current, current_cred(), true)) {
+		omnisu_store_inc_ns_rejected();
+		return -ENOSYS;
+	}
+	omnisu_fill_caller_identity(&cid);
+	mgr_uid = omnisu_store_get_active_manager_uid();
+	if (omnisu_caller_allowed_roles(&cid, mgr_uid) == OMNISU_ROLE_NONE)
 		return -ENOSYS;
 
-	return unisu_prctl_process_user_req((void __user *)arg2, true);
+	return omnisu_prctl_process_user_req((void __user *)arg2, true);
 }
 #endif
 
-static int __init unisu_kmod_init(void)
+static int __init omnisu_init(void)
 {
 	int rc;
 
 	atomic_set(&g_prctl_shutting_down, 0);
 	atomic_set(&g_active_anon_fds, 0);
-#ifndef CONFIG_UNISU_PRCTL_HOOK
+#ifndef CONFIG_OMNISU_PRCTL_HOOK
 	atomic_set(&g_prctl_inflight, 0);
 	g_prctl_kp_registered = false;
 #endif
-	unisu_store_init();
-	unisu_sepol_init();
+	omnisu_store_init();
+	omnisu_sepol_init();
 
-#ifdef CONFIG_UNISU_PRCTL_HOOK
-	rc = unisu_register_prctl_hook(unisu_direct_prctl_hook);
+#ifdef CONFIG_OMNISU_PRCTL_HOOK
+	rc = omnisu_register_prctl_hook(omnisu_direct_prctl_hook);
 	if (rc != 0) {
-		unisu_sepol_cleanup();
-		unisu_store_cleanup();
-		pr_err("unisu_kmod: unisu_register_prctl_hook failed rc=%d\n", rc);
+		omnisu_sepol_cleanup();
+		omnisu_store_cleanup();
+		pr_err("omnisu: omnisu_register_prctl_hook failed rc=%d\n", rc);
 		return rc;
 	}
-	pr_info("unisu_kmod: initialized (abi=%u mode=in-tree-prctl-anon-fd)\n",
-		UNISU_ABI_VERSION);
+	pr_info("omnisu: initialized (abi=%u mode=in-tree-prctl-anon-fd)\n",
+		OMNISU_ABI_VERSION);
 	return 0;
 #else
 	rc = register_kprobe(&g_prctl_kp);
 	if (rc != 0) {
-		unisu_sepol_cleanup();
-		unisu_store_cleanup();
-		pr_err("unisu_kmod: register_kprobe(security_task_prctl) failed rc=%d\n", rc);
+		omnisu_sepol_cleanup();
+		omnisu_store_cleanup();
+		pr_err("omnisu: register_kprobe(security_task_prctl) failed rc=%d\n", rc);
 		return rc;
 	}
 	g_prctl_kp_registered = true;
-	pr_info("unisu_kmod: initialized (abi=%u mode=kprobe-twa-prctl-anon-fd)\n",
-		UNISU_ABI_VERSION);
+	pr_info("omnisu: initialized (abi=%u mode=kprobe-twa-prctl-anon-fd)\n",
+		OMNISU_ABI_VERSION);
 	return 0;
 #endif
 }
 
-static void __exit unisu_kmod_exit(void)
+static void __exit omnisu_exit(void)
 {
 	atomic_set(&g_prctl_shutting_down, 1);
 	smp_mb();
 
-#ifdef CONFIG_UNISU_PRCTL_HOOK
-	unisu_unregister_prctl_hook();
+#ifdef CONFIG_OMNISU_PRCTL_HOOK
+	omnisu_unregister_prctl_hook();
 #else
 	if (g_prctl_kp_registered) {
 		unregister_kprobe(&g_prctl_kp);
@@ -756,14 +875,14 @@ static void __exit unisu_kmod_exit(void)
 #endif
 
 	synchronize_rcu();
-	unisu_sepol_cleanup();
-	unisu_store_cleanup();
-	pr_info("unisu_kmod: unloaded cleanly (active_anon_fds=%d)\n",
+	omnisu_sepol_cleanup();
+	omnisu_store_cleanup();
+	pr_info("omnisu: unloaded cleanly (active_anon_fds=%d)\n",
 		atomic_read(&g_active_anon_fds));
 }
 
-module_init(unisu_kmod_init);
-module_exit(unisu_kmod_exit);
+module_init(omnisu_init);
+module_exit(omnisu_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Hi-Jiajun");

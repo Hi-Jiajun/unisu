@@ -5,8 +5,8 @@
  * TBZ / TBNZ / LDR literal), BTI c Trampoline Synthesizer, and IC/DC Cache
  * Maintenance Primitives shared between Spawnisk runtime and 3-mode host tests.
  */
-#ifndef UNISU_PUB_SPAWNISK_ARM64_INSN_H
-#define UNISU_PUB_SPAWNISK_ARM64_INSN_H
+#ifndef OMNISU_SPAWNISK_ARM64_INSN_H
+#define OMNISU_SPAWNISK_ARM64_INSN_H
 
 #include <errno.h>
 #include <stdbool.h>
@@ -1015,4 +1015,4 @@ static inline void spawnisk_a64_flush_icache(void *start, size_t len)
 }
 #endif
 
-#endif /* UNISU_PUB_SPAWNISK_ARM64_INSN_H */
+#endif /* OMNISU_SPAWNISK_ARM64_INSN_H */

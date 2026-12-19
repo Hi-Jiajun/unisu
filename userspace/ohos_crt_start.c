@@ -16,7 +16,7 @@ int __libc_start_main(
     void (*ldso_fini)(void));
 
 __attribute__((used, visibility("hidden")))
-void __unisu_start_c(long *sp)
+void __omnisu_start_c(long *sp)
 {
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
@@ -37,7 +37,7 @@ __asm__(
     "    mov x30, #0\n"
     "    mov x0, sp\n"
     "    and sp, x0, #0xfffffffffffffff0\n"
-    "    b __unisu_start_c\n"
+    "    b __omnisu_start_c\n"
     ".size _start, .-_start\n"
 );
 

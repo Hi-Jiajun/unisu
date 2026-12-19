@@ -199,7 +199,7 @@ export class BiometricGate {
           ? userAuth.UserAuthResultCode.SUCCESS
           : FALLBACK_RESULT_SUCCESS;
 
-        const safeTitle = (title && title.trim().length > 0) ? title.trim() : "Confirm UniSU Privileged Action";
+        const safeTitle = (title && title.trim().length > 0) ? title.trim() : "确认 OmniSU 特权操作";
         const authParam = {
           challenge: BiometricGate.generateChallenge(),
           authType: [fpType, pinType],

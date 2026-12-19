@@ -1,13 +1,13 @@
 From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 09:48:00 +0800
-Subject: [PATCH] security: add optional SRCU-safe thin prctl hook for UniSU
+Subject: [PATCH] security: add optional SRCU-safe thin prctl hook for OmniSU
 
-When CONFIG_UNISU_PRCTL_HOOK=y, security_task_prctl() delegates unknown
-option 0x554E5355 to an optional SRCU-protected callback registered by
-unisu_kmod instead of relying on kprobe attachment. Declare the shared
+When CONFIG_OMNISU_PRCTL_HOOK=y, security_task_prctl() delegates unknown
+option 0x4F4D5355 to an optional SRCU-protected callback registered by
+omnisu instead of relying on kprobe attachment. Declare the shared
 callback typedef and registration prototypes in <linux/security.h> and
 depend on SECURITY in Kconfig so CONFIG_WERROR builds cleanly with zero
--Wmissing-prototypes warnings. Leaving CONFIG_UNISU_PRCTL_HOOK=n keeps
+-Wmissing-prototypes warnings. Leaving CONFIG_OMNISU_PRCTL_HOOK=n keeps
 the upstream path untouched with zero overhead and zero GKI KMI drift
 across Linux 6.18.32 through 6.18.67+.
 
@@ -26,12 +26,12 @@ index b64598e5d..7ced1257e 100644
  			int sig, const struct cred *cred);
  int security_task_prctl(int option, unsigned long arg2, unsigned long arg3,
  			unsigned long arg4, unsigned long arg5);
-+#ifdef CONFIG_UNISU_PRCTL_HOOK
-+typedef int (*unisu_prctl_hook_fn)(int option, unsigned long arg2,
++#ifdef CONFIG_OMNISU_PRCTL_HOOK
++typedef int (*omnisu_prctl_hook_fn)(int option, unsigned long arg2,
 +				   unsigned long arg3, unsigned long arg4,
 +				   unsigned long arg5);
-+int unisu_register_prctl_hook(unisu_prctl_hook_fn fn);
-+void unisu_unregister_prctl_hook(void);
++int omnisu_register_prctl_hook(omnisu_prctl_hook_fn fn);
++void omnisu_unregister_prctl_hook(void);
 +#endif
  void security_task_to_inode(struct task_struct *p, struct inode *inode);
  int security_create_user_ns(const struct cred *cred);
@@ -44,13 +44,13 @@ index 285f284df..f52a5a3af 100644
  source "security/smack/Kconfig"
  source "security/tomoyo/Kconfig"
  source "security/apparmor/Kconfig"
-+config UNISU_PRCTL_HOOK
-+	bool "Optional SRCU-safe thin prctl hook for UniSU"
++config OMNISU_PRCTL_HOOK
++	bool "Optional SRCU-safe thin prctl hook for OmniSU"
 +	depends on SECURITY
 +	default n
 +	help
 +	  Exports a single optional SRCU-protected prctl hook helper for the
-+	  out-of-tree UniSU companion module instead of relying solely on
++	  out-of-tree OmniSU companion module instead of relying solely on
 +	  kprobe attachment. Leave disabled if unused.
  source "security/loadpin/Kconfig"
  source "security/yama/Kconfig"
@@ -63,7 +63,7 @@ index fff3069e2..63a990c29 100644
  #include <linux/lsm_hooks.h>
  #include <linux/mman.h>
  #include <linux/mount.h>
-+#ifdef CONFIG_UNISU_PRCTL_HOOK
++#ifdef CONFIG_OMNISU_PRCTL_HOOK
 +#include <linux/mutex.h>
 +#include <linux/srcu.h>
 +#endif
@@ -74,35 +74,35 @@ index fff3069e2..63a990c29 100644
   * Return: Return -ENOSYS if no-one wanted to handle this op, any other value
   *         to cause prctl() to return immediately with that value.
   */
-+#ifdef CONFIG_UNISU_PRCTL_HOOK
-+DEFINE_STATIC_SRCU(g_unisu_prctl_srcu);
-+static DEFINE_MUTEX(g_unisu_prctl_lock);
-+static unisu_prctl_hook_fn __rcu g_unisu_prctl_hook;
++#ifdef CONFIG_OMNISU_PRCTL_HOOK
++DEFINE_STATIC_SRCU(g_omnisu_prctl_srcu);
++static DEFINE_MUTEX(g_omnisu_prctl_lock);
++static omnisu_prctl_hook_fn __rcu g_omnisu_prctl_hook;
 +
-+int unisu_register_prctl_hook(unisu_prctl_hook_fn fn)
++int omnisu_register_prctl_hook(omnisu_prctl_hook_fn fn)
 +{
 +	int rc = 0;
 +
 +	if (!fn)
 +		return -EINVAL;
-+	mutex_lock(&g_unisu_prctl_lock);
-+	if (rcu_access_pointer(g_unisu_prctl_hook))
++	mutex_lock(&g_omnisu_prctl_lock);
++	if (rcu_access_pointer(g_omnisu_prctl_hook))
 +		rc = -EBUSY;
 +	else
-+		rcu_assign_pointer(g_unisu_prctl_hook, fn);
-+	mutex_unlock(&g_unisu_prctl_lock);
++		rcu_assign_pointer(g_omnisu_prctl_hook, fn);
++	mutex_unlock(&g_omnisu_prctl_lock);
 +	return rc;
 +}
-+EXPORT_SYMBOL_GPL(unisu_register_prctl_hook);
++EXPORT_SYMBOL_GPL(omnisu_register_prctl_hook);
 +
-+void unisu_unregister_prctl_hook(void)
++void omnisu_unregister_prctl_hook(void)
 +{
-+	mutex_lock(&g_unisu_prctl_lock);
-+	rcu_assign_pointer(g_unisu_prctl_hook, NULL);
-+	mutex_unlock(&g_unisu_prctl_lock);
-+	synchronize_srcu(&g_unisu_prctl_srcu);
++	mutex_lock(&g_omnisu_prctl_lock);
++	rcu_assign_pointer(g_omnisu_prctl_hook, NULL);
++	mutex_unlock(&g_omnisu_prctl_lock);
++	synchronize_srcu(&g_omnisu_prctl_srcu);
 +}
-+EXPORT_SYMBOL_GPL(unisu_unregister_prctl_hook);
++EXPORT_SYMBOL_GPL(omnisu_unregister_prctl_hook);
 +#endif
 +
  int security_task_prctl(int option, unsigned long arg2, unsigned long arg3,
@@ -112,14 +112,14 @@ index fff3069e2..63a990c29 100644
  	int rc = LSM_RET_DEFAULT(task_prctl);
  	struct lsm_static_call *scall;
  
-+#ifdef CONFIG_UNISU_PRCTL_HOOK
-+	if (unlikely((u32)option == 0x554E5355U)) {
-+		int idx = srcu_read_lock(&g_unisu_prctl_srcu);
-+		unisu_prctl_hook_fn fn = srcu_dereference(g_unisu_prctl_hook,
-+							  &g_unisu_prctl_srcu);
++#ifdef CONFIG_OMNISU_PRCTL_HOOK
++	if (unlikely((u32)option == 0x4F4D5355U)) {
++		int idx = srcu_read_lock(&g_omnisu_prctl_srcu);
++		omnisu_prctl_hook_fn fn = srcu_dereference(g_omnisu_prctl_hook,
++							  &g_omnisu_prctl_srcu);
 +		int hook_rc = fn ? fn(option, arg2, arg3, arg4, arg5) : -ENOSYS;
 +
-+		srcu_read_unlock(&g_unisu_prctl_srcu, idx);
++		srcu_read_unlock(&g_omnisu_prctl_srcu, idx);
 +		if (hook_rc != -ENOSYS)
 +			return hook_rc;
 +	}

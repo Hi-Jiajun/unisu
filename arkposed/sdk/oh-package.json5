@@ -1,5 +1,5 @@
 {
-  "name": "@uniohos/arkposed-api",
+  "name": "@omnisu/arkposed-api",
   "version": "1.0.0",
   "description": "Type-safe onion interceptor chain SDK for HarmonyOS NEXT ArkTS & N-API runtime extensions",
   "main": "Index.ets",

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * EntryAbility.ets - HarmonyOS NEXT Stage EntryAbility for UniSU Manager
+ * EntryAbility.ets - HarmonyOS NEXT Stage EntryAbility for OmniSU Manager
  * with immersive OLED dark window setup and four-edge cutout safe-area tracking.
  */
 import UIAbility from "@ohos:app.ability.UIAbility";
@@ -11,6 +11,8 @@ import {
   configureStandaloneWindow,
   applyWindowThemeColors,
   syncColorModeFromConfig,
+  resetThemeStateForSystem,
+  getDarkMode,
   setDarkMode,
   addDarkModeListener,
   removeDarkModeListener
@@ -18,14 +20,16 @@ import {
 
 declare const AppStorage: any;
 
-const LOG_DOMAIN: number = 0x554E;
-const LOG_TAG: string = "UniSUManager";
+const LOG_DOMAIN: number = 0x4F4D;
+const LOG_TAG: string = "OmniSUManager";
 
 export default class EntryAbility extends UIAbility {
   private mainWinRef: any = undefined;
   private avoidChangeCb: (() => void) | undefined = undefined;
   private darkModeCb: ((dark: boolean) => void) | undefined = undefined;
   private fullScreenActive: boolean = true;
+  private windowReady: boolean = false;
+  private contentLoaded: boolean = false;
 
   private updateAvoidArea(mainWin: any): void {
     try {
@@ -59,11 +63,14 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(_want: any, _launchParam: any): void {
-    /* Default to OLED dark theme, still honoring explicit system colorMode updates. */
-    setDarkMode(true);
+    /* Follow explicit system colorMode (0=DARK, 1=LIGHT); default to OLED dark when unset. */
+    resetThemeStateForSystem();
     const ctxCfg = (this as any).context ? (this as any).context.config : undefined;
-    if (ctxCfg && typeof ctxCfg.colorMode === "number" && ctxCfg.colorMode === 0) {
-      syncColorModeFromConfig(ctxCfg);
+    if (ctxCfg && typeof ctxCfg.colorMode === "number" &&
+        (ctxCfg.colorMode === 0 || ctxCfg.colorMode === 1)) {
+      syncColorModeFromConfig(ctxCfg, true);
+    } else {
+      setDarkMode(true, false);
     }
     if (!this.darkModeCb) {
       this.darkModeCb = (dark: boolean) => {
@@ -78,18 +85,32 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate("safeBottomVp", 16);
     }
     updateSafeArea(48, 16, 0, 0);
-    hilog.info(LOG_DOMAIN, LOG_TAG, "UniSU Stage Manager EntryAbility onCreate (API 26)");
+    hilog.info(LOG_DOMAIN, LOG_TAG, "OmniSU Stage Manager EntryAbility onCreate (API 26)");
+  }
+
+  onForeground(): void {
+    const ctxCfg = (this as any).context ? (this as any).context.config : undefined;
+    /* Preserve manual in-app theme toggle across background/biometric dialogs unless OS colorMode changed. */
+    const dark = (ctxCfg && typeof ctxCfg.colorMode === "number" &&
+                  (ctxCfg.colorMode === 0 || ctxCfg.colorMode === 1))
+      ? syncColorModeFromConfig(ctxCfg, false)
+      : getDarkMode();
+    if (this.mainWinRef) {
+      applyWindowThemeColors(this.mainWinRef, dark);
+    }
   }
 
   onConfigurationUpdate(newConfig: any): void {
-    const dark = syncColorModeFromConfig(newConfig);
+    const dark = syncColorModeFromConfig(newConfig, true);
     if (this.mainWinRef) {
       applyWindowThemeColors(this.mainWinRef, dark);
     }
   }
 
   onWindowStageCreate(windowStage: any): void {
-    hilog.info(LOG_DOMAIN, LOG_TAG, "Loading UniSU Stage Manager UI (API 26)");
+    hilog.info(LOG_DOMAIN, LOG_TAG, "Loading OmniSU Stage Manager UI (API 26)");
+    this.windowReady = false;
+    this.contentLoaded = false;
     if (!this.darkModeCb) {
       this.darkModeCb = (dark: boolean) => {
         if (this.mainWinRef) {
@@ -98,6 +119,11 @@ export default class EntryAbility extends UIAbility {
       };
     }
     addDarkModeListener(this.darkModeCb);
+    const applyIfBothReady = (): void => {
+      if (this.mainWinRef && this.windowReady && this.contentLoaded) {
+        applyWindowThemeColors(this.mainWinRef, getDarkMode());
+      }
+    };
     try {
       if (windowStage && typeof windowStage.getMainWindow === "function") {
         windowStage.getMainWindow((wErr: any, mainWin: any) => {
@@ -109,6 +135,7 @@ export default class EntryAbility extends UIAbility {
               if (this.mainWinRef !== mainWin) return;
               this.fullScreenActive = active;
               this.updateAvoidArea(mainWin);
+              applyWindowThemeColors(mainWin, getDarkMode());
             });
             this.updateAvoidArea(mainWin);
             try {
@@ -118,6 +145,8 @@ export default class EntryAbility extends UIAbility {
               }
             } catch (_e2) {
             }
+            this.windowReady = true;
+            applyIfBothReady();
           }
         });
       }
@@ -127,11 +156,22 @@ export default class EntryAbility extends UIAbility {
     windowStage.loadContent("pages/Index", (err: any) => {
       if (err && err.code) {
         hilog.error(LOG_DOMAIN, LOG_TAG, "Failed to load Index page: %{public}d", Number(err.code));
+      } else {
+        this.contentLoaded = true;
+        applyIfBothReady();
       }
     });
   }
 
+  onWindowStageDestroy(): void {
+    this.windowReady = false;
+    this.contentLoaded = false;
+    this.detachAvoidListener();
+  }
+
   onDestroy(): void {
+    this.windowReady = false;
+    this.contentLoaded = false;
     removeDarkModeListener(this.darkModeCb);
     this.darkModeCb = undefined;
     this.detachAvoidListener();

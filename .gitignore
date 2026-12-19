@@ -25,11 +25,10 @@ __pycache__/
 out/
 dist/
 build/
-/test_unisu_host_*
-/unisu
-/unisu_ondevice_test
-/unisu_ondevice_test
-/spawnisk_ondevice_test
+/test_omnisu_host_*
+/omnisu
+/omnisud
+/omnisu_ondevice_test
 /spawnisk_ondevice_test
 !*.c
 !*.h

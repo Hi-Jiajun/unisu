@@ -73,11 +73,14 @@ REQUIRED_CORE_SYMS = (
     "anon_inode_getfile",
     "fd_install",
     "get_unused_fd_flags",
+    "init_task",
+    "init_user_ns",
     "put_unused_fd",
     "synchronize_rcu",
     "security_cred_getsecid",
     "security_secid_to_secctx",
     "security_release_secctx",
+    "task_active_pid_ns",
 )
 REQUIRED_KPROBE_BRANCH_SYMS = (
     "register_kprobe",
@@ -85,9 +88,24 @@ REQUIRED_KPROBE_BRANCH_SYMS = (
     "task_work_add",
 )
 REQUIRED_PRCTL_HOOK_BRANCH_SYMS = (
-    "unisu_register_prctl_hook",
-    "unisu_unregister_prctl_hook",
+    "omnisu_register_prctl_hook",
+    "omnisu_unregister_prctl_hook",
 )
+
+# Canonical same-signature vmlinux KCFI reference symbols for module kernel callbacks.
+# Clang ThinLTO emits 4-byte KCFI typeid preambles immediately preceding each address-taken
+# function instead of ABS __kcfi_typeid_* symbols for module-local callbacks.
+KO_CALLBACK_KCFI_SIGNATURE_REFS: dict[str, tuple[str, ...]] = {
+    "init_module": ("__kcfi_typeid_dm_interface_init", "__kcfi_typeid_bpf_lsm_uring_allowed"),
+    "cleanup_module": ("__kcfi_typeid__cpu_resume", "__kcfi_typeid_bpf_lsm_initramfs_populated"),
+    "omnisu_anon_ioctl": ("__kcfi_typeid_blkdev_ioctl", "__kcfi_typeid_compat_ptr_ioctl"),
+    "omnisu_anon_compat_ioctl": ("__kcfi_typeid_compat_blkdev_ioctl", "__kcfi_typeid_compat_ptr_ioctl"),
+    "omnisu_anon_release": ("__kcfi_typeid_generic_file_open", "__kcfi_typeid_nonseekable_open"),
+    "free_prof_rcu": ("__kcfi_typeid___put_task_struct_rcu_cb", "__kcfi_typeid_audit_free_rule_rcu"),
+    "free_mount_rcu": ("__kcfi_typeid___put_task_struct_rcu_cb", "__kcfi_typeid_audit_free_rule_rcu"),
+    "free_sepol_rule_rcu": ("__kcfi_typeid___put_task_struct_rcu_cb", "__kcfi_typeid_audit_free_rule_rcu"),
+    "omnisu_prctl_task_work": ("__kcfi_typeid___put_task_struct_rcu_cb", "__kcfi_typeid_audit_free_rule_rcu"),
+}
 
 
 def parse_kconfig_flags(config_path: Path) -> dict[str, str]:
@@ -347,7 +365,7 @@ def validate_module_symvers(
     req_syms = REQUIRED_CORE_SYMS + branch_syms
     missing_syms = [s for s in req_syms if s not in entries]
     if missing_syms:
-        branch_tag = "CONFIG_UNISU_PRCTL_HOOK=y" if prctl_hook_enabled else "kprobe (CONFIG_UNISU_PRCTL_HOOK=n)"
+        branch_tag = "CONFIG_OMNISU_PRCTL_HOOK=y" if prctl_hook_enabled else "kprobe (CONFIG_OMNISU_PRCTL_HOOK=n)"
         raise ValueError(
             f"Module.symvers configuration/baseline mismatch in {symvers_path} for {branch_tag}: "
             f"missing required kernel exports {missing_syms}. "
@@ -422,17 +440,18 @@ def resolve_build_config(args: argparse.Namespace) -> dict[str, object]:
     else:
         expect_vermagic = str(preset["vermagic"])
 
-    clang_raw = args.clang_dir or os.environ.get("CLANG_BIN") or os.environ.get("UNISU_LLVM_ROOT") or ""
+    clang_raw = args.clang_dir or os.environ.get("CLANG_BIN") or os.environ.get("OMNISU_LLVM_ROOT") or ""
     clang_bin = _resolve_clang_bin(clang_raw)
-    kernel_src = args.kernel_src or os.environ.get("UNISU_KSRC") or ""
-    kbuild_out = args.kbuild_out or os.environ.get("UNISU_KBUILD_OUT") or ""
-    base_config = args.base_config or os.environ.get("UNISU_BASE_CONFIG") or ""
-    ksym_whitelist = args.ksym_whitelist or os.environ.get("UNISU_KSYM_WHITELIST") or ""
-    vmlinux_symvers = args.vmlinux_symvers or os.environ.get("UNISU_VMLINUX_SYMVERS") or ""
+    kernel_src = args.kernel_src or os.environ.get("OMNISU_KSRC") or ""
+    kbuild_out = args.kbuild_out or os.environ.get("OMNISU_KBUILD_OUT") or ""
+    base_config = args.base_config or os.environ.get("OMNISU_BASE_CONFIG") or ""
+    ksym_whitelist = args.ksym_whitelist or os.environ.get("OMNISU_KSYM_WHITELIST") or ""
+    vmlinux_symvers = args.vmlinux_symvers or os.environ.get("OMNISU_VMLINUX_SYMVERS") or ""
+    vmlinux_kcfi_typeids = args.vmlinux_kcfi_typeids or os.environ.get("OMNISU_VMLINUX_KCFI_TYPEIDS") or ""
     expect_ml_crc_raw = (
         args.expect_module_layout_crc
         if args.expect_module_layout_crc is not None
-        else os.environ.get("UNISU_EXPECT_MODULE_LAYOUT_CRC", "")
+        else os.environ.get("OMNISU_EXPECT_MODULE_LAYOUT_CRC", "")
     )
     expect_ml_crc = _normalize_crc_hex(expect_ml_crc_raw, "--expect-module-layout-crc") if expect_ml_crc_raw else ""
 
@@ -478,6 +497,7 @@ def resolve_build_config(args: argparse.Namespace) -> dict[str, object]:
         "base_config": base_config,
         "ksym_whitelist": ksym_whitelist,
         "vmlinux_symvers": vmlinux_symvers,
+        "vmlinux_kcfi_typeids": vmlinux_kcfi_typeids,
         "extra_symvers": list(args.extra_symvers or []),
         "clang_bin": clang_bin,
         "work_dir": work_dir,
@@ -619,6 +639,95 @@ def _extract_modinfo_kv(ko_path: Path) -> list[tuple[str, str]]:
     raise RuntimeError(f".modinfo section missing in {ko_path}")
 
 
+def _parse_kcfi_typeids_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        cols = s.split()
+        if len(cols) >= 2 and cols[0].startswith("__kcfi_typeid_"):
+            out[cols[0]] = _normalize_crc_hex(cols[1], "vmlinux_kcfi_typeids")
+    return out
+
+
+def _extract_versions_crcs(ko_path: Path) -> dict[str, str]:
+    import struct
+
+    blob = ko_path.read_bytes()
+    if len(blob) < 64:
+        return {}
+    e_shoff = struct.unpack_from("<Q", blob, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", blob, 58)
+    shdrs = [struct.unpack_from("<IIQQQQIIQQ", blob, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    shstr_off, shstr_sz = shdrs[e_shstrndx][4], shdrs[e_shstrndx][5]
+    shstr = blob[shstr_off:shstr_off + shstr_sz]
+    out: dict[str, str] = {}
+    for sh in shdrs:
+        end = shstr.find(b"\0", sh[0])
+        sname = shstr[sh[0]:end].decode("ascii", "replace")
+        if sname == "__versions":
+            raw = blob[sh[4]:sh[4] + sh[5]]
+            for off in range(0, len(raw) - 63, 64):
+                crc = struct.unpack_from("<Q", raw, off)[0] & 0xFFFFFFFF
+                name = raw[off + 8:off + 64].split(b"\0", 1)[0].decode("ascii", "replace")
+                if name:
+                    out[name] = f"0x{crc:08x}"
+            return out
+    return out
+
+
+def _extract_ko_func_kcfi_preambles(ko_path: Path) -> dict[str, str]:
+    """Extract 4-byte ARM64 KCFI preamble words immediately before STT_FUNC symbols."""
+    import struct
+
+    blob = ko_path.read_bytes()
+    if len(blob) < 64 or blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
+        return {}
+    e_shoff = struct.unpack_from("<Q", blob, 40)[0]
+    e_shentsize, e_shnum, _e_shstrndx = struct.unpack_from("<HHH", blob, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0:
+        return {}
+    if e_shoff + e_shnum * e_shentsize > len(blob):
+        return {}
+
+    shdrs = [struct.unpack_from("<IIQQQQIIQQ", blob, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    symtab_sh = next((sh for sh in shdrs if sh[1] == 2), None)  # SHT_SYMTAB
+    if symtab_sh is None:
+        return {}
+    str_idx = symtab_sh[6]
+    if str_idx <= 0 or str_idx >= e_shnum:
+        return {}
+    str_sh = shdrs[str_idx]
+    if str_sh[4] + str_sh[5] > len(blob) or symtab_sh[4] + symtab_sh[5] > len(blob):
+        return {}
+    strtab = blob[str_sh[4]:str_sh[4] + str_sh[5]]
+    symraw = blob[symtab_sh[4]:symtab_sh[4] + symtab_sh[5]]
+    entsize = symtab_sh[9] if symtab_sh[9] >= 24 else 24
+
+    out: dict[str, str] = {}
+    for off in range(0, len(symraw) - entsize + 1, entsize):
+        st_name, st_info, _st_other, st_shndx, st_value, _st_size = struct.unpack_from("<IBBHQQ", symraw, off)
+        if (st_info & 0xF) != 2:  # STT_FUNC
+            continue
+        if st_shndx == 0 or st_shndx >= e_shnum or st_value < 4:
+            continue
+        sec = shdrs[st_shndx]
+        if (sec[2] & 0x4) == 0:  # SHF_EXECINSTR
+            continue
+        pre_pos = sec[4] + st_value - 4
+        if pre_pos < sec[4] or pre_pos + 4 > len(blob):
+            continue
+        if st_name >= len(strtab):
+            continue
+        end = strtab.find(b"\0", st_name)
+        name = strtab[st_name:(end if end != -1 else len(strtab))].decode("ascii", "replace")
+        if name:
+            word = struct.unpack_from("<I", blob, pre_pos)[0]
+            out[name] = f"0x{word:08x}"
+    return out
+
+
 def audit_ko_elf(
     ko_path: Path,
     clang_bin: Path,
@@ -626,6 +735,9 @@ def audit_ko_elf(
     expect_tm_sz: int,
     max_stack_frame: int,
     env: dict[str, str],
+    *,
+    vmlinux_kcfi_map: dict[str, str] | None = None,
+    expect_module_layout_crc: str = "",
 ) -> dict[str, object]:
     modinfo = _extract_modinfo_kv(ko_path)
     vermagics = [v for k, v in modinfo if k == "vermagic"]
@@ -655,6 +767,7 @@ def audit_ko_elf(
     syms = _run([str(readelf), "--elf-output-style=GNU", "-s", str(ko_path)], env=env)
     weak_undef: list[str] = []
     undef_syms: list[str] = []
+    ko_kcfi_ids: dict[str, str] = {}
     for ln in syms.splitlines():
         cols = ln.split()
         if len(cols) >= 8 and cols[6] == "UND":
@@ -663,8 +776,48 @@ def audit_ko_elf(
             undef_syms.append(name)
             if bind == "WEAK":
                 weak_undef.append(name)
+        elif len(cols) >= 8 and cols[6] == "ABS" and cols[7].startswith("__kcfi_typeid_"):
+            ko_kcfi_ids[cols[7]] = f"0x{int(cols[1], 16) & 0xFFFFFFFF:08x}"
     if weak_undef:
         raise RuntimeError(f"Weak undefined symbols not permitted: {weak_undef}")
+
+    kcfi_mismatches: list[str] = []
+    kcfi_preamble_checks: dict[str, dict[str, str]] = {}
+    if vmlinux_kcfi_map is not None:
+        for sym, val in sorted(ko_kcfi_ids.items()):
+            if sym in vmlinux_kcfi_map and vmlinux_kcfi_map[sym] != val:
+                kcfi_mismatches.append(f"{sym}: ko={val} != vmlinux={vmlinux_kcfi_map[sym]}")
+        ko_preambles = _extract_ko_func_kcfi_preambles(ko_path)
+        for cb_name, ref_syms in sorted(KO_CALLBACK_KCFI_SIGNATURE_REFS.items()):
+            if cb_name not in ko_preambles:
+                continue
+            ref_sym = next((r for r in ref_syms if r in vmlinux_kcfi_map), None)
+            if ref_sym is None:
+                continue
+            got = ko_preambles[cb_name]
+            want = vmlinux_kcfi_map[ref_sym]
+            kcfi_preamble_checks[cb_name] = {
+                "preamble": got,
+                "vmlinux_ref": ref_sym,
+                "expected": want,
+            }
+            if got != want:
+                kcfi_mismatches.append(f"preamble:{cb_name}: ko={got} != {ref_sym}={want}")
+        if kcfi_mismatches:
+            raise RuntimeError(f"KCFI typeid mismatches in {ko_path.name}: {kcfi_mismatches[:5]}")
+        if len(ko_kcfi_ids) + len(kcfi_preamble_checks) == 0:
+            raise RuntimeError(
+                f"KCFI verification enabled for {ko_path.name} but verified 0 ABS typeids and 0 callback preambles"
+            )
+
+    ver_crcs = _extract_versions_crcs(ko_path)
+    ko_ml_crc = ver_crcs.get("module_layout", "")
+    if expect_module_layout_crc:
+        want_ml = _normalize_crc_hex(expect_module_layout_crc, "expect_module_layout_crc")
+        if ko_ml_crc != want_ml:
+            raise RuntimeError(
+                f"__versions module_layout CRC mismatch in {ko_path.name}: got={ko_ml_crc!r} expected={want_ml!r}"
+            )
 
     dis = _run([str(objdump), "-d", str(ko_path)], env=env)
     cur_fn = "<unknown>"
@@ -693,6 +846,14 @@ def audit_ko_elf(
         "weak_undef_symbols": weak_undef,
         "undef_symbol_count": len(undef_syms),
         "undef_symbols": sorted(set(undef_syms)),
+        "module_layout_crc_in_ko": ko_ml_crc,
+        "versions_entry_count": len(ver_crcs),
+        "kcfi_checked": vmlinux_kcfi_map is not None,
+        "kcfi_typeid_count": len(ko_kcfi_ids) + len(kcfi_preamble_checks),
+        "kcfi_abs_typeid_count": len(ko_kcfi_ids),
+        "kcfi_preamble_verified_count": len(kcfi_preamble_checks),
+        "kcfi_preamble_checks": kcfi_preamble_checks,
+        "kcfi_mismatches": kcfi_mismatches,
         "max_stack_frame_bytes": max_frame,
         "max_stack_frame_func": max_fn,
     }
@@ -728,7 +889,7 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
     env["PATH"] = f"{clang_bin}:{env.get('PATH', '')}"
     env["LIBCLANG_PATH"] = str(clang_bin.parent / "lib")
     env["KBUILD_BUILD_USER"] = env.get("KBUILD_BUILD_USER", "builder")
-    env["KBUILD_BUILD_HOST"] = env.get("KBUILD_BUILD_HOST", "unisu-build")
+    env["KBUILD_BUILD_HOST"] = env.get("KBUILD_BUILD_HOST", "omnisu-build")
     env["KBUILD_BUILD_TIMESTAMP"] = env.get("KBUILD_BUILD_TIMESTAMP", "Thu Jan  1 00:00:00 UTC 1970")
     env["KBUILD_BUILD_VERSION"] = env.get("KBUILD_BUILD_VERSION", "1")
     env["SOURCE_DATE_EPOCH"] = env.get("SOURCE_DATE_EPOCH", "1764547200")
@@ -744,6 +905,14 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
     vmlinux_symvers = Path(str(cfg["vmlinux_symvers"])).expanduser().resolve() if cfg["vmlinux_symvers"] else None
     if vmlinux_symvers and not vmlinux_symvers.is_file():
         raise FileNotFoundError(f"vmlinux symvers missing: {vmlinux_symvers}")
+    vmlinux_kcfi_path = (
+        Path(str(cfg["vmlinux_kcfi_typeids"])).expanduser().resolve()
+        if cfg.get("vmlinux_kcfi_typeids")
+        else None
+    )
+    if vmlinux_kcfi_path and not vmlinux_kcfi_path.is_file():
+        raise FileNotFoundError(f"vmlinux KCFI typeids missing: {vmlinux_kcfi_path}")
+    vmlinux_kcfi_map = _parse_kcfi_typeids_file(vmlinux_kcfi_path) if vmlinux_kcfi_path else None
 
     # Mandatory fail-closed preflight BEFORE running make modules_prepare / MODPOST
     preflight_cfg_path = (
@@ -753,7 +922,7 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
     )
     preflight_flags = parse_kconfig_flags(preflight_cfg_path)
     preflight_modversions = preflight_flags.get("CONFIG_MODVERSIONS") == "y"
-    preflight_prctl_hook = preflight_flags.get("CONFIG_UNISU_PRCTL_HOOK") == "y"
+    preflight_prctl_hook = preflight_flags.get("CONFIG_OMNISU_PRCTL_HOOK") == "y"
     symvers_gate: dict[str, object] = {
         "status": READINESS_PREPARE_ONLY,
         "modversions_enabled": preflight_modversions,
@@ -836,7 +1005,7 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
         # Re-check effective post-olddefconfig .config flags before proceeding to module compilation
         eff_flags = parse_kconfig_flags(pass_kout / ".config")
         eff_modversions = eff_flags.get("CONFIG_MODVERSIONS") == "y"
-        eff_prctl_hook = eff_flags.get("CONFIG_UNISU_PRCTL_HOOK") == "y"
+        eff_prctl_hook = eff_flags.get("CONFIG_OMNISU_PRCTL_HOOK") == "y"
 
         if prepare_only:
             if vmlinux_symvers is not None:
@@ -897,13 +1066,20 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
         make_cmd = [
             "make", "-C", str(ksrc), f"O={pass_kout}",
             "ARCH=arm64", "LLVM=1", "LOCALVERSION=", "KBUILD_GENDWARFKSYMS_STABLE=1",
+            "KBUILD_MODPOST_WARN=",
             f"M={pass_mod}",
         ]
         if extra_symvers:
             make_cmd.append(f"KBUILD_EXTRA_SYMBOLS={' '.join(extra_symvers)}")
         make_cmd.append(f"KCFLAGS={cfg['kcflags']}")
         make_cmd.extend([f"-j{cfg['jobs']}", "modules"])
-        _run(make_cmd, env=env)
+        mod_out = _run(make_cmd, env=env)
+        modpost_bad = [
+            ln for ln in mod_out.splitlines()
+            if ("modpost:" in ln.lower() and ("undefined!" in ln.lower() or "warning:" in ln.lower()))
+        ]
+        if modpost_bad:
+            raise RuntimeError(f"MODPOST reported undefined/warning symbols under strict gate: {modpost_bad[:5]}")
 
         built_kos = sorted(pass_mod.rglob(f"{kmod_name}.ko"))
         if len(built_kos) != 1:
@@ -916,6 +1092,8 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
             int(cfg["expect_this_module_size"]),
             int(cfg["max_stack_frame"]),
             env,
+            vmlinux_kcfi_map=vmlinux_kcfi_map,
+            expect_module_layout_crc=str(symvers_gate.get("module_layout_crc", "") or expect_ml_crc),
         )
         pass_hashes.append(_sha256_file(ko))
         final_ko = ko
@@ -977,8 +1155,8 @@ def build_and_verify(cfg: dict[str, object]) -> dict[str, object]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Build and gate the UniSU out-of-tree Linux 6.18 module.")
-    ap.add_argument("--repo-root", default=None, help="Path to UniSU repository root.")
+    ap = argparse.ArgumentParser(description="Build and gate the OmniSU out-of-tree Linux 6.18 module.")
+    ap.add_argument("--repo-root", default=None, help="Path to OmniSU repository root.")
     ap.add_argument("--baseline", choices=sorted(BASELINE_PRESETS.keys()), default="6.18.32-4k",
                     help="Target kernel/KMI baseline preset (default: 6.18.32-4k).")
     ap.add_argument("--kernel-src", default=None, help="Read-only Linux 6.18 kernel source tree.")
@@ -986,14 +1164,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--base-config", default=None, help="Base kernel .config if preparing kbuild tree cleanly.")
     ap.add_argument("--ksym-whitelist", default=None, help="Optional UNUSED_KSYMS_WHITELIST file.")
     ap.add_argument("--vmlinux-symvers", default=None, help="Optional vmlinux Module.symvers override.")
+    ap.add_argument("--vmlinux-kcfi-typeids", default=None, help="Optional vmlinux KCFI typeid table for 0-mismatch verification.")
     ap.add_argument("--extra-symvers", action="append", default=[], help="Additional Module.symvers files.")
     ap.add_argument("--clang-dir", default=None, help="Clang/LLVM toolchain root or bin directory.")
     ap.add_argument("--krelease", default=None, help="Expected kernel.release string (e.g. 6.18.67-4k).")
     ap.add_argument("--localversion", default=None, help="Override CONFIG_LOCALVERSION (default preset -4k).")
-    ap.add_argument("--kmod-name", default="unisu_kmod", help="Module filename stem without .ko.")
+    ap.add_argument("--kmod-name", default="omnisu", help="Module filename stem without .ko.")
     ap.add_argument("--expect-vermagic", default=None, help="Exact expected .modinfo vermagic string.")
     ap.add_argument("--expect-module-layout-crc", "--expected-module-layout-crc", dest="expect_module_layout_crc", default=None,
-                    help="Optional expected 32-bit hex CRC for vmlinux module_layout (or UNISU_EXPECT_MODULE_LAYOUT_CRC).")
+                    help="Optional expected 32-bit hex CRC for vmlinux module_layout (or OMNISU_EXPECT_MODULE_LAYOUT_CRC).")
     ap.add_argument("--expect-this-module-size", default=None, help="Exact .gnu.linkonce.this_module size (0 disables).")
     ap.add_argument("--prepare-only", action="store_true",
                     help="Only prepare kernel output tree (olddefconfig + modules_prepare) without building modules.")
@@ -1024,14 +1203,14 @@ def main(argv: list[str] | None = None) -> int:
     report = build_and_verify(cfg)
     if report.get("build_readiness") == READINESS_PREPARE_ONLY:
         print(
-            f"UNISU_KMOD_PREPARE_PASS readiness={report['build_readiness']} "
+            f"OMNISU_KMOD_PREPARE_PASS readiness={report['build_readiness']} "
             f"baseline={report['baseline']} krel={report['observed_kernel_release']} "
             f"kout={report['prepared_kbuild_out']}"
         )
         return 0
     eg = report["elf_gate"]
     print(
-        f"UNISU_KMOD_BUILD_PASS readiness={report['build_readiness']} "
+        f"OMNISU_KMOD_BUILD_PASS readiness={report['build_readiness']} "
         f"baseline={report['baseline']} "
         f"krel={report['observed_kernel_release']} r1_eq_r2={report['reproducible_r1_eq_r2']} "
         f"tm={eg['this_module_size_hex']} max_stack={eg['max_stack_frame_bytes']}B "  # type: ignore[index]

@@ -1,7 +1,7 @@
 {
   "summary": {
     "app": {
-      "bundleName": "com.uniohos.unisu",
+      "bundleName": "org.omnisu.manager",
       "bundleType": "app",
       "version": {
         "code": 20000,

@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 #include "spawnisk_internal.h"
-#include "unisu_elf_aps2.h"
+#include "omnisu_elf_aps2.h"
 
 #ifndef R_AARCH64_GLOB_DAT
 #define R_AARCH64_GLOB_DAT  1025U
@@ -424,7 +424,7 @@ static int phdr_iter_cb(struct dl_phdr_info *info, size_t size, void *data)
         if (rela && relasz > 0U)
             scan_rela_table(rela, relasz, &rc);
         if (android_rela && android_relasz >= 6U)
-            (void)unisu_aps2_decode_rela(android_rela, android_relasz, process_one_reloc_locked, &rc);
+            (void)omnisu_aps2_decode_rela(android_rela, android_relasz, process_one_reloc_locked, &rc);
     }
 
     return 0;

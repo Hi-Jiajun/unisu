@@ -3,7 +3,7 @@
  * arkposed_mgr_ondevice_test.c - Live AArch64 OHOS Musl Verification Harness
  * for Phase 4:
  *   Suite 13: libarkposed_core.z.so Onion Interceptor Chain + Spawnisk v1 Bridge
- *   Suite 14: libunisu_mgr_napi.z.so N-API Constructor + Live Kernel Governance
+ *   Suite 14: libomnisu_mgr_napi.z.so N-API Constructor + Live Kernel Governance
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -23,10 +23,10 @@
 
 #include "arkposed_api.h"
 #include "spawnisk_api.h"
-#include "unisu_config_io.h"
-#include "unisu_ctl_client.h"
-#include "unisu_uapi.h"
-#include "unisu_test_hap_builder.h"
+#include "omnisu_config_io.h"
+#include "omnisu_ctl_client.h"
+#include "omnisu_uapi.h"
+#include "omnisu_test_hap_builder.h"
 
 struct mock_napi_module {
     int          nm_version;
@@ -81,7 +81,7 @@ typedef int (*fn_ark_unhook_merge_t)(uint64_t);
 static fn_ark_abc_splice_t g_live_splice_fn = NULL;
 
 static char g_lib_dir[256] = "/lib";
-static char g_work_dir[256] = "/data/uniohos";
+static char g_work_dir[256] = "/data/omnisu";
 static bool g_custom_lib_dir = false;
 static bool g_custom_work_dir = false;
 static bool g_skip_kmod = false;
@@ -182,14 +182,14 @@ static void rmdir_up_to(const char *leaf_dir, const char *stop_dir)
 
 static void maybe_reexec_with_lib_dir(int argc, char **argv)
 {
-    const char *reexec = getenv("_UNISU_TEST_LD_REEXEC");
+    const char *reexec = getenv("_OMNISU_TEST_LD_REEXEC");
     const char *cur_ld;
     size_t lib_len;
     char new_ld[1024];
 
     (void)argc;
     if (reexec && strcmp(reexec, "1") == 0) {
-        (void)unsetenv("_UNISU_TEST_LD_REEXEC");
+        (void)unsetenv("_OMNISU_TEST_LD_REEXEC");
         return;
     }
     if (!g_custom_lib_dir)
@@ -209,13 +209,13 @@ static void maybe_reexec_with_lib_dir(int argc, char **argv)
             return;
     }
     if (setenv("LD_LIBRARY_PATH", new_ld, 1) != 0 ||
-        setenv("_UNISU_TEST_LD_REEXEC", "1", 1) != 0)
+        setenv("_OMNISU_TEST_LD_REEXEC", "1", 1) != 0)
         return;
 
     (void)execv("/proc/self/exe", argv);
     if (argv && argv[0] && argv[0][0] != '\0')
         (void)execvp(argv[0], argv);
-    (void)unsetenv("_UNISU_TEST_LD_REEXEC");
+    (void)unsetenv("_OMNISU_TEST_LD_REEXEC");
 }
 
 static int parse_bool_env(const char *name, bool *out_val)
@@ -248,13 +248,13 @@ static int resolve_stage_asset(const char *filename, char *dst, size_t cap)
         if (join_path(dst, cap, g_lib_dir, filename) == 0 && access(dst, R_OK) == 0)
             return 0;
     }
-    return join_path(dst, cap, "/data/service/el1/public/unisu", filename);
+    return join_path(dst, cap, "/data/service/el1/public/omnisu", filename);
 }
 
 static void print_usage(const char *prog)
 {
     printf("Usage: %s [--lib-dir <dir>] [--work-dir <dir>] [--skip-kmod] [--help]\n"
-           "Env overrides: UNISU_TEST_LIB_DIR, UNISU_TEST_WORK_DIR, UNISU_TEST_SKIP_KMOD=1\n",
+           "Env overrides: OMNISU_TEST_LIB_DIR, OMNISU_TEST_WORK_DIR, OMNISU_TEST_SKIP_KMOD=1\n",
            prog ? prog : "arkposed_mgr_ondevice_test");
 }
 
@@ -328,27 +328,27 @@ static int parse_cli_and_env(int argc, char **argv, bool *out_help)
     }
 
     if (!cli_has_lib) {
-        const char *env_lib = getenv("UNISU_TEST_LIB_DIR");
+        const char *env_lib = getenv("OMNISU_TEST_LIB_DIR");
         if (env_lib && env_lib[0] != '\0') {
             if (validate_and_copy_dir(env_lib, g_lib_dir, sizeof(g_lib_dir), 200U) != 0) {
-                fprintf(stderr, "Invalid UNISU_TEST_LIB_DIR: '%s'\n", env_lib);
+                fprintf(stderr, "Invalid OMNISU_TEST_LIB_DIR: '%s'\n", env_lib);
                 return -EINVAL;
             }
             g_custom_lib_dir = true;
         }
     }
     if (!cli_has_work) {
-        const char *env_work = getenv("UNISU_TEST_WORK_DIR");
+        const char *env_work = getenv("OMNISU_TEST_WORK_DIR");
         if (env_work && env_work[0] != '\0') {
             if (validate_and_copy_dir(env_work, g_work_dir, sizeof(g_work_dir), 180U) != 0) {
-                fprintf(stderr, "Invalid UNISU_TEST_WORK_DIR: '%s'\n", env_work);
+                fprintf(stderr, "Invalid OMNISU_TEST_WORK_DIR: '%s'\n", env_work);
                 return -EINVAL;
             }
             g_custom_work_dir = true;
         }
     }
     if (!cli_has_skip) {
-        if (parse_bool_env("UNISU_TEST_SKIP_KMOD", &g_skip_kmod) != 0)
+        if (parse_bool_env("OMNISU_TEST_SKIP_KMOD", &g_skip_kmod) != 0)
             return -EINVAL;
     }
     return 0;
@@ -541,16 +541,16 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
     bool hdc_dirty = false;
     bool prof_dirty = false;
 
-    if (join_path(mgr_so, sizeof(mgr_so), g_lib_dir, "libunisu_mgr_napi.so") != 0 ||
-        join_path(tmp_conf, sizeof(tmp_conf), g_work_dir, "unisu/config/mgr_test_hdc.conf") != 0 ||
-        join_path(hmac_key_p, sizeof(hmac_key_p), g_work_dir, "unisu/config/.hmac.key") != 0 ||
+    if (join_path(mgr_so, sizeof(mgr_so), g_lib_dir, "libomnisu_mgr_napi.so") != 0 ||
+        join_path(tmp_conf, sizeof(tmp_conf), g_work_dir, "omnisu/config/mgr_test_hdc.conf") != 0 ||
+        join_path(hmac_key_p, sizeof(hmac_key_p), g_work_dir, "omnisu/config/.hmac.key") != 0 ||
         join_path(mods_dir, sizeof(mods_dir), g_work_dir, "modules") != 0 ||
         join_path(mod_dir, sizeof(mod_dir), g_work_dir, "modules/mgr_demo_mod") != 0 ||
         join_path(mod_dis, sizeof(mod_dis), g_work_dir, "modules/mgr_demo_mod/disable") != 0 ||
         join_path(mod_spw_dir, sizeof(mod_spw_dir), g_work_dir, "modules/mgr_demo_mod/spawnisk") != 0 ||
         join_path(mod_scope, sizeof(mod_scope), g_work_dir, "modules/mgr_demo_mod/spawnisk/scope.conf") != 0 ||
-        join_path(hap_p, sizeof(hap_p), g_work_dir, "unisu/config/mgr_s3_test.hap") != 0 ||
-        join_path(ca_p, sizeof(ca_p), g_work_dir, "unisu/config/mgr_s3_ca.der") != 0)
+        join_path(hap_p, sizeof(hap_p), g_work_dir, "omnisu/config/mgr_s3_test.hap") != 0 ||
+        join_path(ca_p, sizeof(ca_p), g_work_dir, "omnisu/config/mgr_s3_ca.der") != 0)
         return -1;
 
     g_registered_napi_name[0] = '\0';
@@ -559,17 +559,17 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
         fprintf(stderr, "Suite 14 dlopen %s failed: %s\n", mgr_so, dlerror());
         return -1;
     }
-    if (strcmp(g_registered_napi_name, "unisu_mgr_napi") != 0) {
+    if (strcmp(g_registered_napi_name, "omnisu_mgr_napi") != 0) {
         fprintf(stderr, "Suite 14 N-API constructor did not register module: '%s'\n", g_registered_napi_name);
         return -2;
     }
 
-    f_status = (fn_mgr_status_t)dlsym(h, "unisu_mgr_get_status_json");
-    f_hdc = (fn_mgr_hdc_t)dlsym(h, "unisu_mgr_set_hdc_mode");
-    f_prof = (fn_mgr_prof_t)dlsym(h, "unisu_mgr_upsert_profile");
-    f_mod = (fn_mgr_mod_t)dlsym(h, "unisu_mgr_set_module_enabled");
-    f_scope = (fn_mgr_scope_t)dlsym(h, "unisu_mgr_set_module_scope");
-    f_vhap = (fn_mgr_verify_hap_t)dlsym(h, "unisu_mgr_verify_hap_json");
+    f_status = (fn_mgr_status_t)dlsym(h, "omnisu_mgr_get_status_json");
+    f_hdc = (fn_mgr_hdc_t)dlsym(h, "omnisu_mgr_set_hdc_mode");
+    f_prof = (fn_mgr_prof_t)dlsym(h, "omnisu_mgr_upsert_profile");
+    f_mod = (fn_mgr_mod_t)dlsym(h, "omnisu_mgr_set_module_enabled");
+    f_scope = (fn_mgr_scope_t)dlsym(h, "omnisu_mgr_set_module_scope");
+    f_vhap = (fn_mgr_verify_hap_t)dlsym(h, "omnisu_mgr_verify_hap_json");
     if (!f_status || !f_hdc || !f_prof || !f_mod)
         return -3;
     if (!f_scope || !f_vhap)
@@ -578,14 +578,14 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
     if (g_skip_kmod) {
         printf("[SKIP_NO_KMOD] Suite 14-K: kernel governance ioctl skipped (--skip-kmod)\n");
     } else {
-        int krc = f_hdc(NULL, tmp_conf, UNISU_HDC_MODE_TTL, 45U, 2U);
+        int krc = f_hdc(NULL, tmp_conf, OMNISU_HDC_MODE_TTL, 45U, 2U);
         if (krc != 0) {
             fprintf(stderr, "Suite 14-K f_hdc(TTL) failed rc=%d\n", krc);
             rc = -4;
             goto cleanup_s14;
         }
         hdc_dirty = true;
-        krc = f_prof(NULL, demo_uid, "com.uniohos.mgr.demo", false, true, 0ULL);
+        krc = f_prof(NULL, demo_uid, "org.omnisu.mgr.demo", false, true, 0ULL);
         if (krc != 0) {
             fprintf(stderr, "Suite 14-K f_prof failed rc=%d\n", krc);
             rc = -5;
@@ -603,27 +603,27 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
         }
 
         /* Verify cross-compatibility: Manager N-API persisted PERMANENT HMAC-SHA256 config readable by CLI */
-        if (f_hdc(NULL, tmp_conf, UNISU_HDC_MODE_PERMANENT, 0U, 0U) != 0) {
+        if (f_hdc(NULL, tmp_conf, OMNISU_HDC_MODE_PERMANENT, 0U, 0U) != 0) {
             rc = -8;
             goto cleanup_s14;
         }
         {
             bool perm_loaded = false;
-            if (unisu_hdc_conf_load(tmp_conf, NULL, &perm_loaded) != 0 || !perm_loaded) {
+            if (omnisu_hdc_conf_load(tmp_conf, NULL, &perm_loaded) != 0 || !perm_loaded) {
                 rc = -14;
                 goto cleanup_s14;
             }
         }
         /* Restore HDC mode to OFF and delete temporary profile */
-        if (f_hdc(NULL, tmp_conf, UNISU_HDC_MODE_OFF, 0U, 0U) != 0) {
+        if (f_hdc(NULL, tmp_conf, OMNISU_HDC_MODE_OFF, 0U, 0U) != 0) {
             rc = -8;
             goto cleanup_s14;
         }
         hdc_dirty = false;
         (void)unlink(tmp_conf);
-        cfd = unisu_open_ctl_fd(NULL, UNISU_ROLE_ROOT_CLI);
+        cfd = omnisu_open_ctl_fd(NULL, OMNISU_ROLE_ROOT_CLI);
         if (cfd >= 0) {
-            (void)ioctl(cfd, UNISU_IOC_DELETE_PROFILE, &demo_uid);
+            (void)ioctl(cfd, OMNISU_IOC_DELETE_PROFILE, &demo_uid);
             close(cfd);
             prof_dirty = false;
         }
@@ -661,7 +661,7 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
             goto cleanup_s14;
         }
         if (f_scope(mods_dir, "mgr_demo_mod",
-                    "bundle:com.uniohos.mgr.demo\nuid:20020888\n") != 0) {
+                    "bundle:org.omnisu.mgr.demo\nuid:20020888\n") != 0) {
             rc = -17;
             goto cleanup_s14;
         }
@@ -669,7 +669,7 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
         (void)rmdir(mod_spw_dir);
         (void)rmdir(mod_dir);
 
-        hap_len = test_build_signed_hap_container(3U, UNISU_EC_P256, UNISU_HASH_SHA256,
+        hap_len = test_build_signed_hap_container(3U, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                                   0x71U, false, hap_buf, sizeof(hap_buf),
                                                   leaf_sha, ca_buf, &ca_len);
         if (hap_len == 0U || ca_len == 0U) {
@@ -715,11 +715,11 @@ static int run_suite14_mgr_napi_live(bool hmac_key_existed)
 
 cleanup_s14:
     if (hdc_dirty)
-        (void)f_hdc(NULL, tmp_conf, UNISU_HDC_MODE_OFF, 0U, 0U);
+        (void)f_hdc(NULL, tmp_conf, OMNISU_HDC_MODE_OFF, 0U, 0U);
     if (prof_dirty) {
-        cfd = unisu_open_ctl_fd(NULL, UNISU_ROLE_ROOT_CLI);
+        cfd = omnisu_open_ctl_fd(NULL, OMNISU_ROLE_ROOT_CLI);
         if (cfd >= 0) {
-            (void)ioctl(cfd, UNISU_IOC_DELETE_PROFILE, &demo_uid);
+            (void)ioctl(cfd, OMNISU_IOC_DELETE_PROFILE, &demo_uid);
             close(cfd);
         }
     }
@@ -738,9 +738,9 @@ cleanup_s14:
         return -23;
 
     if (g_skip_kmod) {
-        printf("[PASS] Suite 14-U: UniSU Manager N-API Bridge constructor + S3-C verifyHap/setModuleScope userspace (fd_delta=0)\n");
+        printf("[PASS] Suite 14-U: OmniSU Manager N-API Bridge constructor + S3-C verifyHap/setModuleScope userspace (fd_delta=0)\n");
     } else {
-        printf("[PASS] Suite 14: UniSU Manager N-API Bridge constructor + live kernel governance + S3-C verifyHap/setModuleScope\n");
+        printf("[PASS] Suite 14: OmniSU Manager N-API Bridge constructor + live kernel governance + S3-C verifyHap/setModuleScope\n");
     }
     return 0;
 }
@@ -934,8 +934,8 @@ static int run_suite15_s4a_arkposed_dual_track_live(void)
         uint8_t base_abc[1024], patch_abc[1024], bad_abc[1024];
         size_t base_len = 0U, patch_len = 0U;
         const uint8_t ver24[4] = { 24U, 0U, 0U, 0U };
-        const uint8_t pay1[] = "Lcom/uniohos/LiveA;\0Lcom/uniohos/LiveB;\0";
-        const uint8_t pay2[] = "Lcom/uniohos/LivePatch;\0";
+        const uint8_t pay1[] = "Lcom/omnisu/LiveA;\0Lcom/omnisu/LiveB;\0";
+        const uint8_t pay2[] = "Lcom/omnisu/LivePatch;\0";
         struct live_merge_udata ud;
         uint32_t ec = 0U, pc = 0U, ll = 0U, lc = 0U, lcs = 0U;
 
@@ -1017,26 +1017,26 @@ static int run_suite16_s4bc_manager_hap_and_strict_anchor_live(void)
     uint8_t *raw;
     int fd;
 
-    if (resolve_stage_asset("UniSUManager.hap", hap_p, sizeof(hap_p)) != 0 ||
-        resolve_stage_asset("unisu_root_ca.der", ca_p, sizeof(ca_p)) != 0 ||
-        join_path(tamper_p, sizeof(tamper_p), g_work_dir, "unisu/config/s4_tampered_mgr.hap") != 0 ||
-        join_path(mgr_so, sizeof(mgr_so), g_lib_dir, "libunisu_mgr_napi.so") != 0)
+    if (resolve_stage_asset("OmniSUManager.hap", hap_p, sizeof(hap_p)) != 0 ||
+        resolve_stage_asset("omnisu_root_ca.der", ca_p, sizeof(ca_p)) != 0 ||
+        join_path(tamper_p, sizeof(tamper_p), g_work_dir, "omnisu/config/s4_tampered_mgr.hap") != 0 ||
+        join_path(mgr_so, sizeof(mgr_so), g_lib_dir, "libomnisu_mgr_napi.so") != 0)
         return -1;
 
     if (access(hap_p, R_OK) != 0 || access(ca_p, R_OK) != 0) {
-        fprintf(stderr, "Suite 16 missing staged UniSUManager.hap (%s) or root CA (%s)\n", hap_p, ca_p);
+        fprintf(stderr, "Suite 16 missing staged OmniSUManager.hap (%s) or root CA (%s)\n", hap_p, ca_p);
         return -1;
     }
     h_mgr = dlopen(mgr_so, RTLD_NOW);
     if (!h_mgr)
         return -2;
-    f_vopts = (fn_mgr_verify_hap_opts_t)dlsym(h_mgr, "unisu_mgr_verify_hap_opts_json");
+    f_vopts = (fn_mgr_verify_hap_opts_t)dlsym(h_mgr, "omnisu_mgr_verify_hap_opts_json");
     if (!f_vopts)
         return -3;
 
     /* 1. Strict require_root_ca without CA -> -EACCES (isolate from any installed default CA) */
     {
-        const char *old_def_ca = getenv("UNISU_DEFAULT_ROOT_CA_DER");
+        const char *old_def_ca = getenv("OMNISU_DEFAULT_ROOT_CA_DER");
         char saved_def_ca[384];
         bool had_def_ca = false;
         char missing_ca[384];
@@ -1047,14 +1047,14 @@ static int run_suite16_s4bc_manager_hap_and_strict_anchor_live(void)
             had_def_ca = true;
         }
         if (join_path(missing_ca, sizeof(missing_ca), g_work_dir,
-                      "unisu/config/.nonexistent_missing_root_ca.der") != 0)
+                      "omnisu/config/.nonexistent_missing_root_ca.der") != 0)
             return -4;
-        (void)setenv("UNISU_DEFAULT_ROOT_CA_DER", missing_ca, 1);
+        (void)setenv("OMNISU_DEFAULT_ROOT_CA_DER", missing_ca, 1);
         no_ca_rc = f_vopts(hap_p, NULL, true, 1796515200LL, json_buf, sizeof(json_buf));
         if (had_def_ca)
-            (void)setenv("UNISU_DEFAULT_ROOT_CA_DER", saved_def_ca, 1);
+            (void)setenv("OMNISU_DEFAULT_ROOT_CA_DER", saved_def_ca, 1);
         else
-            (void)unsetenv("UNISU_DEFAULT_ROOT_CA_DER");
+            (void)unsetenv("OMNISU_DEFAULT_ROOT_CA_DER");
         if (no_ca_rc != -EACCES) {
             fprintf(stderr, "Suite 16 missing-CA check expected -EACCES, got %d\n", no_ca_rc);
             return -4;
@@ -1072,11 +1072,11 @@ static int run_suite16_s4bc_manager_hap_and_strict_anchor_live(void)
         !strstr(json_buf, "\"merkle_verified\":true") ||
         !strstr(json_buf, "\"anchor_verified\":true") ||
         !strstr(json_buf, "\"validity_checked\":true")) {
-        fprintf(stderr, "Suite 16 UniSUManager.hap verify failed: %s\n", json_buf);
+        fprintf(stderr, "Suite 16 OmniSUManager.hap verify failed: %s\n", json_buf);
         return -6;
     }
 
-    /* 4. Flip 1 byte inside UniSUManager.hap payload (offset 8200 = inside 4KiB-aligned libunisu_mgr_napi.so) -> -EBADMSG */
+    /* 4. Flip 1 byte inside OmniSUManager.hap payload (offset 8200 = inside 4KiB-aligned libomnisu_mgr_napi.so) -> -EBADMSG */
     if (stat(hap_p, &st) != 0 || st.st_size < 16384)
         return -7;
     raw = (uint8_t *)malloc((size_t)st.st_size);
@@ -1089,7 +1089,7 @@ static int run_suite16_s4bc_manager_hap_and_strict_anchor_live(void)
         return -9;
     }
     close(fd);
-    /* 4. Locate 4 KiB-aligned STORED libunisu_mgr_napi.so (\x7fELF) inside UniSUManager.hap and flip 1 byte -> -EBADMSG */
+    /* 4. Locate 4 KiB-aligned STORED libomnisu_mgr_napi.so (\x7fELF) inside OmniSUManager.hap and flip 1 byte -> -EBADMSG */
     {
         size_t elf_off = 0U;
         for (size_t off = 4096U; off + 64U < (size_t)st.st_size; off += 4096U) {
@@ -1125,16 +1125,16 @@ static int run_suite16_s4bc_manager_hap_and_strict_anchor_live(void)
     if (count_self_fds_local() != fd0)
         return -12;
 
-    printf("[PASS] Suite 16: S4-B/C UniSUManager.hap 3-level ECDSA+Merkle+Anchor+Validity + 1-byte tamper -EBADMSG (fd_delta=0)\n");
+    printf("[PASS] Suite 16: S4-B/C OmniSUManager.hap 3-level ECDSA+Merkle+Anchor+Validity + 1-byte tamper -EBADMSG (fd_delta=0)\n");
     return 0;
 }
 
 int main(int argc, char **argv)
 {
     bool show_help = false;
-    bool unisu_dir_existed, cfg_dir_existed, mods_dir_existed, hmac_key_existed;
+    bool omnisu_dir_existed, cfg_dir_existed, mods_dir_existed, hmac_key_existed;
     char first_created_work[320];
-    char unisu_dir[320], cfg_dir[360], mods_dir[320], hmac_key_p[384], mod_dir[384];
+    char omnisu_dir[320], cfg_dir[360], mods_dir[320], hmac_key_p[384], mod_dir[384];
     char tmp_conf[384], hap_p[384], ca_p[384], tamper_p[384];
     int main_fd0;
     int rc = 0;
@@ -1146,19 +1146,19 @@ int main(int argc, char **argv)
 
     maybe_reexec_with_lib_dir(argc, argv);
 
-    if (join_path(unisu_dir, sizeof(unisu_dir), g_work_dir, "unisu") != 0 ||
-        join_path(cfg_dir, sizeof(cfg_dir), g_work_dir, "unisu/config") != 0 ||
+    if (join_path(omnisu_dir, sizeof(omnisu_dir), g_work_dir, "omnisu") != 0 ||
+        join_path(cfg_dir, sizeof(cfg_dir), g_work_dir, "omnisu/config") != 0 ||
         join_path(mods_dir, sizeof(mods_dir), g_work_dir, "modules") != 0 ||
-        join_path(hmac_key_p, sizeof(hmac_key_p), g_work_dir, "unisu/config/.hmac.key") != 0 ||
+        join_path(hmac_key_p, sizeof(hmac_key_p), g_work_dir, "omnisu/config/.hmac.key") != 0 ||
         join_path(mod_dir, sizeof(mod_dir), g_work_dir, "modules/mgr_demo_mod") != 0 ||
-        join_path(tmp_conf, sizeof(tmp_conf), g_work_dir, "unisu/config/mgr_test_hdc.conf") != 0 ||
-        join_path(hap_p, sizeof(hap_p), g_work_dir, "unisu/config/mgr_s3_test.hap") != 0 ||
-        join_path(ca_p, sizeof(ca_p), g_work_dir, "unisu/config/mgr_s3_ca.der") != 0 ||
-        join_path(tamper_p, sizeof(tamper_p), g_work_dir, "unisu/config/s4_tampered_mgr.hap") != 0)
+        join_path(tmp_conf, sizeof(tmp_conf), g_work_dir, "omnisu/config/mgr_test_hdc.conf") != 0 ||
+        join_path(hap_p, sizeof(hap_p), g_work_dir, "omnisu/config/mgr_s3_test.hap") != 0 ||
+        join_path(ca_p, sizeof(ca_p), g_work_dir, "omnisu/config/mgr_s3_ca.der") != 0 ||
+        join_path(tamper_p, sizeof(tamper_p), g_work_dir, "omnisu/config/s4_tampered_mgr.hap") != 0)
         return 2;
 
     find_first_missing_dir(g_work_dir, first_created_work, sizeof(first_created_work));
-    unisu_dir_existed = (access(unisu_dir, F_OK) == 0);
+    omnisu_dir_existed = (access(omnisu_dir, F_OK) == 0);
     cfg_dir_existed = (access(cfg_dir, F_OK) == 0);
     mods_dir_existed = (access(mods_dir, F_OK) == 0);
     hmac_key_existed = (access(hmac_key_p, F_OK) == 0);
@@ -1184,8 +1184,8 @@ int main(int argc, char **argv)
 cleanup_main:
     if (!cfg_dir_existed)
         (void)rmdir(cfg_dir);
-    if (!unisu_dir_existed)
-        (void)rmdir(unisu_dir);
+    if (!omnisu_dir_existed)
+        (void)rmdir(omnisu_dir);
     if (!mods_dir_existed)
         (void)rmdir(mods_dir);
     if (first_created_work[0] != '\0')
@@ -1201,7 +1201,7 @@ cleanup_main:
         access(tamper_p, F_OK) == 0 ||
         (!hmac_key_existed && access(hmac_key_p, F_OK) == 0) ||
         (!cfg_dir_existed && access(cfg_dir, F_OK) == 0) ||
-        (!unisu_dir_existed && access(unisu_dir, F_OK) == 0) ||
+        (!omnisu_dir_existed && access(omnisu_dir, F_OK) == 0) ||
         (!mods_dir_existed && access(mods_dir, F_OK) == 0) ||
         (first_created_work[0] != '\0' && access(first_created_work, F_OK) == 0)) {
         fprintf(stderr, "Residual temp state left in work_dir=%s\n", g_work_dir);
@@ -1213,9 +1213,9 @@ cleanup_main:
     }
 
     if (g_skip_kmod) {
-        printf("UNISU_ARKPOSED_MGR_ONDEVICE_SUITE_SUMMARY: suites=4 failed=0 result=ALL_PASS (mode=skip_kmod,SKIP_NO_KMOD,fd_delta=0)\n");
+        printf("OMNISU_ARKPOSED_MGR_ONDEVICE_SUITE_SUMMARY: suites=4 failed=0 result=ALL_PASS (mode=skip_kmod,SKIP_NO_KMOD,fd_delta=0)\n");
     } else {
-        printf("UNISU_ARKPOSED_MGR_ONDEVICE_SUITE_SUMMARY: suites=4 failed=0 result=ALL_PASS\n");
+        printf("OMNISU_ARKPOSED_MGR_ONDEVICE_SUITE_SUMMARY: suites=4 failed=0 result=ALL_PASS\n");
     }
     return 0;
 }

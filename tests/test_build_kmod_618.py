@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_kmod_builder():
-    spec = importlib.util.spec_from_file_location("unisu_build_kmod_618", REPO_ROOT / "scripts/build_kmod_618.py")
+    spec = importlib.util.spec_from_file_location("omnisu_build_kmod_618", REPO_ROOT / "scripts/build_kmod_618.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("Failed to load scripts/build_kmod_618.py")
     mod = importlib.util.module_from_spec(spec)
@@ -54,7 +55,7 @@ def _make_symvers_text(
         if sym in omit:
             continue
         crc = "0x00000000" if sym in zeros else f"0x{0x10000000 + idx:08x}"
-        exp = "EXPORT_SYMBOL_GPL" if sym.startswith("unisu_") or sym == "register_kprobe" else "EXPORT_SYMBOL"
+        exp = "EXPORT_SYMBOL_GPL" if sym.startswith("omnisu_") or sym == "register_kprobe" else "EXPORT_SYMBOL"
         lines.append(f"{crc}\t{sym}\t{owner}\t{exp}\t")
     return "\n".join(lines) + "\n"
 
@@ -63,7 +64,7 @@ class TestBuildKmod618SymversPreflight(unittest.TestCase):
     def setUp(self) -> None:
         scratch = REPO_ROOT / ".build_tmp"
         scratch.mkdir(parents=True, exist_ok=True)
-        self.td = Path(tempfile.mkdtemp(prefix="unisu_kmod_symvers_ut_", dir=str(scratch)))
+        self.td = Path(tempfile.mkdtemp(prefix="omnisu_kmod_symvers_ut_", dir=str(scratch)))
         self.ksrc = self.td / "ksrc"
         self.ksrc.mkdir()
         self.clang_bin = self.td / "clang/bin"
@@ -73,7 +74,7 @@ class TestBuildKmod618SymversPreflight(unittest.TestCase):
         self.base_cfg.write_text(
             "CONFIG_MODULES=y\n"
             "CONFIG_MODVERSIONS=y\n"
-            "# CONFIG_UNISU_PRCTL_HOOK is not set\n",
+            "# CONFIG_OMNISU_PRCTL_HOOK is not set\n",
             encoding="utf-8",
         )
         self.work_dir = self.td / "work"
@@ -269,7 +270,7 @@ class TestBuildKmod618SymversPreflight(unittest.TestCase):
             _make_symvers_text(include_kprobe_syms=False, include_prctl_hook_syms=False),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(ValueError, "unisu_register_prctl_hook"):
+        with self.assertRaisesRegex(ValueError, "omnisu_register_prctl_hook"):
             bk.validate_module_symvers(
                 no_prctl,
                 baseline="6.18.32-4k",
@@ -516,6 +517,177 @@ class TestBuildKmod618SymversPreflight(unittest.TestCase):
         ])
         self.assertEqual(cfg_alias["expect_module_layout_crc"], "0x60801db3")
         self.assertEqual(cfg_alias["build_readiness"], bk.READINESS_PENDING_SYMVERS)
+
+    def test_required_host_ns_exports_and_kcfi_typeid_gate(self) -> None:
+        # 1. Missing host-namespace isolation KMI exports (init_user_ns / task_active_pid_ns / init_task) MUST fail closed
+        for ns_sym in ("init_user_ns", "task_active_pid_ns", "init_task"):
+            bad_sym = self.td / f"missing_{ns_sym}.symvers"
+            bad_sym.write_text(_make_symvers_text(omit_syms={ns_sym}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, ns_sym):
+                bk.validate_module_symvers(
+                    bad_sym,
+                    baseline="6.18.32-4k",
+                    kernel_version="6.18.32",
+                    krelease="6.18.32-4k",
+                    kmi_generation=0,
+                    modversions_enabled=True,
+                    prctl_hook_enabled=False,
+                )
+
+        # 2. KCFI typeid table parser & mismatch detection
+        kcfi_f = self.td / "vmlinux_kcfi.txt"
+        kcfi_f.write_text(
+            "# vmlinux KCFI typeids\n"
+            "__kcfi_typeid_foo\t0x11223344\n"
+            "__kcfi_typeid_bar\t0xAABBCCDD\n",
+            encoding="utf-8",
+        )
+        parsed = bk._parse_kcfi_typeids_file(kcfi_f)
+        self.assertEqual(parsed, {"__kcfi_typeid_foo": "0x11223344", "__kcfi_typeid_bar": "0xaabbccdd"})
+
+        fake_ko = self.td / "omnisu.ko"
+        fake_ko.write_bytes(b"\x7fELF" + b"\x00" * 60)
+        with mock.patch.object(bk, "_extract_modinfo_kv", return_value=[("vermagic", "6.18.67-4k SMP preempt mod_unload modversions aarch64")]), \
+             mock.patch.object(bk, "_extract_versions_crcs", return_value={"module_layout": "0x52fccfcc"}), \
+             mock.patch.object(bk, "_run") as m_run:
+            # 2a. Matching KCFI typeid + matching module_layout CRC passes
+            m_run.side_effect = [
+                "",  # relocs (0 GOT)
+                "  [34] .gnu.linkonce.this_module PROGBITS 0000000000000000 001000 000680 00 WA 0 0 64\n",
+                "    1: 0000000011223344     0 NOTYPE  GLOBAL DEFAULT  ABS __kcfi_typeid_foo\n",
+                "0000000000000000 <fn>:\n    0: d10103ff sub sp, sp, #0x40\n",
+            ]
+            rep = bk.audit_ko_elf(
+                fake_ko,
+                self.clang_bin,
+                "6.18.67-4k SMP preempt mod_unload modversions aarch64",
+                0x680,
+                1536,
+                {},
+                vmlinux_kcfi_map=parsed,
+                expect_module_layout_crc="0x52fccfcc",
+            )
+            self.assertTrue(rep["kcfi_checked"])
+            self.assertEqual(rep["kcfi_typeid_count"], 1)
+            self.assertEqual(rep["kcfi_mismatches"], [])
+            self.assertEqual(rep["module_layout_crc_in_ko"], "0x52fccfcc")
+
+            # 2b. Mismatched KCFI typeid fails closed
+            m_run.side_effect = [
+                "",
+                "  [34] .gnu.linkonce.this_module PROGBITS 0000000000000000 001000 000680 00 WA 0 0 64\n",
+                "    1: 00000000deadbeef     0 NOTYPE  GLOBAL DEFAULT  ABS __kcfi_typeid_foo\n",
+            ]
+            with self.assertRaisesRegex(RuntimeError, "KCFI typeid mismatches"):
+                bk.audit_ko_elf(
+                    fake_ko,
+                    self.clang_bin,
+                    "6.18.67-4k SMP preempt mod_unload modversions aarch64",
+                    0x680,
+                    1536,
+                    {},
+                    vmlinux_kcfi_map=parsed,
+                    expect_module_layout_crc="0x52fccfcc",
+                )
+
+            # 2c. Zero verified ABS typeids + zero verified preambles MUST fail closed
+            m_run.side_effect = [
+                "",
+                "  [34] .gnu.linkonce.this_module PROGBITS 0000000000000000 001000 000680 00 WA 0 0 64\n",
+                "",
+            ]
+            with self.assertRaisesRegex(RuntimeError, "verified 0 ABS typeids and 0 callback preambles"):
+                bk.audit_ko_elf(
+                    fake_ko,
+                    self.clang_bin,
+                    "6.18.67-4k SMP preempt mod_unload modversions aarch64",
+                    0x680,
+                    1536,
+                    {},
+                    vmlinux_kcfi_map=parsed,
+                    expect_module_layout_crc="0x52fccfcc",
+                )
+
+        # 3. Real ELF64 callback 4-byte KCFI preamble verification (match + mismatch)
+        def _build_min_elf64_ko(cb_preambles: list[tuple[str, int]]) -> bytes:
+            text = bytearray()
+            strtab = bytearray(b"\x00")
+            symtab = bytearray(24)  # STN_UNDEF
+            for name, pre in cb_preambles:
+                fn_off = len(text) + 4
+                text.extend(struct.pack("<II", pre, 0xD65F03C0))  # preamble + RET
+                name_off = len(strtab)
+                strtab.extend(name.encode("ascii") + b"\x00")
+                # STT_FUNC=2, STB_GLOBAL=1 => st_info=0x12, st_shndx=1 (.text)
+                symtab.extend(struct.pack("<IBBHQQ", name_off, 0x12, 0, 1, fn_off, 4))
+            shstr = b"\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00"
+            off_text = 64
+            off_sym = off_text + len(text)
+            off_str = off_sym + len(symtab)
+            off_shstr = off_str + len(strtab)
+            off_shdr = off_shstr + len(shstr)
+            ehdr = struct.pack(
+                "<16sHHIQQQIHHHHHH",
+                b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+                1, 183, 1, 0, 0, off_shdr, 0, 64, 0, 0, 64, 5, 4,
+            )
+            shdrs = b"".join([
+                struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, off_text, len(text), 0, 0, 4, 0),
+                struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, off_sym, len(symtab), 3, 1, 8, 24),
+                struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, off_str, len(strtab), 0, 0, 1, 0),
+                struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, off_shstr, len(shstr), 0, 0, 1, 0),
+            ])
+            return ehdr + bytes(text) + bytes(symtab) + bytes(strtab) + shstr + shdrs
+
+        kcfi_real_map = {
+            "__kcfi_typeid_dm_interface_init": "0x6fbb3035",
+            "__kcfi_typeid_blkdev_ioctl": "0x2af6cdbb",
+        }
+        good_elf = self.td / "good_preamble.ko"
+        good_elf.write_bytes(_build_min_elf64_ko([("init_module", 0x6FBB3035), ("omnisu_anon_ioctl", 0x2AF6CDBB)]))
+        bad_elf = self.td / "bad_preamble.ko"
+        bad_elf.write_bytes(_build_min_elf64_ko([("init_module", 0x6FBB3035), ("omnisu_anon_ioctl", 0xDEADBEEF)]))
+
+        with mock.patch.object(bk, "_extract_modinfo_kv", return_value=[("vermagic", "6.18.67-4k SMP preempt mod_unload modversions aarch64")]), \
+             mock.patch.object(bk, "_extract_versions_crcs", return_value={"module_layout": "0x52fccfcc"}), \
+             mock.patch.object(bk, "_run") as m_run:
+            m_run.side_effect = [
+                "",
+                "  [34] .gnu.linkonce.this_module PROGBITS 0000000000000000 001000 000680 00 WA 0 0 64\n",
+                "",
+                "0000000000000004 <init_module>:\n    4: d65f03c0 ret\n",
+            ]
+            rep_pre = bk.audit_ko_elf(
+                good_elf,
+                self.clang_bin,
+                "6.18.67-4k SMP preempt mod_unload modversions aarch64",
+                0x680,
+                1536,
+                {},
+                vmlinux_kcfi_map=kcfi_real_map,
+                expect_module_layout_crc="0x52fccfcc",
+            )
+            self.assertEqual(rep_pre["kcfi_preamble_verified_count"], 2)
+            self.assertEqual(rep_pre["kcfi_typeid_count"], 2)
+            self.assertEqual(rep_pre["kcfi_mismatches"], [])
+
+            m_run.side_effect = [
+                "",
+                "  [34] .gnu.linkonce.this_module PROGBITS 0000000000000000 001000 000680 00 WA 0 0 64\n",
+                "",
+            ]
+            with self.assertRaisesRegex(RuntimeError, "preamble:omnisu_anon_ioctl"):
+                bk.audit_ko_elf(
+                    bad_elf,
+                    self.clang_bin,
+                    "6.18.67-4k SMP preempt mod_unload modversions aarch64",
+                    0x680,
+                    1536,
+                    {},
+                    vmlinux_kcfi_map=kcfi_real_map,
+                    expect_module_layout_crc="0x52fccfcc",
+                )
 
 
 if __name__ == "__main__":

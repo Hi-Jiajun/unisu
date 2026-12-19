@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * unisu_config_io.h - Shared Atomic HMAC-SHA256 Persisted Configuration I/O
- * for both `unisu` CLI/daemon and `libunisu_mgr_napi.so` (single source of truth).
+ * omnisu_config_io.h - Shared Atomic HMAC-SHA256 Persisted Configuration I/O
+ * for both `omnisu` CLI/daemon and `libomnisu_mgr_napi.so` (single source of truth).
  */
-#ifndef UNISU_PUB_CONFIG_IO_H
-#define UNISU_PUB_CONFIG_IO_H
+#ifndef OMNISU_CONFIG_IO_H
+#define OMNISU_CONFIG_IO_H
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,14 +23,14 @@
 #define RENAME_NOREPLACE 1U
 #endif
 
-#include "unisu_core_logic.h"
-#include "unisu_crypto.h"
+#include "omnisu_core_logic.h"
+#include "omnisu_crypto.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-static inline void unisu_cfg_mkdir_parents(const char *file_path, mode_t dir_mode)
+static inline void omnisu_cfg_mkdir_parents(const char *file_path, mode_t dir_mode)
 {
     char tmp[384];
     size_t len;
@@ -50,7 +50,7 @@ static inline void unisu_cfg_mkdir_parents(const char *file_path, mode_t dir_mod
     }
 }
 
-static inline int unisu_cfg_read_exact_eof(int fd, void *buf, size_t len)
+static inline int omnisu_cfg_read_exact_eof(int fd, void *buf, size_t len)
 {
     size_t got = 0U;
     uint8_t extra = 0U;
@@ -80,7 +80,7 @@ static inline int unisu_cfg_read_exact_eof(int fd, void *buf, size_t len)
     return 0;
 }
 
-struct unisu_cfg_io_ops {
+struct omnisu_cfg_io_ops {
     ssize_t (*write_fn)(int fd, const void *buf, size_t count, void *udata);
     int     (*fsync_fn)(int fd, bool is_dir, void *udata);
     int     (*close_fn)(int fd, void *udata);
@@ -100,13 +100,13 @@ struct unisu_cfg_io_ops {
  *     target on disk, and only post-rename parent-directory fsync/close failed. Callers
  *     MUST NOT mistake this for an unpublished write or roll back companion kernel state.
  */
-struct unisu_cfg_write_result {
+struct omnisu_cfg_write_result {
     int  rc;
     int  durability_rc;
     bool published;
 };
 
-static inline int unisu_cfg_parent_dir(const char *path, char *out_dir, size_t cap)
+static inline int omnisu_cfg_parent_dir(const char *path, char *out_dir, size_t cap)
 {
     const char *slash;
     size_t dlen;
@@ -132,9 +132,9 @@ static inline int unisu_cfg_parent_dir(const char *path, char *out_dir, size_t c
     return 0;
 }
 
-static inline int unisu_cfg_write_temp_file_ops(const char *path, const void *buf, size_t len,
+static inline int omnisu_cfg_write_temp_file_ops(const char *path, const void *buf, size_t len,
                                                 mode_t mode, char *tmp_path, size_t tmp_cap,
-                                                const struct unisu_cfg_io_ops *ops)
+                                                const struct omnisu_cfg_io_ops *ops)
 {
     static volatile unsigned int s_tmp_seq = 0U;
     long tid = (long)syscall(SYS_gettid);
@@ -150,7 +150,7 @@ static inline int unisu_cfg_write_temp_file_ops(const char *path, const void *bu
                  path, (int)getpid(), tid, seq) >= (int)tmp_cap)
         return -ENAMETOOLONG;
 
-    unisu_cfg_mkdir_parents(path, 0700);
+    omnisu_cfg_mkdir_parents(path, 0700);
     fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, req_mode);
     if (fd < 0)
         return -errno;
@@ -164,7 +164,7 @@ static inline int unisu_cfg_write_temp_file_ops(const char *path, const void *bu
      * Enforce least-privilege without calling chmod()/fchmod()/fchmodat()
      * (forbidden under OHOS Enforcing=1 setattr rules and ELF symbol gates)
      * and without mutating process-global umask() in a shared header linked
-     * into multi-threaded processes such as libunisu_mgr_napi.so.
+     * into multi-threaded processes such as libomnisu_mgr_napi.so.
      * open(O_CREAT|O_EXCL|O_NOFOLLOW, req_mode) yields (req_mode & ~umask),
      * so fail closed if unexpected bits are set (e.g. default ACL widening)
      * or if a pathological umask strips requested owner-read permission.
@@ -209,17 +209,17 @@ static inline int unisu_cfg_write_temp_file_ops(const char *path, const void *bu
     return 0;
 }
 
-static inline int unisu_cfg_write_temp_file(const char *path, const void *buf, size_t len,
+static inline int omnisu_cfg_write_temp_file(const char *path, const void *buf, size_t len,
                                             mode_t mode, char *tmp_path, size_t tmp_cap)
 {
-    return unisu_cfg_write_temp_file_ops(path, buf, len, mode, tmp_path, tmp_cap, NULL);
+    return omnisu_cfg_write_temp_file_ops(path, buf, len, mode, tmp_path, tmp_cap, NULL);
 }
 
-static inline int unisu_cfg_write_atomic_ex(const char *path, const void *buf, size_t len,
-                                            mode_t mode, const struct unisu_cfg_io_ops *ops,
-                                            struct unisu_cfg_write_result *out_res)
+static inline int omnisu_cfg_write_atomic_ex(const char *path, const void *buf, size_t len,
+                                            mode_t mode, const struct omnisu_cfg_io_ops *ops,
+                                            struct omnisu_cfg_write_result *out_res)
 {
-    struct unisu_cfg_write_result res;
+    struct omnisu_cfg_write_result res;
     char tmp_path[384];
     char dir_path[384];
     int dirfd;
@@ -232,14 +232,14 @@ static inline int unisu_cfg_write_atomic_ex(const char *path, const void *buf, s
             *out_res = res;
         return -EINVAL;
     }
-    rc = unisu_cfg_write_temp_file_ops(path, buf, len, mode, tmp_path, sizeof(tmp_path), ops);
+    rc = omnisu_cfg_write_temp_file_ops(path, buf, len, mode, tmp_path, sizeof(tmp_path), ops);
     if (rc != 0) {
         res.rc = rc;
         if (out_res)
             *out_res = res;
         return rc;
     }
-    rc = unisu_cfg_parent_dir(path, dir_path, sizeof(dir_path));
+    rc = omnisu_cfg_parent_dir(path, dir_path, sizeof(dir_path));
     if (rc != 0) {
         (void)unlink(tmp_path);
         res.rc = rc;
@@ -320,17 +320,17 @@ static inline int unisu_cfg_write_atomic_ex(const char *path, const void *buf, s
     return 0;
 }
 
-static inline int unisu_cfg_write_atomic_ops(const char *path, const void *buf, size_t len,
-                                             mode_t mode, const struct unisu_cfg_io_ops *ops)
+static inline int omnisu_cfg_write_atomic_ops(const char *path, const void *buf, size_t len,
+                                             mode_t mode, const struct omnisu_cfg_io_ops *ops)
 {
-    return unisu_cfg_write_atomic_ex(path, buf, len, mode, ops, NULL);
+    return omnisu_cfg_write_atomic_ex(path, buf, len, mode, ops, NULL);
 }
 
-static inline int unisu_cfg_write_atomic(const char *path, const void *buf, size_t len, mode_t mode)
+static inline int omnisu_cfg_write_atomic(const char *path, const void *buf, size_t len, mode_t mode)
 {
     if (!buf)
         return -EINVAL;
-    return unisu_cfg_write_atomic_ops(path, buf, len, mode, NULL);
+    return omnisu_cfg_write_atomic_ops(path, buf, len, mode, NULL);
 }
 
 /*
@@ -338,14 +338,14 @@ static inline int unisu_cfg_write_atomic(const char *path, const void *buf, size
  * writes complete fsync'd temp file then publishes via renameat2(RENAME_NOREPLACE)
  * (or POSIX link() fallback), returning -EEXIST without touching existing target.
  */
-static inline int unisu_cfg_write_atomic_excl(const char *path, const void *buf, size_t len, mode_t mode)
+static inline int omnisu_cfg_write_atomic_excl(const char *path, const void *buf, size_t len, mode_t mode)
 {
     char tmp_path[384];
     int rc;
 
     if (!path || path[0] == '\0' || !buf)
         return -EINVAL;
-    rc = unisu_cfg_write_temp_file(path, buf, len, mode, tmp_path, sizeof(tmp_path));
+    rc = omnisu_cfg_write_temp_file(path, buf, len, mode, tmp_path, sizeof(tmp_path));
     if (rc != 0)
         return rc;
 
@@ -371,7 +371,7 @@ static inline int unisu_cfg_write_atomic_excl(const char *path, const void *buf,
     }
 }
 
-static inline void unisu_cfg_derive_key_path(const char *conf_path, const char *explicit_key_path,
+static inline void omnisu_cfg_derive_key_path(const char *conf_path, const char *explicit_key_path,
                                              char *out, size_t cap)
 {
     if (explicit_key_path && explicit_key_path[0] != '\0') {
@@ -387,11 +387,11 @@ static inline void unisu_cfg_derive_key_path(const char *conf_path, const char *
             return;
         }
     }
-    snprintf(out, cap, "%s", UNISU_DEFAULT_HMAC_KEY);
+    snprintf(out, cap, "%s", OMNISU_DEFAULT_HMAC_KEY);
 }
 
-static inline int unisu_cfg_read_key_existing(const char *key_path,
-                                              uint8_t out_key[UNISU_HMAC_KEY_BYTES])
+static inline int omnisu_cfg_read_key_existing(const char *key_path,
+                                              uint8_t out_key[OMNISU_HMAC_KEY_BYTES])
 {
     struct stat st;
     int fd;
@@ -412,42 +412,42 @@ static inline int unisu_cfg_read_key_existing(const char *key_path,
         close(fd);
         return -EPERM;
     }
-    if (st.st_size != (off_t)UNISU_HMAC_KEY_BYTES) {
+    if (st.st_size != (off_t)OMNISU_HMAC_KEY_BYTES) {
         close(fd);
         return -EIO;
     }
-    rc = unisu_cfg_read_exact_eof(fd, out_key, UNISU_HMAC_KEY_BYTES);
+    rc = omnisu_cfg_read_exact_eof(fd, out_key, OMNISU_HMAC_KEY_BYTES);
     close(fd);
     if (rc != 0) {
-        unisu_memzero_explicit(out_key, UNISU_HMAC_KEY_BYTES);
+        omnisu_memzero_explicit(out_key, OMNISU_HMAC_KEY_BYTES);
         return rc;
     }
     return 0;
 }
 
-static inline int unisu_cfg_load_or_create_key(const char *key_path, bool create_if_missing,
-                                               uint8_t out_key[UNISU_HMAC_KEY_BYTES])
+static inline int omnisu_cfg_load_or_create_key(const char *key_path, bool create_if_missing,
+                                               uint8_t out_key[OMNISU_HMAC_KEY_BYTES])
 {
-    uint8_t gen_key[UNISU_HMAC_KEY_BYTES];
+    uint8_t gen_key[OMNISU_HMAC_KEY_BYTES];
     int rc;
 
     if (!key_path || key_path[0] == '\0' || !out_key)
         return -EINVAL;
 
-    rc = unisu_cfg_read_key_existing(key_path, out_key);
+    rc = omnisu_cfg_read_key_existing(key_path, out_key);
     if (rc == 0)
         return 0;
     /* Never recreate or overwrite on any error other than explicit ENOENT */
     if (rc != -ENOENT || !create_if_missing) {
-        unisu_memzero_explicit(out_key, UNISU_HMAC_KEY_BYTES);
+        omnisu_memzero_explicit(out_key, OMNISU_HMAC_KEY_BYTES);
         return rc;
     }
 
     {
         size_t got = 0U;
 #ifdef SYS_getrandom
-        while (got < UNISU_HMAC_KEY_BYTES) {
-            long r = syscall(SYS_getrandom, gen_key + got, UNISU_HMAC_KEY_BYTES - got, 0);
+        while (got < OMNISU_HMAC_KEY_BYTES) {
+            long r = syscall(SYS_getrandom, gen_key + got, OMNISU_HMAC_KEY_BYTES - got, 0);
             if (r < 0) {
                 if (errno == EINTR)
                     continue;
@@ -458,20 +458,20 @@ static inline int unisu_cfg_load_or_create_key(const char *key_path, bool create
             got += (size_t)r;
         }
 #endif
-        if (got < UNISU_HMAC_KEY_BYTES) {
+        if (got < OMNISU_HMAC_KEY_BYTES) {
             int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
             if (rfd < 0) {
-                unisu_memzero_explicit(gen_key, sizeof(gen_key));
+                omnisu_memzero_explicit(gen_key, sizeof(gen_key));
                 return -errno;
             }
-            while (got < UNISU_HMAC_KEY_BYTES) {
-                ssize_t r = read(rfd, gen_key + got, UNISU_HMAC_KEY_BYTES - got);
+            while (got < OMNISU_HMAC_KEY_BYTES) {
+                ssize_t r = read(rfd, gen_key + got, OMNISU_HMAC_KEY_BYTES - got);
                 if (r < 0 && errno == EINTR)
                     continue;
                 if (r <= 0) {
                     int err = (r < 0) ? -errno : -EIO;
                     close(rfd);
-                    unisu_memzero_explicit(gen_key, sizeof(gen_key));
+                    omnisu_memzero_explicit(gen_key, sizeof(gen_key));
                     return err;
                 }
                 got += (size_t)r;
@@ -480,50 +480,50 @@ static inline int unisu_cfg_load_or_create_key(const char *key_path, bool create
         }
     }
 
-    rc = unisu_cfg_write_atomic_excl(key_path, gen_key, UNISU_HMAC_KEY_BYTES, 0600);
+    rc = omnisu_cfg_write_atomic_excl(key_path, gen_key, OMNISU_HMAC_KEY_BYTES, 0600);
     if (rc == 0) {
-        memcpy(out_key, gen_key, UNISU_HMAC_KEY_BYTES);
-        unisu_memzero_explicit(gen_key, sizeof(gen_key));
+        memcpy(out_key, gen_key, OMNISU_HMAC_KEY_BYTES);
+        omnisu_memzero_explicit(gen_key, sizeof(gen_key));
         return 0;
     }
-    unisu_memzero_explicit(gen_key, sizeof(gen_key));
+    omnisu_memzero_explicit(gen_key, sizeof(gen_key));
     if (rc == -EEXIST) {
         /* Lost concurrent first-time initialization race: read the winning key without overwriting */
-        return unisu_cfg_read_key_existing(key_path, out_key);
+        return omnisu_cfg_read_key_existing(key_path, out_key);
     }
     return rc;
 }
 
-static inline int unisu_hdc_conf_save(const char *conf_path, const char *explicit_key_path,
+static inline int omnisu_hdc_conf_save(const char *conf_path, const char *explicit_key_path,
                                       bool permanent_enabled)
 {
-    struct unisu_persisted_hdc_v2 cfg;
+    struct omnisu_persisted_hdc_v2 cfg;
     char key_path[320];
-    uint8_t key[UNISU_HMAC_KEY_BYTES];
+    uint8_t key[OMNISU_HMAC_KEY_BYTES];
     int rc;
 
-    unisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
-    rc = unisu_cfg_load_or_create_key(key_path, true, key);
+    omnisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
+    rc = omnisu_cfg_load_or_create_key(key_path, true, key);
     if (rc != 0)
         return rc;
 
     memset(&cfg, 0, sizeof(cfg));
-    cfg.magic = UNISU_PERSIST_HDC_MAGIC;
-    cfg.version = UNISU_ABI_VERSION;
+    cfg.magic = OMNISU_PERSIST_HDC_MAGIC;
+    cfg.version = OMNISU_ABI_VERSION;
     cfg.permanent_enabled = permanent_enabled ? 1U : 0U;
-    unisu_hmac_sha256(key, sizeof(key), &cfg, offsetof(struct unisu_persisted_hdc_v2, hmac_sha256),
+    omnisu_hmac_sha256(key, sizeof(key), &cfg, offsetof(struct omnisu_persisted_hdc_v2, hmac_sha256),
                       cfg.hmac_sha256);
-    unisu_memzero_explicit(key, sizeof(key));
-    return unisu_cfg_write_atomic(conf_path, &cfg, sizeof(cfg), 0600);
+    omnisu_memzero_explicit(key, sizeof(key));
+    return omnisu_cfg_write_atomic(conf_path, &cfg, sizeof(cfg), 0600);
 }
 
-static inline int unisu_hdc_conf_load(const char *conf_path, const char *explicit_key_path,
+static inline int omnisu_hdc_conf_load(const char *conf_path, const char *explicit_key_path,
                                       bool *out_permanent)
 {
-    struct unisu_persisted_hdc_v2 cfg;
+    struct omnisu_persisted_hdc_v2 cfg;
     char key_path[320];
-    uint8_t key[UNISU_HMAC_KEY_BYTES];
-    uint8_t expected[UNISU_HMAC_TAG_BYTES];
+    uint8_t key[OMNISU_HMAC_KEY_BYTES];
+    uint8_t expected[OMNISU_HMAC_TAG_BYTES];
     struct stat st;
     int fd;
     int rc;
@@ -539,38 +539,38 @@ static inline int unisu_hdc_conf_load(const char *conf_path, const char *explici
         close(fd);
         return -EIO;
     }
-    rc = unisu_cfg_read_exact_eof(fd, &cfg, sizeof(cfg));
+    rc = omnisu_cfg_read_exact_eof(fd, &cfg, sizeof(cfg));
     close(fd);
     if (rc != 0)
         return -EIO;
-    if (cfg.magic != UNISU_PERSIST_HDC_MAGIC || cfg.version != UNISU_ABI_VERSION)
+    if (cfg.magic != OMNISU_PERSIST_HDC_MAGIC || cfg.version != OMNISU_ABI_VERSION)
         return -EINVAL;
 
-    unisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
-    rc = unisu_cfg_load_or_create_key(key_path, false, key);
+    omnisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
+    rc = omnisu_cfg_load_or_create_key(key_path, false, key);
     if (rc != 0)
         return -EBADMSG;
 
-    unisu_hmac_sha256(key, sizeof(key), &cfg, offsetof(struct unisu_persisted_hdc_v2, hmac_sha256),
+    omnisu_hmac_sha256(key, sizeof(key), &cfg, offsetof(struct omnisu_persisted_hdc_v2, hmac_sha256),
                       expected);
-    unisu_memzero_explicit(key, sizeof(key));
-    if (!unisu_ct_memeq(cfg.hmac_sha256, expected, sizeof(expected)))
+    omnisu_memzero_explicit(key, sizeof(key));
+    if (!omnisu_ct_memeq(cfg.hmac_sha256, expected, sizeof(expected)))
         return -EBADMSG;
 
     *out_permanent = (cfg.permanent_enabled == 1U);
     return 0;
 }
 
-static inline int unisu_profiles_conf_save_ops(const char *conf_path,
+static inline int omnisu_profiles_conf_save_ops(const char *conf_path,
                                                const char *explicit_key_path,
-                                               const struct unisu_app_profile *profs,
+                                               const struct omnisu_app_profile *profs,
                                                uint32_t count,
-                                               const struct unisu_cfg_io_ops *io_ops,
-                                               struct unisu_cfg_write_result *out_wres)
+                                               const struct omnisu_cfg_io_ops *io_ops,
+                                               struct omnisu_cfg_write_result *out_wres)
 {
-    struct unisu_persisted_profiles_hdr hdr;
+    struct omnisu_persisted_profiles_hdr hdr;
     char key_path[320];
-    uint8_t key[UNISU_HMAC_KEY_BYTES];
+    uint8_t key[OMNISU_HMAC_KEY_BYTES];
     size_t body_bytes;
     size_t total_bytes;
     uint8_t *blob;
@@ -580,14 +580,14 @@ static inline int unisu_profiles_conf_save_ops(const char *conf_path,
 
     if (out_wres)
         memset(out_wres, 0, sizeof(*out_wres));
-    if (!conf_path || count > UNISU_MAX_PERSIST_PROFS || (count > 0U && !profs)) {
+    if (!conf_path || count > OMNISU_MAX_PERSIST_PROFS || (count > 0U && !profs)) {
         if (out_wres)
             out_wres->rc = -EINVAL;
         return -EINVAL;
     }
 
-    unisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
-    rc = unisu_cfg_load_or_create_key(key_path, true, key);
+    omnisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
+    rc = omnisu_cfg_load_or_create_key(key_path, true, key);
     if (rc != 0) {
         if (out_wres)
             out_wres->rc = rc;
@@ -595,54 +595,54 @@ static inline int unisu_profiles_conf_save_ops(const char *conf_path,
     }
 
     memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = UNISU_PERSIST_PROF_MAGIC;
-    hdr.version = UNISU_ABI_VERSION;
+    hdr.magic = OMNISU_PERSIST_PROF_MAGIC;
+    hdr.version = OMNISU_ABI_VERSION;
     hdr.count = count;
 
-    body_bytes = (size_t)count * sizeof(struct unisu_app_profile);
-    mac_len = offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256) + body_bytes;
+    body_bytes = (size_t)count * sizeof(struct omnisu_app_profile);
+    mac_len = offsetof(struct omnisu_persisted_profiles_hdr, hmac_sha256) + body_bytes;
     mac_buf = (uint8_t *)malloc(mac_len);
     total_bytes = sizeof(hdr) + body_bytes;
     blob = (uint8_t *)malloc(total_bytes);
     if (!mac_buf || !blob) {
         free(mac_buf);
         free(blob);
-        unisu_memzero_explicit(key, sizeof(key));
+        omnisu_memzero_explicit(key, sizeof(key));
         if (out_wres)
             out_wres->rc = -ENOMEM;
         return -ENOMEM;
     }
 
-    memcpy(mac_buf, &hdr, offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256));
+    memcpy(mac_buf, &hdr, offsetof(struct omnisu_persisted_profiles_hdr, hmac_sha256));
     if (body_bytes > 0U)
-        memcpy(mac_buf + offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256), profs, body_bytes);
-    unisu_hmac_sha256(key, sizeof(key), mac_buf, mac_len, hdr.hmac_sha256);
-    unisu_memzero_explicit(key, sizeof(key));
+        memcpy(mac_buf + offsetof(struct omnisu_persisted_profiles_hdr, hmac_sha256), profs, body_bytes);
+    omnisu_hmac_sha256(key, sizeof(key), mac_buf, mac_len, hdr.hmac_sha256);
+    omnisu_memzero_explicit(key, sizeof(key));
     free(mac_buf);
 
     memcpy(blob, &hdr, sizeof(hdr));
     if (body_bytes > 0U)
         memcpy(blob + sizeof(hdr), profs, body_bytes);
-    rc = unisu_cfg_write_atomic_ex(conf_path, blob, total_bytes, 0600, io_ops, out_wres);
+    rc = omnisu_cfg_write_atomic_ex(conf_path, blob, total_bytes, 0600, io_ops, out_wres);
     free(blob);
     return rc;
 }
 
-static inline int unisu_profiles_conf_save(const char *conf_path, const char *explicit_key_path,
-                                           const struct unisu_app_profile *profs, uint32_t count)
+static inline int omnisu_profiles_conf_save(const char *conf_path, const char *explicit_key_path,
+                                           const struct omnisu_app_profile *profs, uint32_t count)
 {
-    return unisu_profiles_conf_save_ops(conf_path, explicit_key_path, profs, count, NULL, NULL);
+    return omnisu_profiles_conf_save_ops(conf_path, explicit_key_path, profs, count, NULL, NULL);
 }
 
-static inline int unisu_profiles_conf_load_ex(const char *conf_path, const char *explicit_key_path,
-                                              struct unisu_app_profile *out_profs, uint32_t max_count,
+static inline int omnisu_profiles_conf_load_ex(const char *conf_path, const char *explicit_key_path,
+                                              struct omnisu_app_profile *out_profs, uint32_t max_count,
                                               uint32_t *out_count, bool *out_existed)
 {
-    struct unisu_persisted_profiles_hdr hdr;
+    struct omnisu_persisted_profiles_hdr hdr;
     struct stat st;
     char key_path[320];
-    uint8_t key[UNISU_HMAC_KEY_BYTES];
-    uint8_t expected[UNISU_HMAC_TAG_BYTES];
+    uint8_t key[OMNISU_HMAC_KEY_BYTES];
+    uint8_t expected[OMNISU_HMAC_TAG_BYTES];
     size_t body_bytes;
     size_t mac_len;
     size_t got;
@@ -682,60 +682,60 @@ static inline int unisu_profiles_conf_load_ex(const char *conf_path, const char 
         }
         got += (size_t)r;
     }
-    if (hdr.magic != UNISU_PERSIST_PROF_MAGIC || hdr.version != UNISU_ABI_VERSION ||
-        hdr.count > UNISU_MAX_PERSIST_PROFS || hdr.count > max_count) {
+    if (hdr.magic != OMNISU_PERSIST_PROF_MAGIC || hdr.version != OMNISU_ABI_VERSION ||
+        hdr.count > OMNISU_MAX_PERSIST_PROFS || hdr.count > max_count) {
         close(fd);
         return -EINVAL;
     }
 
-    body_bytes = (size_t)hdr.count * sizeof(struct unisu_app_profile);
+    body_bytes = (size_t)hdr.count * sizeof(struct omnisu_app_profile);
     if (body_bytes > 0U && !out_profs) {
         close(fd);
         return -EINVAL;
     }
-    rc = unisu_cfg_read_exact_eof(fd, out_profs, body_bytes);
+    rc = omnisu_cfg_read_exact_eof(fd, out_profs, body_bytes);
     close(fd);
     if (rc != 0)
         return -EIO;
 
-    unisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
-    rc = unisu_cfg_load_or_create_key(key_path, false, key);
+    omnisu_cfg_derive_key_path(conf_path, explicit_key_path, key_path, sizeof(key_path));
+    rc = omnisu_cfg_load_or_create_key(key_path, false, key);
     if (rc != 0)
         return -EBADMSG;
 
-    mac_len = offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256) + body_bytes;
+    mac_len = offsetof(struct omnisu_persisted_profiles_hdr, hmac_sha256) + body_bytes;
     mac_buf = (uint8_t *)malloc(mac_len);
     if (!mac_buf) {
-        unisu_memzero_explicit(key, sizeof(key));
+        omnisu_memzero_explicit(key, sizeof(key));
         return -ENOMEM;
     }
-    memcpy(mac_buf, &hdr, offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256));
+    memcpy(mac_buf, &hdr, offsetof(struct omnisu_persisted_profiles_hdr, hmac_sha256));
     if (body_bytes > 0U)
-        memcpy(mac_buf + offsetof(struct unisu_persisted_profiles_hdr, hmac_sha256), out_profs, body_bytes);
-    unisu_hmac_sha256(key, sizeof(key), mac_buf, mac_len, expected);
-    unisu_memzero_explicit(key, sizeof(key));
+        memcpy(mac_buf + offsetof(struct omnisu_persisted_profiles_hdr, hmac_sha256), out_profs, body_bytes);
+    omnisu_hmac_sha256(key, sizeof(key), mac_buf, mac_len, expected);
+    omnisu_memzero_explicit(key, sizeof(key));
     free(mac_buf);
 
-    if (!unisu_ct_memeq(hdr.hmac_sha256, expected, sizeof(expected)))
+    if (!omnisu_ct_memeq(hdr.hmac_sha256, expected, sizeof(expected)))
         return -EBADMSG;
 
     for (uint32_t i = 0U; i < hdr.count; i++) {
-        if (unisu_validate_profile(&out_profs[i]) != 0)
+        if (omnisu_validate_profile(&out_profs[i]) != 0)
             return -EINVAL;
     }
     *out_count = hdr.count;
     return 0;
 }
 
-static inline int unisu_profiles_conf_load(const char *conf_path, const char *explicit_key_path,
-                                           struct unisu_app_profile *out_profs, uint32_t max_count,
+static inline int omnisu_profiles_conf_load(const char *conf_path, const char *explicit_key_path,
+                                           struct omnisu_app_profile *out_profs, uint32_t max_count,
                                            uint32_t *out_count)
 {
-    return unisu_profiles_conf_load_ex(conf_path, explicit_key_path, out_profs, max_count,
+    return omnisu_profiles_conf_load_ex(conf_path, explicit_key_path, out_profs, max_count,
                                        out_count, NULL);
 }
 
-static inline int unisu_cfg_lock_acquire(const char *conf_path, int *out_lock_fd)
+static inline int omnisu_cfg_lock_acquire(const char *conf_path, int *out_lock_fd)
 {
     char lock_path[384];
     struct stat st;
@@ -747,7 +747,7 @@ static inline int unisu_cfg_lock_acquire(const char *conf_path, int *out_lock_fd
     if (snprintf(lock_path, sizeof(lock_path), "%s.lock", conf_path) >= (int)sizeof(lock_path))
         return -ENAMETOOLONG;
 
-    unisu_cfg_mkdir_parents(lock_path, 0700);
+    omnisu_cfg_mkdir_parents(lock_path, 0700);
     fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return -errno;
@@ -770,7 +770,7 @@ static inline int unisu_cfg_lock_acquire(const char *conf_path, int *out_lock_fd
     }
 }
 
-static inline void unisu_cfg_lock_release(int lock_fd)
+static inline void omnisu_cfg_lock_release(int lock_fd)
 {
     if (lock_fd >= 0) {
         (void)flock(lock_fd, LOCK_UN);
@@ -778,22 +778,22 @@ static inline void unisu_cfg_lock_release(int lock_fd)
     }
 }
 
-static inline int unisu_profiles_conf_upsert_locked(const char *conf_path,
+static inline int omnisu_profiles_conf_upsert_locked(const char *conf_path,
                                                     const char *explicit_key_path,
-                                                    const struct unisu_app_profile *prof)
+                                                    const struct omnisu_app_profile *prof)
 {
-    struct unisu_app_profile *arr;
+    struct omnisu_app_profile *arr;
     uint32_t count = 0U;
     bool existed = false;
     bool replaced = false;
     int rc;
 
-    arr = (struct unisu_app_profile *)calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    arr = (struct omnisu_app_profile *)calloc(OMNISU_MAX_PERSIST_PROFS, sizeof(*arr));
     if (!arr)
         return -ENOMEM;
 
     /* Strict distinction: missing file (ENOENT -> rc==0, existed==false) vs read/tamper failure (rc<0) */
-    rc = unisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, UNISU_MAX_PERSIST_PROFS,
+    rc = omnisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, OMNISU_MAX_PERSIST_PROFS,
                                      &count, &existed);
     if (rc != 0) {
         free(arr);
@@ -809,47 +809,47 @@ static inline int unisu_profiles_conf_upsert_locked(const char *conf_path,
         }
     }
     if (!replaced) {
-        if (count >= UNISU_MAX_PERSIST_PROFS) {
+        if (count >= OMNISU_MAX_PERSIST_PROFS) {
             free(arr);
             return -ENOSPC;
         }
         arr[count++] = *prof;
     }
 
-    rc = unisu_profiles_conf_save(conf_path, explicit_key_path, arr, count);
+    rc = omnisu_profiles_conf_save(conf_path, explicit_key_path, arr, count);
     free(arr);
     return rc;
 }
 
-static inline int unisu_profiles_conf_upsert_atomic(const char *conf_path,
+static inline int omnisu_profiles_conf_upsert_atomic(const char *conf_path,
                                                     const char *explicit_key_path,
-                                                    const struct unisu_app_profile *prof)
+                                                    const struct omnisu_app_profile *prof)
 {
     int lock_fd = -1;
     int rc;
 
     if (!conf_path || !prof)
         return -EINVAL;
-    rc = unisu_validate_profile(prof);
+    rc = omnisu_validate_profile(prof);
     if (rc != 0)
         return rc;
 
-    rc = unisu_cfg_lock_acquire(conf_path, &lock_fd);
+    rc = omnisu_cfg_lock_acquire(conf_path, &lock_fd);
     if (rc != 0)
         return rc;
 
-    rc = unisu_profiles_conf_upsert_locked(conf_path, explicit_key_path, prof);
-    unisu_cfg_lock_release(lock_fd);
+    rc = omnisu_profiles_conf_upsert_locked(conf_path, explicit_key_path, prof);
+    omnisu_cfg_lock_release(lock_fd);
     return rc;
 }
 
-static inline int unisu_profiles_conf_delete_locked(const char *conf_path,
+static inline int omnisu_profiles_conf_delete_locked(const char *conf_path,
                                                     const char *explicit_key_path,
                                                     uint32_t app_uid,
                                                     bool *out_had_entry,
                                                     bool *out_disk_updated)
 {
-    struct unisu_app_profile *arr;
+    struct omnisu_app_profile *arr;
     uint32_t count = 0U;
     uint32_t out_n = 0U;
     bool existed = false;
@@ -860,11 +860,11 @@ static inline int unisu_profiles_conf_delete_locked(const char *conf_path,
     if (out_disk_updated)
         *out_disk_updated = false;
 
-    arr = (struct unisu_app_profile *)calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    arr = (struct omnisu_app_profile *)calloc(OMNISU_MAX_PERSIST_PROFS, sizeof(*arr));
     if (!arr)
         return -ENOMEM;
 
-    rc = unisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, UNISU_MAX_PERSIST_PROFS,
+    rc = omnisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, OMNISU_MAX_PERSIST_PROFS,
                                      &count, &existed);
     if (rc != 0) {
         free(arr);
@@ -882,7 +882,7 @@ static inline int unisu_profiles_conf_delete_locked(const char *conf_path,
     if (out_n != count) {
         if (out_had_entry)
             *out_had_entry = true;
-        rc = unisu_profiles_conf_save(conf_path, explicit_key_path, arr, out_n);
+        rc = omnisu_profiles_conf_save(conf_path, explicit_key_path, arr, out_n);
         if (rc == 0 && out_disk_updated)
             *out_disk_updated = true;
     }
@@ -891,7 +891,7 @@ static inline int unisu_profiles_conf_delete_locked(const char *conf_path,
     return rc;
 }
 
-static inline int unisu_profiles_conf_delete_atomic(const char *conf_path,
+static inline int omnisu_profiles_conf_delete_atomic(const char *conf_path,
                                                     const char *explicit_key_path,
                                                     uint32_t app_uid)
 {
@@ -901,12 +901,12 @@ static inline int unisu_profiles_conf_delete_atomic(const char *conf_path,
     if (!conf_path)
         return -EINVAL;
 
-    rc = unisu_cfg_lock_acquire(conf_path, &lock_fd);
+    rc = omnisu_cfg_lock_acquire(conf_path, &lock_fd);
     if (rc != 0)
         return rc;
 
-    rc = unisu_profiles_conf_delete_locked(conf_path, explicit_key_path, app_uid, NULL, NULL);
-    unisu_cfg_lock_release(lock_fd);
+    rc = omnisu_profiles_conf_delete_locked(conf_path, explicit_key_path, app_uid, NULL, NULL);
+    omnisu_cfg_lock_release(lock_fd);
     return rc;
 }
 
@@ -921,34 +921,34 @@ static inline int unisu_profiles_conf_delete_atomic(const char *conf_path,
  * For delete transactions, kernel -ENOENT never short-circuits disk cleanup so
  * retrying after a previous persist failure deterministically removes stale entries.
  */
-enum unisu_profile_tx_sync_state {
-    UNISU_PROF_TX_SYNCED = 0,
-    UNISU_PROF_TX_ROLLED_BACK = 1,
-    UNISU_PROF_TX_DESYNCED = 2,
+enum omnisu_profile_tx_sync_state {
+    OMNISU_PROF_TX_SYNCED = 0,
+    OMNISU_PROF_TX_ROLLED_BACK = 1,
+    OMNISU_PROF_TX_DESYNCED = 2,
     /* New disk file was atomically published by rename(); only parent-dir durability sync failed */
-    UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED = 3,
+    OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED = 3,
 };
 
-struct unisu_profile_tx_ops {
-    int (*get_kernel_fn)(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata);
+struct omnisu_profile_tx_ops {
+    int (*get_kernel_fn)(uint32_t app_uid, struct omnisu_app_profile *out_prof, void *udata);
     int (*get_manager_uid_fn)(uint32_t *out_mgr_uid, void *udata);
-    int (*upsert_kernel_fn)(const struct unisu_app_profile *prof, bool is_manager, void *udata);
+    int (*upsert_kernel_fn)(const struct omnisu_app_profile *prof, bool is_manager, void *udata);
     int (*delete_kernel_fn)(uint32_t app_uid, void *udata);
-    /* Optional override for fault injection; NULL uses real unisu_profiles_conf_save_ops() */
+    /* Optional override for fault injection; NULL uses real omnisu_profiles_conf_save_ops() */
     int (*save_conf_fn)(const char *conf_path, const char *explicit_key_path,
-                        const struct unisu_app_profile *profs, uint32_t count, void *udata);
+                        const struct omnisu_app_profile *profs, uint32_t count, void *udata);
     void *udata;
     /* Optional detailed save hook / I/O ops preserving published vs pre-rename failure phase */
     int (*save_conf_ex_fn)(const char *conf_path, const char *explicit_key_path,
-                           const struct unisu_app_profile *profs, uint32_t count,
-                           struct unisu_cfg_write_result *out_wres, void *udata);
-    const struct unisu_cfg_io_ops *io_ops;
+                           const struct omnisu_app_profile *profs, uint32_t count,
+                           struct omnisu_cfg_write_result *out_wres, void *udata);
+    const struct omnisu_cfg_io_ops *io_ops;
 };
 
-struct unisu_profile_tx_result {
+struct omnisu_profile_tx_result {
     int primary_rc;
     int rollback_rc;
-    enum unisu_profile_tx_sync_state sync_state;
+    enum omnisu_profile_tx_sync_state sync_state;
     bool kernel_updated;
     bool kernel_already_absent;
     bool disk_updated;
@@ -957,14 +957,14 @@ struct unisu_profile_tx_result {
     bool disk_durability_unconfirmed;
 };
 
-static inline int unisu_profile_tx_save_dispatch(const struct unisu_profile_tx_ops *ops,
+static inline int omnisu_profile_tx_save_dispatch(const struct omnisu_profile_tx_ops *ops,
                                                  const char *conf_path,
                                                  const char *explicit_key_path,
-                                                 const struct unisu_app_profile *profs,
+                                                 const struct omnisu_app_profile *profs,
                                                  uint32_t count,
-                                                 struct unisu_cfg_write_result *out_wres)
+                                                 struct omnisu_cfg_write_result *out_wres)
 {
-    struct unisu_cfg_write_result wres;
+    struct omnisu_cfg_write_result wres;
     int rc;
 
     memset(&wres, 0, sizeof(wres));
@@ -984,23 +984,23 @@ static inline int unisu_profile_tx_save_dispatch(const struct unisu_profile_tx_o
             *out_wres = wres;
         return rc;
     }
-    rc = unisu_profiles_conf_save_ops(conf_path, explicit_key_path, profs, count,
+    rc = omnisu_profiles_conf_save_ops(conf_path, explicit_key_path, profs, count,
                                       ops ? ops->io_ops : NULL, &wres);
     if (out_wres)
         *out_wres = wres;
     return rc;
 }
 
-static inline int unisu_profile_tx_set(const char *conf_path,
+static inline int omnisu_profile_tx_set(const char *conf_path,
                                        const char *explicit_key_path,
-                                       const struct unisu_app_profile *prof,
+                                       const struct omnisu_app_profile *prof,
                                        bool is_manager,
-                                       const struct unisu_profile_tx_ops *ops,
-                                       struct unisu_profile_tx_result *out_res)
+                                       const struct omnisu_profile_tx_ops *ops,
+                                       struct omnisu_profile_tx_result *out_res)
 {
-    struct unisu_profile_tx_result res;
-    struct unisu_app_profile *arr = NULL;
-    struct unisu_app_profile prev_kprof;
+    struct omnisu_profile_tx_result res;
+    struct omnisu_app_profile *arr = NULL;
+    struct omnisu_app_profile prev_kprof;
     uint32_t count = 0U;
     uint32_t prev_mgr_uid = ~0U;
     bool prev_mgr_known = false;
@@ -1013,7 +1013,7 @@ static inline int unisu_profile_tx_set(const char *conf_path,
 
     memset(&res, 0, sizeof(res));
     memset(&prev_kprof, 0, sizeof(prev_kprof));
-    res.sync_state = UNISU_PROF_TX_SYNCED;
+    res.sync_state = OMNISU_PROF_TX_SYNCED;
 
     if (!conf_path || !prof || !ops || !ops->upsert_kernel_fn) {
         res.primary_rc = -EINVAL;
@@ -1021,7 +1021,7 @@ static inline int unisu_profile_tx_set(const char *conf_path,
             *out_res = res;
         return -EINVAL;
     }
-    rc = unisu_validate_profile(prof);
+    rc = omnisu_validate_profile(prof);
     if (rc != 0) {
         res.primary_rc = rc;
         if (out_res)
@@ -1029,7 +1029,7 @@ static inline int unisu_profile_tx_set(const char *conf_path,
         return rc;
     }
 
-    rc = unisu_cfg_lock_acquire(conf_path, &lock_fd);
+    rc = omnisu_cfg_lock_acquire(conf_path, &lock_fd);
     if (rc != 0) {
         res.primary_rc = rc;
         if (out_res)
@@ -1037,9 +1037,9 @@ static inline int unisu_profile_tx_set(const char *conf_path,
         return rc;
     }
 
-    arr = (struct unisu_app_profile *)calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    arr = (struct omnisu_app_profile *)calloc(OMNISU_MAX_PERSIST_PROFS, sizeof(*arr));
     if (!arr) {
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = -ENOMEM;
         if (out_res)
             *out_res = res;
@@ -1047,11 +1047,11 @@ static inline int unisu_profile_tx_set(const char *conf_path,
     }
 
     /* 1. Read & verify existing disk snapshot BEFORE mutating kernel state */
-    rc = unisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, UNISU_MAX_PERSIST_PROFS,
+    rc = omnisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, OMNISU_MAX_PERSIST_PROFS,
                                      &count, &existed);
     if (rc != 0) {
         free(arr);
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = rc;
         if (out_res)
             *out_res = res;
@@ -1068,9 +1068,9 @@ static inline int unisu_profile_tx_set(const char *conf_path,
         }
     }
     if (!replaced) {
-        if (count >= UNISU_MAX_PERSIST_PROFS) {
+        if (count >= OMNISU_MAX_PERSIST_PROFS) {
             free(arr);
-            unisu_cfg_lock_release(lock_fd);
+            omnisu_cfg_lock_release(lock_fd);
             res.primary_rc = -ENOSPC;
             if (out_res)
                 *out_res = res;
@@ -1097,7 +1097,7 @@ static inline int unisu_profile_tx_set(const char *conf_path,
     rc = ops->upsert_kernel_fn(prof, is_manager, ops->udata);
     if (rc != 0) {
         free(arr);
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = rc;
         if (out_res)
             *out_res = res;
@@ -1107,14 +1107,14 @@ static inline int unisu_profile_tx_set(const char *conf_path,
 
     /* 4. Commit updated config atomically under the same flock */
     {
-        struct unisu_cfg_write_result wres;
+        struct omnisu_cfg_write_result wres;
         memset(&wres, 0, sizeof(wres));
-        rc = unisu_profile_tx_save_dispatch(ops, conf_path, explicit_key_path, arr, count, &wres);
+        rc = omnisu_profile_tx_save_dispatch(ops, conf_path, explicit_key_path, arr, count, &wres);
         free(arr);
         if (rc == 0) {
             res.disk_updated = true;
-            res.sync_state = UNISU_PROF_TX_SYNCED;
-            unisu_cfg_lock_release(lock_fd);
+            res.sync_state = OMNISU_PROF_TX_SYNCED;
+            omnisu_cfg_lock_release(lock_fd);
             if (out_res)
                 *out_res = res;
             return 0;
@@ -1130,8 +1130,8 @@ static inline int unisu_profile_tx_set(const char *conf_path,
             res.rollback_rc = 0;
             res.disk_updated = true;
             res.disk_durability_unconfirmed = true;
-            res.sync_state = UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED;
-            unisu_cfg_lock_release(lock_fd);
+            res.sync_state = OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED;
+            omnisu_cfg_lock_release(lock_fd);
             if (out_res)
                 *out_res = res;
             return rc;
@@ -1144,56 +1144,56 @@ static inline int unisu_profile_tx_set(const char *conf_path,
         bool prev_was_mgr = prev_mgr_known && (prev_mgr_uid == prof->app_uid);
         bool mgr_overwrote_other = is_manager && (!prev_mgr_known || (prev_mgr_uid != ~0U && prev_mgr_uid != prof->app_uid));
         bool prev_mgr_pinned = prev_was_mgr &&
-                               ((prev_kprof.flags & UNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U);
+                               ((prev_kprof.flags & OMNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U);
         int comp_rc = -EOPNOTSUPP;
 
         if (!prev_kernel_known || mgr_overwrote_other || (is_manager && prev_mgr_pinned)) {
-            res.sync_state = UNISU_PROF_TX_DESYNCED;
+            res.sync_state = OMNISU_PROF_TX_DESYNCED;
             res.rollback_rc = -EOPNOTSUPP;
         } else if (had_prev_kernel) {
             if (is_manager && !prev_was_mgr) {
                 /* Promoting a non-manager UID to first manager mutated g_manager_uid: delete to reset, then restore */
                 if (!ops->delete_kernel_fn) {
-                    res.sync_state = UNISU_PROF_TX_DESYNCED;
+                    res.sync_state = OMNISU_PROF_TX_DESYNCED;
                     res.rollback_rc = -EOPNOTSUPP;
                 } else {
                     comp_rc = ops->delete_kernel_fn(prof->app_uid, ops->udata);
                     if (comp_rc == 0)
                         comp_rc = ops->upsert_kernel_fn(&prev_kprof, false, ops->udata);
                     res.rollback_rc = comp_rc;
-                    res.sync_state = (comp_rc == 0) ? UNISU_PROF_TX_ROLLED_BACK : UNISU_PROF_TX_DESYNCED;
+                    res.sync_state = (comp_rc == 0) ? OMNISU_PROF_TX_ROLLED_BACK : OMNISU_PROF_TX_DESYNCED;
                 }
             } else {
                 bool restore_as_mgr = is_manager && prev_was_mgr;
                 comp_rc = ops->upsert_kernel_fn(&prev_kprof, restore_as_mgr, ops->udata);
                 res.rollback_rc = comp_rc;
-                res.sync_state = (comp_rc == 0) ? UNISU_PROF_TX_ROLLED_BACK : UNISU_PROF_TX_DESYNCED;
+                res.sync_state = (comp_rc == 0) ? OMNISU_PROF_TX_ROLLED_BACK : OMNISU_PROF_TX_DESYNCED;
             }
         } else if (ops->delete_kernel_fn) {
             comp_rc = ops->delete_kernel_fn(prof->app_uid, ops->udata);
             res.rollback_rc = comp_rc;
-            res.sync_state = (comp_rc == 0) ? UNISU_PROF_TX_ROLLED_BACK : UNISU_PROF_TX_DESYNCED;
+            res.sync_state = (comp_rc == 0) ? OMNISU_PROF_TX_ROLLED_BACK : OMNISU_PROF_TX_DESYNCED;
         } else {
-            res.sync_state = UNISU_PROF_TX_DESYNCED;
+            res.sync_state = OMNISU_PROF_TX_DESYNCED;
             res.rollback_rc = -EOPNOTSUPP;
         }
     }
 
-    unisu_cfg_lock_release(lock_fd);
+    omnisu_cfg_lock_release(lock_fd);
     if (out_res)
         *out_res = res;
     return rc;
 }
 
-static inline int unisu_profile_tx_delete(const char *conf_path,
+static inline int omnisu_profile_tx_delete(const char *conf_path,
                                           const char *explicit_key_path,
                                           uint32_t app_uid,
-                                          const struct unisu_profile_tx_ops *ops,
-                                          struct unisu_profile_tx_result *out_res)
+                                          const struct omnisu_profile_tx_ops *ops,
+                                          struct omnisu_profile_tx_result *out_res)
 {
-    struct unisu_profile_tx_result res;
-    struct unisu_app_profile *arr = NULL;
-    struct unisu_app_profile prev_kprof;
+    struct omnisu_profile_tx_result res;
+    struct omnisu_app_profile *arr = NULL;
+    struct omnisu_app_profile prev_kprof;
     uint32_t count = 0U;
     uint32_t out_n = 0U;
     uint32_t prev_mgr_uid = ~0U;
@@ -1206,7 +1206,7 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
 
     memset(&res, 0, sizeof(res));
     memset(&prev_kprof, 0, sizeof(prev_kprof));
-    res.sync_state = UNISU_PROF_TX_SYNCED;
+    res.sync_state = OMNISU_PROF_TX_SYNCED;
 
     if (!conf_path || !ops || !ops->delete_kernel_fn) {
         res.primary_rc = -EINVAL;
@@ -1215,7 +1215,7 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
         return -EINVAL;
     }
 
-    krc = unisu_cfg_lock_acquire(conf_path, &lock_fd);
+    krc = omnisu_cfg_lock_acquire(conf_path, &lock_fd);
     if (krc != 0) {
         res.primary_rc = krc;
         if (out_res)
@@ -1223,9 +1223,9 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
         return krc;
     }
 
-    arr = (struct unisu_app_profile *)calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    arr = (struct omnisu_app_profile *)calloc(OMNISU_MAX_PERSIST_PROFS, sizeof(*arr));
     if (!arr) {
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = -ENOMEM;
         if (out_res)
             *out_res = res;
@@ -1233,11 +1233,11 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
     }
 
     /* 1. Read & verify existing disk snapshot BEFORE mutating kernel state */
-    prc = unisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, UNISU_MAX_PERSIST_PROFS,
+    prc = omnisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, OMNISU_MAX_PERSIST_PROFS,
                                       &count, &existed);
     if (prc != 0) {
         free(arr);
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = prc;
         if (out_res)
             *out_res = res;
@@ -1266,7 +1266,7 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
         res.kernel_already_absent = true;
     } else {
         free(arr);
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = krc;
         if (out_res)
             *out_res = res;
@@ -1276,8 +1276,8 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
     /* 4. If disk has no matching entry, both kernel and disk now confirm absence */
     if (!res.disk_had_entry) {
         free(arr);
-        unisu_cfg_lock_release(lock_fd);
-        res.sync_state = UNISU_PROF_TX_SYNCED;
+        omnisu_cfg_lock_release(lock_fd);
+        res.sync_state = OMNISU_PROF_TX_SYNCED;
         if (out_res)
             *out_res = res;
         return 0;
@@ -1285,14 +1285,14 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
 
     /* 5. Persist removal from profiles.conf */
     {
-        struct unisu_cfg_write_result wres;
+        struct omnisu_cfg_write_result wres;
         memset(&wres, 0, sizeof(wres));
-        prc = unisu_profile_tx_save_dispatch(ops, conf_path, explicit_key_path, arr, out_n, &wres);
+        prc = omnisu_profile_tx_save_dispatch(ops, conf_path, explicit_key_path, arr, out_n, &wres);
         free(arr);
         if (prc == 0) {
             res.disk_updated = true;
-            res.sync_state = UNISU_PROF_TX_SYNCED;
-            unisu_cfg_lock_release(lock_fd);
+            res.sync_state = OMNISU_PROF_TX_SYNCED;
+            omnisu_cfg_lock_release(lock_fd);
             if (out_res)
                 *out_res = res;
             return 0;
@@ -1307,8 +1307,8 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
             res.rollback_rc = 0;
             res.disk_updated = true;
             res.disk_durability_unconfirmed = true;
-            res.sync_state = UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED;
-            unisu_cfg_lock_release(lock_fd);
+            res.sync_state = OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED;
+            omnisu_cfg_lock_release(lock_fd);
             if (out_res)
                 *out_res = res;
             return prc;
@@ -1320,31 +1320,31 @@ static inline int unisu_profile_tx_delete(const char *conf_path,
     if (res.kernel_updated && had_prev_kernel && ops->upsert_kernel_fn) {
         bool was_mgr = prev_mgr_known && (prev_mgr_uid == app_uid);
         bool mgr_unknown_pinned = (!prev_mgr_known && ops->get_manager_uid_fn != NULL &&
-                                   ((prev_kprof.flags & UNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U));
+                                   ((prev_kprof.flags & OMNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U));
         bool mgr_pinned = was_mgr &&
-                          ((prev_kprof.flags & UNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U);
+                          ((prev_kprof.flags & OMNISU_PROF_FLAG_VERIFY_CERT_SHA256) != 0U);
         if (mgr_pinned || mgr_unknown_pinned) {
             /* Restoring a cert-pinned manager resets runtime verified state; report DESYNCED honestly */
             res.rollback_rc = -EOPNOTSUPP;
-            res.sync_state = UNISU_PROF_TX_DESYNCED;
+            res.sync_state = OMNISU_PROF_TX_DESYNCED;
         } else {
             int comp_rc = ops->upsert_kernel_fn(&prev_kprof, was_mgr, ops->udata);
             res.rollback_rc = comp_rc;
-            res.sync_state = (comp_rc == 0) ? UNISU_PROF_TX_ROLLED_BACK : UNISU_PROF_TX_DESYNCED;
+            res.sync_state = (comp_rc == 0) ? OMNISU_PROF_TX_ROLLED_BACK : OMNISU_PROF_TX_DESYNCED;
         }
     } else {
         /* Kernel was already absent (-ENOENT) or no snapshot/upsert callback available */
         res.rollback_rc = res.kernel_already_absent ? 0 : -EOPNOTSUPP;
-        res.sync_state = UNISU_PROF_TX_DESYNCED;
+        res.sync_state = OMNISU_PROF_TX_DESYNCED;
     }
 
-    unisu_cfg_lock_release(lock_fd);
+    omnisu_cfg_lock_release(lock_fd);
     if (out_res)
         *out_res = res;
     return prc;
 }
 
-struct unisu_profile_restore_result {
+struct omnisu_profile_restore_result {
     int primary_rc;
     uint32_t loaded_count;
     uint32_t applied_count;
@@ -1355,18 +1355,18 @@ struct unisu_profile_restore_result {
 
 /*
  * P1-06: Replay persisted profiles into the kernel under the exact same
- * profile config transaction flock used by unisu_profile_tx_set/delete.
+ * profile config transaction flock used by omnisu_profile_tx_set/delete.
  * Holds flock across reading profiles.conf and replaying every entry to
  * the kernel so concurrent Set/Delete transactions cannot invert order.
  * Fails closed immediately if lock acquisition fails (never replays unlocked).
  */
-static inline int unisu_profile_tx_restore(const char *conf_path,
+static inline int omnisu_profile_tx_restore(const char *conf_path,
                                            const char *explicit_key_path,
-                                           const struct unisu_profile_tx_ops *ops,
-                                           struct unisu_profile_restore_result *out_res)
+                                           const struct omnisu_profile_tx_ops *ops,
+                                           struct omnisu_profile_restore_result *out_res)
 {
-    struct unisu_profile_restore_result res;
-    struct unisu_app_profile *arr = NULL;
+    struct omnisu_profile_restore_result res;
+    struct omnisu_app_profile *arr = NULL;
     uint32_t count = 0U;
     int lock_fd = -1;
     int rc;
@@ -1379,7 +1379,7 @@ static inline int unisu_profile_tx_restore(const char *conf_path,
         return -EINVAL;
     }
 
-    rc = unisu_cfg_lock_acquire(conf_path, &lock_fd);
+    rc = omnisu_cfg_lock_acquire(conf_path, &lock_fd);
     if (rc != 0) {
         res.primary_rc = rc;
         if (out_res)
@@ -1388,20 +1388,20 @@ static inline int unisu_profile_tx_restore(const char *conf_path,
     }
     res.lock_acquired = true;
 
-    arr = (struct unisu_app_profile *)calloc(UNISU_MAX_PERSIST_PROFS, sizeof(*arr));
+    arr = (struct omnisu_app_profile *)calloc(OMNISU_MAX_PERSIST_PROFS, sizeof(*arr));
     if (!arr) {
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = -ENOMEM;
         if (out_res)
             *out_res = res;
         return -ENOMEM;
     }
 
-    rc = unisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, UNISU_MAX_PERSIST_PROFS,
+    rc = omnisu_profiles_conf_load_ex(conf_path, explicit_key_path, arr, OMNISU_MAX_PERSIST_PROFS,
                                      &count, NULL);
     if (rc != 0) {
         free(arr);
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         res.primary_rc = rc;
         if (out_res)
             *out_res = res;
@@ -1417,7 +1417,7 @@ static inline int unisu_profile_tx_restore(const char *conf_path,
             res.failed_uid = arr[i].app_uid;
             res.failed_during_replay = true;
             free(arr);
-            unisu_cfg_lock_release(lock_fd);
+            omnisu_cfg_lock_release(lock_fd);
             if (out_res)
                 *out_res = res;
             return rc;
@@ -1426,7 +1426,7 @@ static inline int unisu_profile_tx_restore(const char *conf_path,
 
     res.applied_count = count;
     free(arr);
-    unisu_cfg_lock_release(lock_fd);
+    omnisu_cfg_lock_release(lock_fd);
     if (out_res)
         *out_res = res;
     return 0;
@@ -1436,4 +1436,4 @@ static inline int unisu_profile_tx_restore(const char *conf_path,
 }
 #endif
 
-#endif /* UNISU_PUB_CONFIG_IO_H */
+#endif /* OMNISU_CONFIG_IO_H */

@@ -1,0 +1,127 @@
+;; SPDX-License-Identifier: Apache-2.0
+;;
+;; omnisu_root.cil - Least-Privilege Declarative SELinux Policy Module for OmniSU
+;; Compatible with OpenHarmony / HarmonyOS NEXT secilc35 (-c 31 -U deny -O -D).
+;;
+;; Security & Conformance Invariants:
+;;   1. Zero dontaudit rules (full AVC transparency under Phase-1 -D and Enforcing=1).
+;;   2. Zero typepermissive domains (omnisu_root runs strictly in Enforcing=1).
+;;   3. Zero unlabeled access, zero wildcard grants, zero neverallow drift (+0).
+;;   4. Isolated privileged domain u:r:omnisu_root:s0 (never reuses u:r:init:s0).
+;;   5. Supports /system/lib64/omnisu_stage read-only EROFS, /dev/unix/socket/omnisu_sock,
+;;      and /data/omnisu / /data/service/el1/public/omnisu least-privilege lifecycle.
+
+(type omnisu_root)
+(roletype r omnisu_root)
+(typeattributeset mlstrustedsubject (omnisu_root))
+
+(type omnisu_exec)
+(type omnisu_data_file)
+(type omnisu_socket)
+(roletype object_r omnisu_exec)
+(roletype object_r omnisu_data_file)
+(roletype object_r omnisu_socket)
+(typeattributeset mlstrustedobject (omnisu_data_file omnisu_socket))
+
+;; Controlled entry from init into isolated u:r:omnisu_root:s0 domain
+(allow init_40 omnisu_exec (file (read getattr map open execute)))
+(allow init_40 omnisu_root (process (transition dyntransition siginh rlimitinh noatsecure signal sigkill sigstop signull)))
+(typetransition init_40 omnisu_exec process omnisu_root)
+(allow init_40 omnisu_data_file (dir (create open read write getattr setattr search add_name remove_name rmdir)))
+(allow init_40 omnisu_data_file (file (create open read write getattr setattr append rename unlink lock)))
+(allow init_40 omnisu_socket (sock_file (getattr open read write unlink)))
+(allow init_40 omnisu_root (unix_stream_socket (connectto read write getattr getopt shutdown)))
+(allow init_40 omnisu_root (fd (use)))
+
+;; omnisu_root self-confinement & runtime primitives
+(allow omnisu_root omnisu_exec (file (entrypoint read getattr map open execute execute_no_trans)))
+(allow omnisu_root self (process (fork sigchld signal sigkill sigstop signull getsched setsched setpgid setcap setrlimit setexec setcurrent execmem)))
+(allow omnisu_root self (dir (ioctl read getattr lock open search)))
+(allow omnisu_root self (file (ioctl read write getattr lock append map open)))
+(allow omnisu_root self (lnk_file (read getattr)))
+(allow omnisu_root self (fd (use)))
+(allow omnisu_root self (fifo_file (read write open getattr lock append)))
+(allow omnisu_root self (unix_stream_socket (create bind listen accept connect read write getattr setattr setopt getopt shutdown connectto)))
+(allow omnisu_root self (unix_dgram_socket (create bind connect read write getattr setattr setopt getopt sendto)))
+(allow omnisu_root self (capability (chown fowner fsetid kill net_admin net_raw setgid setpcap setuid sys_admin sys_chroot sys_nice sys_resource)))
+(allow omnisu_root init_40 (fd (use)))
+(allow omnisu_root init_40 (process (sigchld)))
+(allow omnisu_root init_40 (dir (search open read getattr)))
+(allow omnisu_root init_40 (file (read open getattr)))
+(allow omnisu_root init_40 (lnk_file (read getattr)))
+
+;; Dedicated persistent config & broker socket types (including labeledfs/tmpfs associate)
+(allow omnisu_data_file labeledfs_40 (filesystem (associate)))
+(allow omnisu_data_file tmpfs_40 (filesystem (associate)))
+(allow omnisu_exec labeledfs_40 (filesystem (associate)))
+(allow omnisu_exec tmpfs_40 (filesystem (associate)))
+(allow omnisu_socket tmpfs_40 (filesystem (associate)))
+(allow omnisu_root omnisu_data_file (dir (create open read write getattr setattr search add_name remove_name rmdir lock)))
+(allow omnisu_root omnisu_data_file (file (create open read write getattr setattr append map rename unlink lock)))
+(allow omnisu_root omnisu_data_file (lnk_file (create open read getattr unlink)))
+(allow omnisu_root omnisu_socket (sock_file (create open read write getattr setattr unlink)))
+(typetransition omnisu_root dev_unix_socket_40 sock_file omnisu_socket)
+
+;; Minimal system/library/filesystem/device access under Enforcing=1
+(allow omnisu_root rootfs_40 (dir (search open read getattr mounton)))
+(allow omnisu_root rootfs_40 (lnk_file (read getattr)))
+(allow omnisu_root system_file_40 (dir (search open read getattr mounton)))
+(allow omnisu_root system_file_40 (file (read getattr open map)))
+(allow omnisu_root system_bin_file_40 (dir (search open read getattr)))
+(allow omnisu_root system_bin_file_40 (file (read getattr open map execute execute_no_trans)))
+(allow omnisu_root system_bin_file_40 (lnk_file (read getattr)))
+(allow omnisu_root system_lib_file_40 (dir (search open read getattr mounton)))
+(allow omnisu_root system_lib_file_40 (file (read getattr open map execute execmod)))
+(allow omnisu_root system_lib_file_40 (lnk_file (read getattr)))
+(allow omnisu_root sh_exec_40 (file (read getattr open map execute execute_no_trans)))
+
+;; /data/omnisu & /data/service/el1/public/omnisu traversal + EROFS stage mount
+(allow omnisu_root data_file_40 (dir (search open read getattr)))
+(allow omnisu_root data_service_file_40 (dir (search open read getattr)))
+(allow omnisu_root data_service_el1_file_40 (dir (search open read getattr add_name remove_name write)))
+(allow omnisu_root data_service_el1_file_40 (file (read getattr open lock)))
+(allow omnisu_root labeledfs_40 (filesystem (getattr mount unmount remount)))
+(allow omnisu_root tmpfs_40 (dir (search open read getattr add_name remove_name create write rmdir mounton)))
+(allow omnisu_root tmpfs_40 (file (create read write open getattr setattr map rename unlink)))
+(allow omnisu_root tmpfs_40 (filesystem (getattr mount unmount remount)))
+
+;; Minimal /dev, /proc, /sys, loop, and HarmonyOS /dev/__parameters__ access
+(allow omnisu_root dev_file_40 (dir (search open read getattr)))
+(allow omnisu_root dev_unix_file_40 (dir (search open read getattr)))
+(allow omnisu_root dev_unix_socket_40 (dir (search open read getattr add_name remove_name write)))
+(allow omnisu_root dev_null_file_40 (chr_file (read write open getattr ioctl)))
+(allow omnisu_root dev_zero_file_40 (chr_file (read write open getattr map)))
+(allow omnisu_root dev_random_file_40 (chr_file (read open getattr ioctl)))
+(allow omnisu_root dev_console_file_40 (chr_file (read write open getattr ioctl)))
+(allow omnisu_root dev_loop_control_file_40 (chr_file (read write open getattr ioctl)))
+(allow omnisu_root dev_block_file_40 (blk_file (read open getattr ioctl)))
+(allow omnisu_root dev_parameters_file_40 (dir (search open read getattr add_name write)))
+(allow omnisu_root dev_parameters_file_40 (file (create read write open getattr setattr map)))
+(allow omnisu_root dev_at_file_40 (chr_file (read write open getattr ioctl)))
+;; Restrict /dev/access_token_id ioctl to HMOS_ATOKEN_SET_ID (0x4102) so system.cil neverallowx
+;; blocking 0x4105/0x4106/0x4108 stays strictly satisfied (+0/+0).
+(allowx omnisu_root dev_at_file_40 (ioctl chr_file (0x4102)))
+(allow omnisu_root proc_file_40 (dir (search open read getattr)))
+(allow omnisu_root proc_file_40 (file (read open getattr)))
+(allow omnisu_root proc_file_40 (lnk_file (read getattr)))
+(allow omnisu_root sys_file_40 (dir (search open read getattr)))
+(allow omnisu_root sys_file_40 (file (read open getattr)))
+(allow omnisu_root sys_file_40 (lnk_file (read getattr)))
+(allow omnisu_root sysfs_transparent_hugepage (dir (search open read getattr)))
+(allow omnisu_root sysfs_transparent_hugepage (file (read open getattr)))
+(allow omnisu_root sysfs_block_loop (dir (search open read getattr)))
+(allow omnisu_root sysfs_block_loop (file (read open getattr)))
+
+;; Explicit client broker IPC from Shell / HDC / AppSpawn / NWebSpawn
+(allow sh_40 omnisu_socket (sock_file (getattr open read write)))
+(allow sh_40 omnisu_root (unix_stream_socket (connectto read write getattr getopt shutdown)))
+(allow omnisu_root sh_40 (fd (use)))
+(allow hdcd_40 omnisu_socket (sock_file (getattr open read write)))
+(allow hdcd_40 omnisu_root (unix_stream_socket (connectto read write getattr getopt shutdown)))
+(allow omnisu_root hdcd_40 (fd (use)))
+(allow appspawn_40 omnisu_socket (sock_file (getattr open read write)))
+(allow appspawn_40 omnisu_root (unix_stream_socket (connectto read write getattr getopt shutdown)))
+(allow omnisu_root appspawn_40 (fd (use)))
+(allow nwebspawn_40 omnisu_socket (sock_file (getattr open read write)))
+(allow nwebspawn_40 omnisu_root (unix_stream_socket (connectto read write getattr getopt shutdown)))
+(allow omnisu_root nwebspawn_40 (fd (use)))
