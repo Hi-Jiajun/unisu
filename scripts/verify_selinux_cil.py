@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Offline SELinux CIL verification gate for selinux/unisu_root.cil.
+"""Offline SELinux CIL verification gate for selinux/omnisu_root.cil.
 
 Supports two modes:
   1. Standalone mode (--standalone): static redline lint + minimal self-contained
@@ -196,30 +196,30 @@ int main(int argc, char **argv)
     }
     fclose(fp);
 
-    checks++; fails += check_ctx(&db, "u:r:unisu_root:s0");
-    checks++; fails += check_ctx(&db, "u:object_r:unisu_exec:s0");
-    checks++; fails += check_ctx(&db, "u:object_r:unisu_data_file:s0");
-    checks++; fails += check_ctx(&db, "u:object_r:unisu_socket:s0");
-    checks++; fails += check_av(&db, "init", "unisu_root", "process", "transition", 1);
-    checks++; fails += check_av(&db, "init", "unisu_root", "process", "dyntransition", 1);
-    checks++; fails += check_av(&db, "unisu_root", "unisu_exec", "file", "entrypoint", 1);
-    checks++; fails += check_av(&db, "unisu_root", "unisu_data_file", "file", "write", 1);
-    checks++; fails += check_av(&db, "unisu_root", "unisu_socket", "sock_file", "create", 1);
-    checks++; fails += check_av(&db, "unisu_root", "system_lib_file", "file", "execute", 1);
-    checks++; fails += check_av(&db, "unisu_root", "labeledfs", "filesystem", "mount", 1);
-    checks++; fails += check_av(&db, "unisu_root", "unisu_root", "process", "setpgid", 1);
-    checks++; fails += check_av(&db, "unisu_root", "unisu_root", "process", "setcap", 1);
-    checks++; fails += check_av(&db, "sh", "unisu_root", "unix_stream_socket", "connectto", 1);
-    checks++; fails += check_av(&db, "hdcd", "unisu_root", "unix_stream_socket", "connectto", 1);
+    checks++; fails += check_ctx(&db, "u:r:omnisu_root:s0");
+    checks++; fails += check_ctx(&db, "u:object_r:omnisu_exec:s0");
+    checks++; fails += check_ctx(&db, "u:object_r:omnisu_data_file:s0");
+    checks++; fails += check_ctx(&db, "u:object_r:omnisu_socket:s0");
+    checks++; fails += check_av(&db, "init", "omnisu_root", "process", "transition", 1);
+    checks++; fails += check_av(&db, "init", "omnisu_root", "process", "dyntransition", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_exec", "file", "entrypoint", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_data_file", "file", "write", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_socket", "sock_file", "create", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "system_lib_file", "file", "execute", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "labeledfs", "filesystem", "mount", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_root", "process", "setpgid", 1);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_root", "process", "setcap", 1);
+    checks++; fails += check_av(&db, "sh", "omnisu_root", "unix_stream_socket", "connectto", 1);
+    checks++; fails += check_av(&db, "hdcd", "omnisu_root", "unix_stream_socket", "connectto", 1);
     /* Negative least-privilege redlines */
-    checks++; fails += check_av(&db, "unisu_root", "unisu_root", "capability", "dac_override", 0);
-    checks++; fails += check_av(&db, "unisu_root", "unisu_root", "capability", "dac_read_search", 0);
-    checks++; fails += check_av(&db, "sh", "unisu_data_file", "file", "write", 0);
-    checks++; fails += check_av(&db, "sh", "unisu_root", "process", "transition", 0);
-    checks++; fails += check_av(&db, "normal_hap", "unisu_root", "unix_stream_socket", "connectto", 0);
-    checks++; fails += check_av(&db, "normal_hap", "unisu_data_file", "file", "read", 0);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_root", "capability", "dac_override", 0);
+    checks++; fails += check_av(&db, "omnisu_root", "omnisu_root", "capability", "dac_read_search", 0);
+    checks++; fails += check_av(&db, "sh", "omnisu_data_file", "file", "write", 0);
+    checks++; fails += check_av(&db, "sh", "omnisu_root", "process", "transition", 0);
+    checks++; fails += check_av(&db, "normal_hap", "omnisu_root", "unix_stream_socket", "connectto", 0);
+    checks++; fails += check_av(&db, "normal_hap", "omnisu_data_file", "file", "read", 0);
 
-    printf("LIBSEPOL_UNISU_VERIFY vers=%u mls=%d checks=%d passed=%d TOTAL_FAILS=%d\n",
+    printf("LIBSEPOL_OMNISU_VERIFY vers=%u mls=%d checks=%d passed=%d TOTAL_FAILS=%d\n",
            db.policyvers, db.mls, checks, checks - fails, fails);
     policydb_destroy(&db);
     return fails == 0 ? 0 : 1;
@@ -284,7 +284,7 @@ def count_strict_na(secilc: Path, cils: list[Path], out_p: Path) -> int:
     ], capture_output=True, text=True)
     lines = [
         ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines()
-        if "neverallow check failed" in ln
+        if "neverallow check failed" in ln or "neverallowx check failed" in ln
     ]
     if not lines and proc.returncode != 0:
         raise RuntimeError(f"secilc strict neverallow check failed ({proc.returncode}):\n{proc.stderr}")
@@ -303,8 +303,8 @@ def build_binary(secilc: Path, cils: list[Path], out_p: Path, *, strip_dontaudit
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify selinux/unisu_root.cil against secilc35 -D & libsepol.")
-    ap.add_argument("--cil", default=str(Path(__file__).resolve().parent.parent / "selinux/unisu_root.cil"))
+    ap = argparse.ArgumentParser(description="Verify selinux/omnisu_root.cil against secilc35 -D & libsepol.")
+    ap.add_argument("--cil", default=str(Path(__file__).resolve().parent.parent / "selinux/omnisu_root.cil"))
     ap.add_argument("--secilc", help="Path to secilc35 or secilc compiler binary.")
     ap.add_argument("--base-cil-dir", help="Optional HarmonyOS base CIL directory for full dual-policy gate.")
     ap.add_argument("--vendor-common-cil", help="Optional HarmonyOS baseline vendor_common.cil.")
@@ -327,7 +327,7 @@ def main() -> int:
     work_parent = Path(args.work_dir).resolve() if args.work_dir else None
     if work_parent:
         work_parent.mkdir(parents=True, exist_ok=True)
-    td = Path(tempfile.mkdtemp(prefix="unisu_cil_", dir=str(work_parent) if work_parent else None))
+    td = Path(tempfile.mkdtemp(prefix="omnisu_cil_", dir=str(work_parent) if work_parent else None))
     try:
         report: dict = {"passed": True, "cil": str(cil_path), "lint": lint_rep}
 
@@ -392,10 +392,10 @@ def main() -> int:
 
             report["harmonyos_dual_policy"] = {
                 "normal_na_base": na_norm_base,
-                "normal_na_with_unisu": na_norm_new,
+                "normal_na_with_omnisu": na_norm_new,
                 "normal_na_delta": na_norm_new - na_norm_base,
                 "dev_na_base": na_dev_base,
-                "dev_na_with_unisu": na_dev_new,
+                "dev_na_with_omnisu": na_dev_new,
                 "dev_na_delta": na_dev_new - na_dev_base,
                 "policy31_std_sha256": hn1,
                 "policy31_D_sha256": hd1,

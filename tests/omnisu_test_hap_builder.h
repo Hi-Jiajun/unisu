@@ -1,22 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * unisu_test_hap_builder.h - Deterministic Pure-C Cryptographic X.509 Chain,
+ * omnisu_test_hap_builder.h - Deterministic Pure-C Cryptographic X.509 Chain,
  * CMS SignedData (real ECDSA P-256 / P-384 signatures over canonical 0x31 SET
  * OF signedAttrs), and HarmonyOS HAP v2/v3 Merkle-Bound Test Fixture Builder.
  */
-#ifndef UNISU_PUB_TEST_HAP_BUILDER_H
-#define UNISU_PUB_TEST_HAP_BUILDER_H
+#ifndef OMNISU_TEST_HAP_BUILDER_H
+#define OMNISU_TEST_HAP_BUILDER_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#ifndef UNISU_ENABLE_TEST_SIGNER
-#define UNISU_ENABLE_TEST_SIGNER 1
+#ifndef OMNISU_ENABLE_TEST_SIGNER
+#define OMNISU_ENABLE_TEST_SIGNER 1
 #endif
-#include "unisu_hap_crypto.h"
-#include "unisu_hap_cms.h"
+#include "omnisu_hap_crypto.h"
+#include "omnisu_hap_cms.h"
 
 struct test_der_buf {
     uint8_t *data;
@@ -92,21 +92,21 @@ static inline void tdb_put_tlv(struct test_der_buf *b, uint8_t tag,
 }
 
 /* Deterministic test-only scalar derivation (zero secret material, always 1 <= d < n) */
-static inline size_t test_derive_ec_priv(enum unisu_ec_curve curve, uint8_t tag_byte,
+static inline size_t test_derive_ec_priv(enum omnisu_ec_curve curve, uint8_t tag_byte,
                                          uint8_t seed_byte, uint8_t out_priv[48])
 {
     uint8_t inp[16];
-    size_t klen = (curve == UNISU_EC_P384) ? 48U : 32U;
+    size_t klen = (curve == OMNISU_EC_P384) ? 48U : 32U;
 
-    memcpy(inp, "UNISU_S3_KEY", 12U);
+    memcpy(inp, "OMNISU_S3_KEY", 12U);
     inp[12] = (uint8_t)curve;
     inp[13] = tag_byte;
     inp[14] = seed_byte;
     inp[15] = 0x5AU;
-    if (curve == UNISU_EC_P384)
-        unisu_hap_sha512_variant(inp, sizeof(inp), true, out_priv);
+    if (curve == OMNISU_EC_P384)
+        omnisu_hap_sha512_variant(inp, sizeof(inp), true, out_priv);
     else
-        unisu_hap_sha256(inp, sizeof(inp), out_priv);
+        omnisu_hap_sha256(inp, sizeof(inp), out_priv);
     /* Clamp top byte strictly below curve order n's MSB */
     out_priv[0] &= 0x3FU;
     if (out_priv[klen - 1U] == 0U)
@@ -144,9 +144,9 @@ static inline size_t test_build_x509_name(const char *cn, uint8_t *out, size_t c
  * ECDSA P-256 / P-384 keys, BasicConstraints, KeyUsage, optional pathLen, and SKI.
  */
 static inline size_t test_build_x509_cert_signed_validity(
-    enum unisu_ec_curve subj_curve,
-    enum unisu_ec_curve iss_curve,
-    enum unisu_cms_hash_alg sig_hash,
+    enum omnisu_ec_curve subj_curve,
+    enum omnisu_ec_curve iss_curve,
+    enum omnisu_cms_hash_alg sig_hash,
     uint8_t serial_byte,
     const char *issuer_cn,
     const char *subject_cn,
@@ -175,13 +175,13 @@ static inline size_t test_build_x509_cert_signed_validity(
     uint8_t iss_b[160], sub_b[160], tbs_b[1024], tbs_tlv[1056], cert_b[1280];
     uint8_t pub_uncomp[97], pubkey_bs[98];
     uint8_t tbs_digest[64], sig_der[128], sig_bs[130];
-    size_t pub_len = (subj_curve == UNISU_EC_P384) ? 97U : 65U;
-    size_t subj_priv_len = (subj_curve == UNISU_EC_P384) ? 48U : 32U;
-    size_t iss_priv_len = (iss_curve == UNISU_EC_P384) ? 48U : 32U;
+    size_t pub_len = (subj_curve == OMNISU_EC_P384) ? 97U : 65U;
+    size_t subj_priv_len = (subj_curve == OMNISU_EC_P384) ? 48U : 32U;
+    size_t iss_priv_len = (iss_curve == OMNISU_EC_P384) ? 48U : 32U;
     size_t iss_len, sub_len, alg_len, spki_len, sig_der_len = 0U;
     struct test_der_buf tmp, tbs, tbs_wrap, cert;
 
-    if (unisu_test_ec_derive_pubkey(subj_curve, subj_priv, subj_priv_len, pub_uncomp) != 0)
+    if (omnisu_test_ec_derive_pubkey(subj_curve, subj_priv, subj_priv_len, pub_uncomp) != 0)
         return 0U;
 
     /* [0] EXPLICIT INTEGER 2 (X.509 v3) */
@@ -199,7 +199,7 @@ static inline size_t test_build_x509_cert_signed_validity(
         uint8_t inner[24];
         struct test_der_buf ti, ta;
         tdb_init(&ti, inner, sizeof(inner));
-        if (sig_hash == UNISU_HASH_SHA384)
+        if (sig_hash == OMNISU_HASH_SHA384)
             tdb_put_tlv(&ti, 0x06U, oid_ecdsa_sha384, sizeof(oid_ecdsa_sha384));
         else
             tdb_put_tlv(&ti, 0x06U, oid_ecdsa_sha256, sizeof(oid_ecdsa_sha256));
@@ -219,7 +219,7 @@ static inline size_t test_build_x509_cert_signed_validity(
         uint8_t pa_raw[32], sp_raw[144];
         tdb_init(&pa, pa_raw, sizeof(pa_raw));
         tdb_put_tlv(&pa, 0x06U, oid_ec_pubkey, sizeof(oid_ec_pubkey));
-        if (subj_curve == UNISU_EC_P384)
+        if (subj_curve == OMNISU_EC_P384)
             tdb_put_tlv(&pa, 0x06U, oid_p384, sizeof(oid_p384));
         else
             tdb_put_tlv(&pa, 0x06U, oid_p256, sizeof(oid_p256));
@@ -328,10 +328,10 @@ static inline size_t test_build_x509_cert_signed_validity(
         return 0U;
 
     /* Sign tbs_tlv cryptographically with issuer private key */
-    if (unisu_hap_hash_oneshot(sig_hash, tbs_wrap.data, tbs_wrap.len, tbs_digest) != 0)
+    if (omnisu_hap_hash_oneshot(sig_hash, tbs_wrap.data, tbs_wrap.len, tbs_digest) != 0)
         return 0U;
-    if (unisu_test_ecdsa_sign_der(iss_curve, iss_priv, iss_priv_len,
-                                  tbs_digest, unisu_hash_alg_len(sig_hash),
+    if (omnisu_test_ecdsa_sign_der(iss_curve, iss_priv, iss_priv_len,
+                                  tbs_digest, omnisu_hash_alg_len(sig_hash),
                                   sig_der, &sig_der_len) != 0)
         return 0U;
 
@@ -351,9 +351,9 @@ static inline size_t test_build_x509_cert_signed_validity(
     }
 }
 
-static inline size_t test_build_x509_cert_signed(enum unisu_ec_curve subj_curve,
-                                                 enum unisu_ec_curve iss_curve,
-                                                 enum unisu_cms_hash_alg sig_hash,
+static inline size_t test_build_x509_cert_signed(enum omnisu_ec_curve subj_curve,
+                                                 enum omnisu_ec_curve iss_curve,
+                                                 enum omnisu_cms_hash_alg sig_hash,
                                                  uint8_t serial_byte,
                                                  const char *issuer_cn,
                                                  const char *subject_cn,
@@ -383,9 +383,9 @@ static inline size_t test_build_x509_cert(uint8_t serial_byte, const char *issue
                                           uint8_t *out, size_t cap)
 {
     uint8_t leaf_priv[48], ca_priv[48];
-    (void)test_derive_ec_priv(UNISU_EC_P256, 0x11U, serial_byte, leaf_priv);
-    (void)test_derive_ec_priv(UNISU_EC_P256, 0x22U, serial_byte, ca_priv);
-    return test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+    (void)test_derive_ec_priv(OMNISU_EC_P256, 0x11U, serial_byte, leaf_priv);
+    (void)test_derive_ec_priv(OMNISU_EC_P256, 0x22U, serial_byte, ca_priv);
+    return test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                        serial_byte, issuer_cn, subject_cn,
                                        false, false, 0U, true, 0x80U, 7U,
                                        ski16, leaf_priv, ca_priv, out, cap);
@@ -394,17 +394,17 @@ static inline size_t test_build_x509_cert(uint8_t serial_byte, const char *issue
 /* Compute exact HarmonyOS HAP v2/v3 1 MiB chunk Merkle ContentDigestBlock for standard test ZIP */
 static inline size_t test_build_hap_merkle_econtent(uint32_t sb_version,
                                                     const uint8_t *profile_cms, size_t profile_len,
-                                                    enum unisu_cms_hash_alg hash_alg,
+                                                    enum omnisu_cms_hash_alg hash_alg,
                                                     uint8_t out_ec[96])
 {
     static const char fname[] = "module.json";
-    static const char fdata[] = "{\"app\":\"unisu\"}";
+    static const char fdata[] = "{\"app\":\"omnisu\"}";
     uint8_t lfh_buf[128], cd_buf[128], mod_eocd[22];
     struct test_der_buf b_lfh, b_cd, b_eocd;
-    struct unisu_hap_hash_ctx outer;
+    struct omnisu_hap_hash_ctx outer;
     uint8_t top_hdr[5], root_dig[64];
-    uint32_t sign_alg = (hash_alg == UNISU_HASH_SHA384) ? 0x0202U : 0x0201U;
-    uint32_t dlen = (uint32_t)unisu_hash_alg_len(hash_alg);
+    uint32_t sign_alg = (hash_alg == OMNISU_HASH_SHA384) ? 0x0202U : 0x0201U;
+    uint32_t dlen = (uint32_t)omnisu_hash_alg_len(hash_alg);
     uint32_t total_chunks;
 
     tdb_init(&b_lfh, lfh_buf, sizeof(lfh_buf));
@@ -452,27 +452,27 @@ static inline size_t test_build_hap_merkle_econtent(uint32_t sb_version,
     tdb_put_le32(&b_eocd, (uint32_t)b_lfh.len); /* cd_off patched to sb_start = lfh_len */
     tdb_put_le16(&b_eocd, 0U);
 
-    total_chunks = unisu_hap_count_chunks(b_lfh.len) +
-                   unisu_hap_count_chunks(b_cd.len) +
-                   unisu_hap_count_chunks(sizeof(mod_eocd));
+    total_chunks = omnisu_hap_count_chunks(b_lfh.len) +
+                   omnisu_hap_count_chunks(b_cd.len) +
+                   omnisu_hap_count_chunks(sizeof(mod_eocd));
     top_hdr[0] = 0x5AU;
-    unisu_hap_store_le32(top_hdr + 1U, total_chunks);
-    if (unisu_hap_hash_init(&outer, hash_alg) != 0)
+    omnisu_hap_store_le32(top_hdr + 1U, total_chunks);
+    if (omnisu_hap_hash_init(&outer, hash_alg) != 0)
         return 0U;
-    unisu_hap_hash_update(&outer, top_hdr, 5U);
-    if (unisu_hap_merkle_feed_segment(&outer, hash_alg, b_lfh.data, b_lfh.len) != 0 ||
-        unisu_hap_merkle_feed_segment(&outer, hash_alg, b_cd.data, b_cd.len) != 0 ||
-        unisu_hap_merkle_feed_segment(&outer, hash_alg, mod_eocd, sizeof(mod_eocd)) != 0)
+    omnisu_hap_hash_update(&outer, top_hdr, 5U);
+    if (omnisu_hap_merkle_feed_segment(&outer, hash_alg, b_lfh.data, b_lfh.len) != 0 ||
+        omnisu_hap_merkle_feed_segment(&outer, hash_alg, b_cd.data, b_cd.len) != 0 ||
+        omnisu_hap_merkle_feed_segment(&outer, hash_alg, mod_eocd, sizeof(mod_eocd)) != 0)
         return 0U;
     if (profile_cms && profile_len > 0U)
-        unisu_hap_hash_update(&outer, profile_cms, profile_len);
-    unisu_hap_hash_final(&outer, root_dig);
+        omnisu_hap_hash_update(&outer, profile_cms, profile_len);
+    omnisu_hap_hash_final(&outer, root_dig);
 
-    unisu_hap_store_le32(out_ec + 0U, sb_version);
-    unisu_hap_store_le32(out_ec + 4U, 1U);
-    unisu_hap_store_le32(out_ec + 8U, 8U + dlen);
-    unisu_hap_store_le32(out_ec + 12U, sign_alg);
-    unisu_hap_store_le32(out_ec + 16U, dlen);
+    omnisu_hap_store_le32(out_ec + 0U, sb_version);
+    omnisu_hap_store_le32(out_ec + 4U, 1U);
+    omnisu_hap_store_le32(out_ec + 8U, 8U + dlen);
+    omnisu_hap_store_le32(out_ec + 12U, sign_alg);
+    omnisu_hap_store_le32(out_ec + 16U, dlen);
     memcpy(out_ec + 20U, root_dig, dlen);
     return 20U + (size_t)dlen;
 }
@@ -483,8 +483,8 @@ static inline size_t test_build_hap_merkle_econtent(uint32_t sb_version,
  *   - Real eContent + canonical 0x31 SET OF signedAttrs ECDSA signature
  *   - Optional trust anchor DER output
  */
-static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
-                                                   enum unisu_cms_hash_alg hash_alg,
+static inline size_t test_build_cms_signed_data_ex(enum omnisu_ec_curve curve,
+                                                   enum omnisu_cms_hash_alg hash_alg,
                                                    uint8_t leaf_serial,
                                                    bool include_ca_cert,
                                                    bool self_signed_leaf,
@@ -515,7 +515,7 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
     const uint8_t *ec_ptr;
     size_t ec_len;
     uint8_t ec_digest[64];
-    size_t hlen = unisu_hash_alg_len(hash_alg);
+    size_t hlen = omnisu_hash_alg_len(hash_alg);
     uint8_t dig_alg[32], sig_alg[32];
     size_t dig_alg_len, sig_alg_len;
     uint8_t si_b[640], sd_b[3800], ci_b[4096];
@@ -529,14 +529,14 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
 
     if (self_signed_leaf) {
         leaf_len = test_build_x509_cert_signed(curve, curve, hash_alg, leaf_serial,
-                                               "UniSU-Forged-Self", "UniSU-Forged-Self",
+                                               "OmniSU-Forged-Self", "OmniSU-Forged-Self",
                                                false, false, 0U, true, 0x80U, 7U,
                                                use_ski_v3 ? ski : NULL,
                                                leaf_priv, leaf_priv,
                                                leaf_cert, sizeof(leaf_cert));
     } else {
         leaf_len = test_build_x509_cert_signed(curve, curve, hash_alg, leaf_serial,
-                                               "UniSU-Root-CA", "UniSU-Manager-App",
+                                               "OmniSU-Root-CA", "OmniSU-Manager-App",
                                                false, false, 0U, true, 0x80U, 7U,
                                                use_ski_v3 ? ski : NULL,
                                                leaf_priv, ca_priv,
@@ -545,11 +545,11 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
     if (leaf_len == 0U)
         return 0U;
     if (out_leaf_sha256)
-        unisu_hap_sha256(leaf_cert, leaf_len, out_leaf_sha256);
+        omnisu_hap_sha256(leaf_cert, leaf_len, out_leaf_sha256);
 
     if (include_ca_cert || out_ca_der) {
         ca_len = test_build_x509_cert_signed(curve, curve, hash_alg, (uint8_t)(leaf_serial + 10U),
-                                             "UniSU-Root-CA", "UniSU-Root-CA",
+                                             "OmniSU-Root-CA", "OmniSU-Root-CA",
                                              true, true, 1U, true, 0x06U, 1U,
                                              NULL, ca_priv, ca_priv,
                                              ca_cert, sizeof(ca_cert));
@@ -570,7 +570,7 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
             return 0U;
         ec_ptr = default_ec;
     }
-    if (unisu_hap_hash_oneshot(hash_alg, ec_ptr, ec_len, ec_digest) != 0)
+    if (omnisu_hap_hash_oneshot(hash_alg, ec_ptr, ec_len, ec_digest) != 0)
         return 0U;
 
     /* digestAlgorithm AlgorithmIdentifier */
@@ -580,7 +580,7 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
         tdb_init(&t, tmp, sizeof(tmp));
         if (weak_sha1_oid)
             tdb_put_tlv(&t, 0x06U, oid_sha1, sizeof(oid_sha1));
-        else if (hash_alg == UNISU_HASH_SHA384)
+        else if (hash_alg == OMNISU_HASH_SHA384)
             tdb_put_tlv(&t, 0x06U, oid_sha384, sizeof(oid_sha384));
         else
             tdb_put_tlv(&t, 0x06U, oid_sha256, sizeof(oid_sha256));
@@ -594,7 +594,7 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
         uint8_t tmp[24];
         struct test_der_buf t;
         tdb_init(&t, tmp, sizeof(tmp));
-        if (hash_alg == UNISU_HASH_SHA384)
+        if (hash_alg == OMNISU_HASH_SHA384)
             tdb_put_tlv(&t, 0x06U, oid_ecdsa_sha384, sizeof(oid_ecdsa_sha384));
         else
             tdb_put_tlv(&t, 0x06U, oid_ecdsa_sha256, sizeof(oid_ecdsa_sha256));
@@ -617,7 +617,7 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
             tdb_put_tlv(&si, 0x80U, ski, sizeof(ski));
         } else {
             uint8_t iss[160];
-            size_t il = test_build_x509_name(self_signed_leaf ? "UniSU-Forged-Self" : "UniSU-Root-CA",
+            size_t il = test_build_x509_name(self_signed_leaf ? "OmniSU-Forged-Self" : "OmniSU-Root-CA",
                                              iss, sizeof(iss));
             uint8_t ser[2] = { 0x20U, leaf_serial };
             tdb_init(&sb, sid_b, sizeof(sid_b));
@@ -658,9 +658,9 @@ static inline size_t test_build_cms_signed_data_ex(enum unisu_ec_curve curve,
             /* RFC 5652 s5.4: Sign EXPLICIT 0x31 SET OF signedAttrs */
             tdb_init(&sa_explicit, sa_set, sizeof(sa_set));
             tdb_put_tlv(&sa_explicit, 0x31U, sa.data, sa.len);
-            if (unisu_hap_hash_oneshot(hash_alg, sa_explicit.data, sa_explicit.len, sa_dig) != 0)
+            if (omnisu_hap_hash_oneshot(hash_alg, sa_explicit.data, sa_explicit.len, sa_dig) != 0)
                 return 0U;
-            if (unisu_test_ecdsa_sign_der(curve, leaf_priv, priv_len, sa_dig, hlen,
+            if (omnisu_test_ecdsa_sign_der(curve, leaf_priv, priv_len, sa_dig, hlen,
                                           sig_der, &sig_der_len) != 0)
                 return 0U;
         }
@@ -746,7 +746,7 @@ static inline size_t test_build_cms_signed_data(uint8_t leaf_serial,
                                                 uint8_t *out, size_t cap,
                                                 uint8_t out_leaf_sha256[32])
 {
-    return test_build_cms_signed_data_ex(UNISU_EC_P256, UNISU_HASH_SHA256, leaf_serial,
+    return test_build_cms_signed_data_ex(OMNISU_EC_P256, OMNISU_HASH_SHA256, leaf_serial,
                                          include_ca_cert, false, duplicate_signer,
                                          weak_sha1_oid, use_ski_v3, NULL, 0U,
                                          out, cap, out_leaf_sha256, NULL, NULL);
@@ -759,7 +759,7 @@ static inline size_t test_build_hap_container(uint32_t sb_version,
                                               uint8_t *out, size_t cap)
 {
     static const char fname[] = "module.json";
-    static const char fdata[] = "{\"app\":\"unisu\"}";
+    static const char fdata[] = "{\"app\":\"omnisu\"}";
     static const char magic_v3[17] = "<hap sign block>";
     static const char magic_v2[17] = "HAP Sig Block 42";
     struct test_der_buf b;
@@ -787,16 +787,16 @@ static inline size_t test_build_hap_container(uint32_t sb_version,
 
     /* 2. HAP Signing Block v2/v3: descriptors -> payloads -> 32B footer header */
     if (profile_cms) {
-        tdb_put_le32(&b, UNISU_HAP_SUBBLOCK_PROFILE);
+        tdb_put_le32(&b, OMNISU_HAP_SUBBLOCK_PROFILE);
         tdb_put_le32(&b, (uint32_t)profile_len);
         tdb_put_le32(&b, tbl_len);
-        tdb_put_le32(&b, UNISU_HAP_SUBBLOCK_APP_SIG);
+        tdb_put_le32(&b, OMNISU_HAP_SUBBLOCK_APP_SIG);
         tdb_put_le32(&b, (uint32_t)appsig_len);
         tdb_put_le32(&b, tbl_len + (uint32_t)profile_len);
         tdb_put(&b, profile_cms, profile_len);
         tdb_put(&b, appsig_cms, appsig_len);
     } else {
-        tdb_put_le32(&b, UNISU_HAP_SUBBLOCK_APP_SIG);
+        tdb_put_le32(&b, OMNISU_HAP_SUBBLOCK_APP_SIG);
         tdb_put_le32(&b, (uint32_t)appsig_len);
         tdb_put_le32(&b, tbl_len);
         tdb_put(&b, appsig_cms, appsig_len);
@@ -843,8 +843,8 @@ static inline size_t test_build_hap_container(uint32_t sb_version,
 
 /* End-to-end cryptographically signed & Merkle-bound HAP v2/v3 container builder */
 static inline size_t test_build_signed_hap_container(uint32_t sb_version,
-                                                     enum unisu_ec_curve curve,
-                                                     enum unisu_cms_hash_alg hash_alg,
+                                                     enum omnisu_ec_curve curve,
+                                                     enum omnisu_cms_hash_alg hash_alg,
                                                      uint8_t leaf_serial,
                                                      bool include_profile,
                                                      uint8_t *out, size_t cap,
@@ -856,7 +856,7 @@ static inline size_t test_build_signed_hap_container(uint32_t sb_version,
     size_t prof_len = 0U, app_len, ec_len;
 
     if (include_profile) {
-        static const uint8_t prof_json[] = "{\"version-name\":\"1.0.0\",\"bundle-name\":\"com.uniohos.unisu\"}";
+        static const uint8_t prof_json[] = "{\"version-name\":\"1.0.0\",\"bundle-name\":\"org.omnisu.manager\"}";
         prof_len = test_build_cms_signed_data_ex(curve, hash_alg, (uint8_t)(leaf_serial + 0x20U),
                                                  true, false, false, false, false,
                                                  prof_json, sizeof(prof_json) - 1U,
@@ -885,4 +885,4 @@ static inline size_t test_build_signed_hap_container(uint32_t sb_version,
                                     out, cap);
 }
 
-#endif /* UNISU_PUB_TEST_HAP_BUILDER_H */
+#endif /* OMNISU_TEST_HAP_BUILDER_H */

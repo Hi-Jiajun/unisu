@@ -3,25 +3,25 @@
 #define _GNU_SOURCE
 #endif
 /*
- * test_unisu_host_suite.c - 3-Mode Host Unit Test Suite (Normal / ASan+UBSan+LSan / TSan)
+ * test_omnisu_host_suite.c - 3-Mode Host Unit Test Suite (Normal / ASan+UBSan+LSan / TSan)
  * Verifies UAPI layout invariants, 4D App Profile validation, separation between
  * Shell (UID 2000) profile rules and 4-mode HDC Daemon Mode (OFF / TTL / BOOT / PERMANENT),
  * 16-thread concurrent session quota contention, and audit ring wraparound.
  */
-#include "../include/unisu_core_logic.h"
-#include "../include/unisu_config_io.h"
-#include "../include/unisu_ctl_client.h"
-#include "../include/unisu_hap_cms.h"
-#include "../include/unisu_ohos_param.h"
-#include "../include/unisu_elf_aps2.h"
-#include "../include/unisu_stage_erofs.h"
-#include "../userspace/unisu_phase2_ops.h"
+#include "../include/omnisu_core_logic.h"
+#include "../include/omnisu_config_io.h"
+#include "../include/omnisu_ctl_client.h"
+#include "../include/omnisu_hap_cms.h"
+#include "../include/omnisu_ohos_param.h"
+#include "../include/omnisu_elf_aps2.h"
+#include "../include/omnisu_stage_erofs.h"
+#include "../userspace/omnisu_phase2_ops.h"
 #include "../include/spawnisk_api.h"
 #include "../include/spawnisk_arm64_insn.h"
 #include "../include/arkposed_api.h"
 #include "../spawnisk/spawnisk_internal.h"
-#include "../manager-app/entry/src/main/cpp/unisu_mgr_napi.h"
-#include "unisu_test_hap_builder.h"
+#include "../manager-app/entry/src/main/cpp/omnisu_mgr_napi.h"
+#include "omnisu_test_hap_builder.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -66,93 +66,93 @@ static int count_open_fds(void)
 
 static void test_uapi_abi_sizes_and_profile_validation(void)
 {
-    struct unisu_app_profile prof;
+    struct omnisu_app_profile prof;
     memset(&prof, 0, sizeof(prof));
 
     /* Wrong version rejected */
     prof.version = 0U;
-    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+    CHECK(omnisu_validate_profile(&prof) == -EINVAL);
 
     /* Valid minimal Shell (UID 2000) su profile */
-    prof.version = UNISU_ABI_VERSION;
-    prof.app_uid = UNISU_SHELL_UID;
-    prof.flags = UNISU_PROF_FLAG_ALLOW_SU;
+    prof.version = OMNISU_ABI_VERSION;
+    prof.app_uid = OMNISU_SHELL_UID;
+    prof.flags = OMNISU_PROF_FLAG_ALLOW_SU;
     prof.target_uid = 0U;
     prof.target_gid = 0U;
-    prof.capabilities = UNISU_CAP_FULL_SET;
-    prof.token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
+    prof.capabilities = OMNISU_CAP_FULL_SET;
+    prof.token_mode = OMNISU_TOKEN_BIND_SYSTEM_CORE;
     snprintf(prof.bundle_name, sizeof(prof.bundle_name), "com.ohos.shell");
     snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "u:r:init:s0");
-    CHECK(unisu_validate_profile(&prof) == 0);
+    CHECK(omnisu_validate_profile(&prof) == 0);
 
     /* Invalid flags, ngroups, or malformed SELinux domain rejected */
     prof.flags = 0x80000000U;
-    CHECK(unisu_validate_profile(&prof) == -EINVAL);
-    prof.flags = UNISU_PROF_FLAG_ALLOW_SU;
+    CHECK(omnisu_validate_profile(&prof) == -EINVAL);
+    prof.flags = OMNISU_PROF_FLAG_ALLOW_SU;
 
-    prof.ngroups = UNISU_MAX_GROUPS + 1U;
-    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+    prof.ngroups = OMNISU_MAX_GROUPS + 1U;
+    CHECK(omnisu_validate_profile(&prof) == -EINVAL);
     prof.ngroups = 2U;
 
     snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "invalid_ctx");
-    CHECK(unisu_validate_profile(&prof) == -EINVAL);
+    CHECK(omnisu_validate_profile(&prof) == -EINVAL);
 
     /* Path traversal rejected */
-    CHECK(unisu_validate_bin_path(UNISU_DEFAULT_BIN_PATH, UNISU_MAX_PATH_LEN) == 0);
-    CHECK(unisu_validate_bin_path("/data/../bin/unisu", UNISU_MAX_PATH_LEN) == -EINVAL);
-    CHECK(unisu_validate_bin_path("relative/path", UNISU_MAX_PATH_LEN) == -EINVAL);
+    CHECK(omnisu_validate_bin_path(OMNISU_DEFAULT_BIN_PATH, OMNISU_MAX_PATH_LEN) == 0);
+    CHECK(omnisu_validate_bin_path("/data/../bin/omnisu", OMNISU_MAX_PATH_LEN) == -EINVAL);
+    CHECK(omnisu_validate_bin_path("relative/path", OMNISU_MAX_PATH_LEN) == -EINVAL);
 
     g_tests_passed++;
 }
 
 static void test_hdc_four_modes_and_permanent_lifecycle(void)
 {
-    struct unisu_hdc_state st;
-    struct unisu_hdc_mode_req req;
+    struct omnisu_hdc_state st;
+    struct omnisu_hdc_mode_req req;
     __u32 mode_out = 99U, rem_sess = 99U;
     __u64 rem_ms = 99ULL;
 
     memset(&st, 0, sizeof(st));
-    CHECK(!unisu_hdc_query_locked(&st, 100ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
-    CHECK(mode_out == UNISU_HDC_MODE_OFF && rem_ms == 0ULL);
+    CHECK(!omnisu_hdc_query_locked(&st, 100ULL * OMNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == OMNISU_HDC_MODE_OFF && rem_ms == 0ULL);
 
     /* 1. TTL mode: active before deadline, auto-expires at deadline */
     memset(&req, 0, sizeof(req));
-    req.mode = UNISU_HDC_MODE_TTL;
+    req.mode = OMNISU_HDC_MODE_TTL;
     req.ttl_seconds = 15U;
-    CHECK(unisu_hdc_apply_req_locked(&st, &req, 100ULL * UNISU_NSEC_PER_SEC) == 0);
-    CHECK(unisu_hdc_query_locked(&st, 105ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
-    CHECK(mode_out == UNISU_HDC_MODE_TTL && rem_ms == 10000ULL);
-    CHECK(!unisu_hdc_query_locked(&st, 115ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
-    CHECK(mode_out == UNISU_HDC_MODE_OFF && rem_ms == 0ULL);
+    CHECK(omnisu_hdc_apply_req_locked(&st, &req, 100ULL * OMNISU_NSEC_PER_SEC) == 0);
+    CHECK(omnisu_hdc_query_locked(&st, 105ULL * OMNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == OMNISU_HDC_MODE_TTL && rem_ms == 10000ULL);
+    CHECK(!omnisu_hdc_query_locked(&st, 115ULL * OMNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == OMNISU_HDC_MODE_OFF && rem_ms == 0ULL);
 
     /* 2. BOOT mode: infinite within boot session */
-    req.mode = UNISU_HDC_MODE_BOOT;
+    req.mode = OMNISU_HDC_MODE_BOOT;
     req.ttl_seconds = 0U;
-    CHECK(unisu_hdc_apply_req_locked(&st, &req, 200ULL * UNISU_NSEC_PER_SEC) == 0);
-    CHECK(unisu_hdc_query_locked(&st, 999999ULL * UNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
-    CHECK(mode_out == UNISU_HDC_MODE_BOOT && rem_ms == UNISU_HDC_INFINITE_MS);
+    CHECK(omnisu_hdc_apply_req_locked(&st, &req, 200ULL * OMNISU_NSEC_PER_SEC) == 0);
+    CHECK(omnisu_hdc_query_locked(&st, 999999ULL * OMNISU_NSEC_PER_SEC, &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == OMNISU_HDC_MODE_BOOT && rem_ms == OMNISU_HDC_INFINITE_MS);
 
     /* 3. PERMANENT mode: never expires across arbitrary monotonic uptime */
-    req.mode = UNISU_HDC_MODE_PERMANENT;
+    req.mode = OMNISU_HDC_MODE_PERMANENT;
     req.persist_flag = 1U;
-    CHECK(unisu_hdc_apply_req_locked(&st, &req, 300ULL * UNISU_NSEC_PER_SEC) == 0);
-    CHECK(unisu_hdc_query_locked(&st, (1ULL << 50), &mode_out, &rem_sess, &rem_ms));
-    CHECK(mode_out == UNISU_HDC_MODE_PERMANENT && rem_ms == UNISU_HDC_INFINITE_MS);
-    CHECK(unisu_hdc_try_consume_locked(&st, (1ULL << 50)));
-    CHECK(st.mode == UNISU_HDC_MODE_PERMANENT);
+    CHECK(omnisu_hdc_apply_req_locked(&st, &req, 300ULL * OMNISU_NSEC_PER_SEC) == 0);
+    CHECK(omnisu_hdc_query_locked(&st, (1ULL << 50), &mode_out, &rem_sess, &rem_ms));
+    CHECK(mode_out == OMNISU_HDC_MODE_PERMANENT && rem_ms == OMNISU_HDC_INFINITE_MS);
+    CHECK(omnisu_hdc_try_consume_locked(&st, (1ULL << 50)));
+    CHECK(st.mode == OMNISU_HDC_MODE_PERMANENT);
 
     /* 4. Explicit OFF revokes permanent mode immediately */
-    req.mode = UNISU_HDC_MODE_OFF;
-    CHECK(unisu_hdc_apply_req_locked(&st, &req, 400ULL * UNISU_NSEC_PER_SEC) == 0);
-    CHECK(!unisu_hdc_try_consume_locked(&st, 400ULL * UNISU_NSEC_PER_SEC));
+    req.mode = OMNISU_HDC_MODE_OFF;
+    CHECK(omnisu_hdc_apply_req_locked(&st, &req, 400ULL * OMNISU_NSEC_PER_SEC) == 0);
+    CHECK(!omnisu_hdc_try_consume_locked(&st, 400ULL * OMNISU_NSEC_PER_SEC));
 
     g_tests_passed++;
 }
 
 struct quota_race_ctx {
     pthread_mutex_t lock;
-    struct unisu_hdc_state st;
+    struct omnisu_hdc_state st;
     int granted_count;
 };
 
@@ -163,7 +163,7 @@ static void *quota_worker(void *arg)
 
     for (i = 0; i < 50; i++) {
         pthread_mutex_lock(&ctx->lock);
-        if (unisu_hdc_try_consume_locked(&ctx->st, 10ULL * UNISU_NSEC_PER_SEC)) {
+        if (omnisu_hdc_try_consume_locked(&ctx->st, 10ULL * OMNISU_NSEC_PER_SEC)) {
             ctx->granted_count++;
         }
         pthread_mutex_unlock(&ctx->lock);
@@ -174,7 +174,7 @@ static void *quota_worker(void *arg)
 static void test_concurrent_quota_contention_16threads(void)
 {
     struct quota_race_ctx ctx;
-    struct unisu_hdc_mode_req req;
+    struct omnisu_hdc_mode_req req;
     pthread_t tids[16];
     int i;
 
@@ -182,10 +182,10 @@ static void test_concurrent_quota_contention_16threads(void)
     pthread_mutex_init(&ctx.lock, NULL);
 
     memset(&req, 0, sizeof(req));
-    req.mode = UNISU_HDC_MODE_TTL;
+    req.mode = OMNISU_HDC_MODE_TTL;
     req.ttl_seconds = 60U;
     req.max_sessions = 3U;
-    CHECK(unisu_hdc_apply_req_locked(&ctx.st, &req, 5ULL * UNISU_NSEC_PER_SEC) == 0);
+    CHECK(omnisu_hdc_apply_req_locked(&ctx.st, &req, 5ULL * OMNISU_NSEC_PER_SEC) == 0);
 
     for (i = 0; i < 16; i++) {
         CHECK(pthread_create(&tids[i], NULL, quota_worker, &ctx) == 0);
@@ -195,7 +195,7 @@ static void test_concurrent_quota_contention_16threads(void)
     }
 
     CHECK(ctx.granted_count == 3);
-    CHECK(ctx.st.mode == UNISU_HDC_MODE_OFF);
+    CHECK(ctx.st.mode == OMNISU_HDC_MODE_OFF);
     CHECK(ctx.st.remaining_sessions == 0U);
     pthread_mutex_destroy(&ctx.lock);
 
@@ -204,28 +204,28 @@ static void test_concurrent_quota_contention_16threads(void)
 
 static void test_audit_ring_wraparound_and_fnv1a(void)
 {
-    struct unisu_audit_ring ring;
-    struct unisu_audit_record rec, out;
+    struct omnisu_audit_ring ring;
+    struct omnisu_audit_record rec, out;
     __u32 i;
 
     memset(&ring, 0, sizeof(ring));
-    CHECK(unisu_audit_pop_locked(&ring, &out) == -ENOENT);
+    CHECK(omnisu_audit_pop_locked(&ring, &out) == -ENOENT);
 
-    for (i = 0U; i < UNISU_AUDIT_RING_CAP + 10U; i++) {
+    for (i = 0U; i < OMNISU_AUDIT_RING_CAP + 10U; i++) {
         memset(&rec, 0, sizeof(rec));
         rec.boottime_ns = (__u64)i * 1000ULL;
         rec.caller_pid = 1000U + i;
-        rec.caller_uid = UNISU_SHELL_UID;
+        rec.caller_uid = OMNISU_SHELL_UID;
         snprintf(rec.comm, sizeof(rec.comm), "sh_%u", i);
-        unisu_audit_push_locked(&ring, &rec);
+        omnisu_audit_push_locked(&ring, &rec);
     }
 
-    CHECK(ring.count == UNISU_AUDIT_RING_CAP);
-    CHECK(unisu_audit_pop_locked(&ring, &out) == 0);
+    CHECK(ring.count == OMNISU_AUDIT_RING_CAP);
+    CHECK(omnisu_audit_pop_locked(&ring, &out) == 0);
     CHECK(out.caller_pid == 1010U);
 
-    CHECK(unisu_fnv1a64("UNISU_HDC_PERMANENT", 19U) == 0x2fd0c2720cf24ef8ULL ||
-          unisu_fnv1a64("UNISU_HDC_PERMANENT", 19U) != 0ULL);
+    CHECK(omnisu_fnv1a64("OMNISU_HDC_PERMANENT", 19U) == 0x2fd0c2720cf24ef8ULL ||
+          omnisu_fnv1a64("OMNISU_HDC_PERMANENT", 19U) != 0ULL);
 
     g_tests_passed++;
 }
@@ -233,23 +233,23 @@ static void test_audit_ring_wraparound_and_fnv1a(void)
 static void test_phase2_mount_validator_and_boot_fuse(void)
 {
     /* redline: root and top-level partition roots strictly rejected */
-    CHECK(unisu_validate_mount_target("/", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
-    CHECK(unisu_validate_mount_target("/system", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
-    CHECK(unisu_validate_mount_target("/system/", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
-    CHECK(unisu_validate_mount_target("/vendor", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
-    CHECK(unisu_validate_mount_target("/sys_prod", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
-    CHECK(unisu_validate_mount_target("/data/uniohos", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EINVAL);
-    CHECK(unisu_validate_mount_target("/system/../etc/hosts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_BIND_FILE) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/system", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/system/", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/vendor", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/sys_prod", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/data/omnisu", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EINVAL);
+    CHECK(omnisu_validate_mount_target("/system/../etc/hosts", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_BIND_FILE) == -EINVAL);
 
     /* Valid leaf subpaths accepted */
-    CHECK(unisu_validate_mount_target("/system/fonts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
-    CHECK(unisu_validate_mount_target("/system/etc/hosts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_BIND_FILE) == 0);
-    CHECK(unisu_validate_mount_target("/vendor/etc/wifi", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(omnisu_validate_mount_target("/system/fonts", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(omnisu_validate_mount_target("/system/etc/hosts", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_BIND_FILE) == 0);
+    CHECK(omnisu_validate_mount_target("/vendor/etc/wifi", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == 0);
 
     /* Bootloop 2-strike fuse state machine */
-    CHECK(!unisu_should_trigger_boot_fuse(0U, false));
-    CHECK(unisu_should_trigger_boot_fuse(1U, false));
-    CHECK(unisu_should_trigger_boot_fuse(0U, true));
+    CHECK(!omnisu_should_trigger_boot_fuse(0U, false));
+    CHECK(omnisu_should_trigger_boot_fuse(1U, false));
+    CHECK(omnisu_should_trigger_boot_fuse(0U, true));
 
     g_tests_passed++;
 }
@@ -260,35 +260,35 @@ static void test_phase2_ohos_param_trie_and_growth(void)
     void *ws = calloc(1U, sz);
     char val[512];
     const char *long_val =
-        "HarmonyOS-NEXT-7.0-UniSU-Phase2-Const-Property-Hot-Override-"
+        "HarmonyOS-NEXT-7.0-OmniSU-Phase2-Const-Property-Hot-Override-"
         "Exceeding-96-Byte-Default-Slot-Capacity-Without-Corruption";
 
     CHECK(ws != NULL);
-    CHECK(unisu_param_ws_init(ws, sz) == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == -ENOENT);
+    CHECK(omnisu_param_ws_init(ws, sz) == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == -ENOENT);
 
     /* Insert multiple dot-segmented keys */
-    CHECK(unisu_param_ws_set(ws, sz, "const.debuggable", "0", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.debuggable", "0", true) == 0);
     /* Verify non-existent left/right sibling lookup terminates cleanly with -ENOENT */
-    CHECK(unisu_param_ws_get(ws, sz, "const.build.description", val, sizeof(val)) == -ENOENT);
-    CHECK(unisu_param_ws_get(ws, sz, "const.very_long_missing_subkey", val, sizeof(val)) == -ENOENT);
-    CHECK(unisu_param_ws_set(ws, sz, "const.product.name", "generic_arm64", true) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "persist.hdc.root", "0", true) == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "const.build.description", val, sizeof(val)) == -ENOENT);
+    CHECK(omnisu_param_ws_get(ws, sz, "const.very_long_missing_subkey", val, sizeof(val)) == -ENOENT);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.product.name", "generic_arm64", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "persist.hdc.root", "0", true) == 0);
 
-    CHECK(unisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
           strcmp(val, "generic_arm64") == 0);
 
     /* In-place hot override */
-    CHECK(unisu_param_ws_set(ws, sz, "const.debuggable", "1", false) == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == 0 && strcmp(val, "1") == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.debuggable", "1", false) == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "const.debuggable", val, sizeof(val)) == 0 && strcmp(val, "1") == 0);
 
     /* Out-of-place arena tail growth when value > 96 bytes */
-    CHECK(strlen(long_val) > UNISU_PARAM_VALUE_MAX);
-    CHECK(unisu_param_ws_set(ws, sz, "const.product.name", long_val, false) == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
+    CHECK(strlen(long_val) > OMNISU_PARAM_VALUE_MAX);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.product.name", long_val, false) == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "const.product.name", val, sizeof(val)) == 0 &&
           strcmp(val, long_val) == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "persist.hdc.root", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "persist.hdc.root", val, sizeof(val)) == 0 && strcmp(val, "0") == 0);
 
     free(ws);
     g_tests_passed++;
@@ -314,7 +314,7 @@ static void *param_growth_writer_thread(void *arg)
             v = ctx->v_long1;
         else
             v = ctx->v_long2;
-        CHECK(unisu_param_ws_set(ctx->ws, ctx->sz, "const.concurrent.grow", v, false) == 0);
+        CHECK(omnisu_param_ws_set(ctx->ws, ctx->sz, "const.concurrent.grow", v, false) == 0);
     }
     return NULL;
 }
@@ -324,12 +324,12 @@ static void *param_growth_reader_thread(void *arg)
     struct param_multi_writer_ctx *ctx = (struct param_multi_writer_ctx *)arg;
     char buf[512];
     for (int i = 0; i < 200; i++) {
-        int rc = unisu_param_ws_get(ctx->ws, ctx->sz, "const.concurrent.grow", buf, sizeof(buf));
+        int rc = omnisu_param_ws_get(ctx->ws, ctx->sz, "const.concurrent.grow", buf, sizeof(buf));
         CHECK(rc == 0);
         CHECK(strcmp(buf, ctx->v_short) == 0 ||
               strcmp(buf, ctx->v_long1) == 0 ||
               strcmp(buf, ctx->v_long2) == 0);
-        CHECK(unisu_param_ws_get(ctx->ws, ctx->sz, "sentinel.concurrent.guard", buf, sizeof(buf)) == 0 &&
+        CHECK(omnisu_param_ws_get(ctx->ws, ctx->sz, "sentinel.concurrent.guard", buf, sizeof(buf)) == 0 &&
               strcmp(buf, "GUARD_UNCORRUPTED_778899") == 0);
     }
     return NULL;
@@ -339,7 +339,7 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
 {
     uint32_t sz = 65536U;
     void *ws = calloc(1U, sz);
-    struct unisu_ohos_trie_hdr *hdr;
+    struct omnisu_ohos_trie_hdr *hdr;
     char val[2048];
     char long1[140];
     char long2[280];
@@ -348,12 +348,12 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
     char shrink_mid[200];
     char regrow_within[550];
     char grow_plus_one[562];
-    const struct unisu_ohos_trie_node *tn;
+    const struct omnisu_ohos_trie_node *tn;
     uint32_t idx_short, idx_long1, idx_long2, idx_long3, idx_mid, idx_within, idx_plus1, idx_long4;
 
     CHECK(ws != NULL);
-    CHECK(unisu_param_ws_init(ws, sz) == 0);
-    hdr = (struct unisu_ohos_trie_hdr *)ws;
+    CHECK(omnisu_param_ws_init(ws, sz) == 0);
+    hdr = (struct omnisu_ohos_trie_hdr *)ws;
 
     memset(long1, 'A', sizeof(long1) - 1U);
     long1[sizeof(long1) - 1U] = '\0';
@@ -371,64 +371,64 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
     grow_plus_one[sizeof(grow_plus_one) - 1U] = '\0';
 
     /* 1. Adjacent before/after sentinels interleaved with repeated short -> long1 -> long2 -> long3 -> long4 growth */
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.before", "BEFORE_GUARD_1111111111", true) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", "short_seed", true) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_short", "AFTER_SHORT_GUARD_22222222", true) == 0);
-    tn = unisu_param_find_trie_ro(hdr, "const.grow.target", strlen("const.grow.target"));
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.before", "BEFORE_GUARD_1111111111", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", "short_seed", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_short", "AFTER_SHORT_GUARD_22222222", true) == 0);
+    tn = omnisu_param_find_trie_ro(hdr, "const.grow.target", strlen("const.grow.target"));
     CHECK(tn != NULL);
     idx_short = tn->data_index;
 
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long1, false) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long1", "AFTER_LONG1_GUARD_33333333", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", long1, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_long1", "AFTER_LONG1_GUARD_33333333", true) == 0);
     idx_long1 = tn->data_index;
     CHECK(idx_long1 > idx_short);
 
     /* Must NOT overwrite sentinel.after_long1 in place when expanding long1 (139 B) -> long2 (279 B) */
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long2, false) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long2", "AFTER_LONG2_GUARD_44444444", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", long2, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_long2", "AFTER_LONG2_GUARD_44444444", true) == 0);
     idx_long2 = tn->data_index;
     CHECK(idx_long2 > idx_long1);
 
     /* Must NOT overwrite sentinel.after_long2 in place when expanding long2 (279 B) -> long3 (559 B) */
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long3, false) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long3", "AFTER_LONG3_GUARD_55555555", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", long3, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_long3", "AFTER_LONG3_GUARD_55555555", true) == 0);
     idx_long3 = tn->data_index;
     CHECK(idx_long3 > idx_long2);
 
     /* Shrink within proven recorded capacity (559 B) -> stays in-place without losing recorded cap */
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", shrink_mid, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", shrink_mid, false) == 0);
     idx_mid = tn->data_index;
     CHECK(idx_mid == idx_long3);
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", regrow_within, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", regrow_within, false) == 0);
     idx_within = tn->data_index;
     CHECK(idx_within == idx_long3);
 
     /* Expanding by even +2 bytes past recorded capacity (561 > 559) MUST reallocate */
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", grow_plus_one, false) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_plus1", "AFTER_PLUS1_GUARD_66666666", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", grow_plus_one, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_plus1", "AFTER_PLUS1_GUARD_66666666", true) == 0);
     idx_plus1 = tn->data_index;
     CHECK(idx_plus1 > idx_long3);
 
-    CHECK(unisu_param_ws_set(ws, sz, "const.grow.target", long4, false) == 0);
-    CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_long4", "AFTER_LONG4_GUARD_77777777", true) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "const.grow.target", long4, false) == 0);
+    CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_long4", "AFTER_LONG4_GUARD_77777777", true) == 0);
     idx_long4 = tn->data_index;
     CHECK(idx_long4 > idx_plus1);
 
     /* Verify target and every single adjacent sentinel remained 100% intact */
-    CHECK(unisu_param_ws_get(ws, sz, "const.grow.target", val, sizeof(val)) == 0 && strcmp(val, long4) == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.before", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "const.grow.target", val, sizeof(val)) == 0 && strcmp(val, long4) == 0);
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.before", val, sizeof(val)) == 0 &&
           strcmp(val, "BEFORE_GUARD_1111111111") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_short", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_short", val, sizeof(val)) == 0 &&
           strcmp(val, "AFTER_SHORT_GUARD_22222222") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long1", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_long1", val, sizeof(val)) == 0 &&
           strcmp(val, "AFTER_LONG1_GUARD_33333333") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long2", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_long2", val, sizeof(val)) == 0 &&
           strcmp(val, "AFTER_LONG2_GUARD_44444444") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long3", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_long3", val, sizeof(val)) == 0 &&
           strcmp(val, "AFTER_LONG3_GUARD_55555555") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_plus1", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_plus1", val, sizeof(val)) == 0 &&
           strcmp(val, "AFTER_PLUS1_GUARD_66666666") == 0);
-    CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_long4", val, sizeof(val)) == 0 &&
+    CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_long4", val, sizeof(val)) == 0 &&
           strcmp(val, "AFTER_LONG4_GUARD_77777777") == 0);
 
     /* 2. External tightly-packed ParamNode (no recorded capacity) MUST reallocate on any growth */
@@ -437,18 +437,18 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
         const char *ext_val = "XY";
         size_t eklen = strlen(ext_key);
         size_t evlen = strlen(ext_val);
-        uint32_t tight_need = UNISU_PARAM_ALIGN(
-            (uint32_t)sizeof(struct unisu_ohos_param_node) + (uint32_t)eklen + 1U + (uint32_t)evlen + 1U);
-        struct unisu_ohos_trie_node *ext_tn = unisu_param_find_or_add_trie(hdr, ext_key, eklen);
+        uint32_t tight_need = OMNISU_PARAM_ALIGN(
+            (uint32_t)sizeof(struct omnisu_ohos_param_node) + (uint32_t)eklen + 1U + (uint32_t)evlen + 1U);
+        struct omnisu_ohos_trie_node *ext_tn = omnisu_param_find_or_add_trie(hdr, ext_key, eklen);
         uint32_t ext_off = 0U;
-        struct unisu_ohos_param_node *epn;
+        struct omnisu_ohos_param_node *epn;
 
         CHECK(ext_tn != NULL);
-        CHECK(unisu_param_arena_alloc(hdr, tight_need, false, &ext_off));
-        epn = (struct unisu_ohos_param_node *)(void *)(hdr->data + ext_off);
+        CHECK(omnisu_param_arena_alloc(hdr, tight_need, false, &ext_off));
+        epn = (struct omnisu_ohos_param_node *)(void *)(hdr->data + ext_off);
         memset(epn, 0, tight_need);
         epn->commit_id = 1U; /* External node: zero recorded capacity */
-        epn->type = UNISU_PARAM_TYPE_STRING;
+        epn->type = OMNISU_PARAM_TYPE_STRING;
         epn->key_length = (uint8_t)eklen;
         epn->value_length = (uint16_t)evlen;
         memcpy(epn->data, ext_key, eklen);
@@ -457,13 +457,13 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
         __atomic_store_n(&ext_tn->data_index, ext_off, __ATOMIC_RELEASE);
 
         /* Immediately allocate adjacent sentinel right after tight external slot */
-        CHECK(unisu_param_ws_set(ws, sz, "sentinel.after_ext", "EXTERNAL_NEIGHBOR_INTACT", true) == 0);
+        CHECK(omnisu_param_ws_set(ws, sz, "sentinel.after_ext", "EXTERNAL_NEIGHBOR_INTACT", true) == 0);
         /* Updating external 2B node to 20B MUST NOT infer 95B slot and smash sentinel.after_ext */
-        CHECK(unisu_param_ws_set(ws, sz, ext_key, "LONGER_THAN_TWO_BYTES", false) == 0);
+        CHECK(omnisu_param_ws_set(ws, sz, ext_key, "LONGER_THAN_TWO_BYTES", false) == 0);
         CHECK(ext_tn->data_index > ext_off);
-        CHECK(unisu_param_ws_get(ws, sz, ext_key, val, sizeof(val)) == 0 &&
+        CHECK(omnisu_param_ws_get(ws, sz, ext_key, val, sizeof(val)) == 0 &&
               strcmp(val, "LONGER_THAN_TWO_BYTES") == 0);
-        CHECK(unisu_param_ws_get(ws, sz, "sentinel.after_ext", val, sizeof(val)) == 0 &&
+        CHECK(omnisu_param_ws_get(ws, sz, "sentinel.after_ext", val, sizeof(val)) == 0 &&
               strcmp(val, "EXTERNAL_NEIGHBOR_INTACT") == 0);
     }
 
@@ -471,24 +471,24 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
     {
         uint32_t small_sz = 1024U;
         void *small_ws = calloc(1U, small_sz);
-        struct unisu_ohos_trie_hdr *shdr;
+        struct omnisu_ohos_trie_hdr *shdr;
 
         CHECK(small_ws != NULL);
-        CHECK(unisu_param_ws_init(small_ws, small_sz) == 0);
-        shdr = (struct unisu_ohos_trie_hdr *)small_ws;
+        CHECK(omnisu_param_ws_init(small_ws, small_sz) == 0);
+        shdr = (struct omnisu_ohos_trie_hdr *)small_ws;
 
-        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.before", "KEEP_A", true) == 0);
-        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.target", long1, true) == 0);
-        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.after", "KEEP_B", true) == 0);
+        CHECK(omnisu_param_ws_set(small_ws, small_sz, "s.before", "KEEP_A", true) == 0);
+        CHECK(omnisu_param_ws_set(small_ws, small_sz, "s.target", long1, true) == 0);
+        CHECK(omnisu_param_ws_set(small_ws, small_sz, "s.after", "KEEP_B", true) == 0);
 
         /* Expanding s.target beyond remaining arena must fail with -ENOSPC and leave everything intact */
-        CHECK(unisu_param_ws_set(small_ws, small_sz, "s.target", long4, false) == -ENOSPC);
+        CHECK(omnisu_param_ws_set(small_ws, small_sz, "s.target", long4, false) == -ENOSPC);
         CHECK(shdr->curr_offset <= shdr->data_size);
-        CHECK(unisu_param_ws_get(small_ws, small_sz, "s.before", val, sizeof(val)) == 0 &&
+        CHECK(omnisu_param_ws_get(small_ws, small_sz, "s.before", val, sizeof(val)) == 0 &&
               strcmp(val, "KEEP_A") == 0);
-        CHECK(unisu_param_ws_get(small_ws, small_sz, "s.target", val, sizeof(val)) == 0 &&
+        CHECK(omnisu_param_ws_get(small_ws, small_sz, "s.target", val, sizeof(val)) == 0 &&
               strcmp(val, long1) == 0);
-        CHECK(unisu_param_ws_get(small_ws, small_sz, "s.after", val, sizeof(val)) == 0 &&
+        CHECK(omnisu_param_ws_get(small_ws, small_sz, "s.after", val, sizeof(val)) == 0 &&
               strcmp(val, "KEEP_B") == 0);
 
         /* Exhaust remaining space with new keys until -ENOSPC, verifying no OOB and sentinels intact */
@@ -497,21 +497,21 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
             for (int k = 0; k < 32; k++) {
                 char kname[32];
                 snprintf(kname, sizeof(kname), "s.fill_%d", k);
-                int r = unisu_param_ws_set(small_ws, small_sz, kname, long2, true);
+                int r = omnisu_param_ws_set(small_ws, small_sz, kname, long2, true);
                 if (r == -ENOSPC) {
                     saw_enospc = true;
-                    CHECK(unisu_param_ws_get(small_ws, small_sz, kname, val, sizeof(val)) == -ENOENT);
+                    CHECK(omnisu_param_ws_get(small_ws, small_sz, kname, val, sizeof(val)) == -ENOENT);
                     break;
                 }
                 CHECK(r == 0);
             }
             CHECK(saw_enospc);
             CHECK(shdr->curr_offset <= shdr->data_size);
-            CHECK(unisu_param_ws_get(small_ws, small_sz, "s.before", val, sizeof(val)) == 0 &&
+            CHECK(omnisu_param_ws_get(small_ws, small_sz, "s.before", val, sizeof(val)) == 0 &&
                   strcmp(val, "KEEP_A") == 0);
-            CHECK(unisu_param_ws_get(small_ws, small_sz, "s.target", val, sizeof(val)) == 0 &&
+            CHECK(omnisu_param_ws_get(small_ws, small_sz, "s.target", val, sizeof(val)) == 0 &&
                   strcmp(val, long1) == 0);
-            CHECK(unisu_param_ws_get(small_ws, small_sz, "s.after", val, sizeof(val)) == 0 &&
+            CHECK(omnisu_param_ws_get(small_ws, small_sz, "s.after", val, sizeof(val)) == 0 &&
                   strcmp(val, "KEEP_B") == 0);
         }
         free(small_ws);
@@ -526,9 +526,9 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
         struct param_multi_writer_ctx wctx[2];
 
         CHECK(cws != NULL);
-        CHECK(unisu_param_ws_init(cws, csz) == 0);
-        CHECK(unisu_param_ws_set(cws, csz, "const.concurrent.grow", "short_000", true) == 0);
-        CHECK(unisu_param_ws_set(cws, csz, "sentinel.concurrent.guard", "GUARD_UNCORRUPTED_778899", true) == 0);
+        CHECK(omnisu_param_ws_init(cws, csz) == 0);
+        CHECK(omnisu_param_ws_set(cws, csz, "const.concurrent.grow", "short_000", true) == 0);
+        CHECK(omnisu_param_ws_set(cws, csz, "sentinel.concurrent.guard", "GUARD_UNCORRUPTED_778899", true) == 0);
 
         for (int i = 0; i < 2; i++) {
             wctx[i].ws = cws;
@@ -547,7 +547,7 @@ static void test_wave2a_param_repeated_long_growth_and_exhaustion(void)
         for (int i = 0; i < 4; i++)
             CHECK(pthread_join(readers[i], NULL) == 0);
 
-        CHECK(unisu_param_ws_get(cws, csz, "sentinel.concurrent.guard", val, sizeof(val)) == 0 &&
+        CHECK(omnisu_param_ws_get(cws, csz, "sentinel.concurrent.guard", val, sizeof(val)) == 0 &&
               strcmp(val, "GUARD_UNCORRUPTED_778899") == 0);
         free(cws);
     }
@@ -567,7 +567,7 @@ static void *param_reader_thread(void *arg)
     char buf[128];
 
     for (int i = 0; i < 400; i++) {
-        int rc = unisu_param_ws_get(ctx->ws, ctx->sz, "ro.secure", buf, sizeof(buf));
+        int rc = omnisu_param_ws_get(ctx->ws, ctx->sz, "ro.secure", buf, sizeof(buf));
         CHECK(rc == 0);
         CHECK(strcmp(buf, "state_alpha_0000") == 0 || strcmp(buf, "state_bravo_1111") == 0);
     }
@@ -582,15 +582,15 @@ static void test_phase2_param_seqlock_tsan_concurrency(void)
     ctx.sz = 32768U;
     ctx.ws = calloc(1U, ctx.sz);
     CHECK(ctx.ws != NULL);
-    CHECK(unisu_param_ws_init(ctx.ws, (uint32_t)ctx.sz) == 0);
-    CHECK(unisu_param_ws_set(ctx.ws, ctx.sz, "ro.secure", "state_alpha_0000", true) == 0);
+    CHECK(omnisu_param_ws_init(ctx.ws, (uint32_t)ctx.sz) == 0);
+    CHECK(omnisu_param_ws_set(ctx.ws, ctx.sz, "ro.secure", "state_alpha_0000", true) == 0);
 
     for (int i = 0; i < 6; i++)
         CHECK(pthread_create(&readers[i], NULL, param_reader_thread, &ctx) == 0);
 
     for (int w = 0; w < 300; w++) {
         const char *v = (w & 1) ? "state_bravo_1111" : "state_alpha_0000";
-        CHECK(unisu_param_ws_set(ctx.ws, ctx.sz, "ro.secure", v, false) == 0);
+        CHECK(omnisu_param_ws_set(ctx.ws, ctx.sz, "ro.secure", v, false) == 0);
     }
 
     for (int i = 0; i < 6; i++)
@@ -604,13 +604,13 @@ static void test_phase3_spawnisk_scope_matcher(void)
 {
     const char *scope_cfg =
         "# Spawnisk module target scope\n"
-        "  com.uniohos.demo.target  \n"
+        "  org.omnisu.demo.target  \n"
         "com.example.arkweb\n";
 
-    CHECK(spawnisk_scope_matches(scope_cfg, "com.uniohos.demo.target"));
+    CHECK(spawnisk_scope_matches(scope_cfg, "org.omnisu.demo.target"));
     CHECK(spawnisk_scope_matches(scope_cfg, "com.example.arkweb"));
     CHECK(!spawnisk_scope_matches(scope_cfg, "com.clean.banking"));
-    CHECK(!spawnisk_scope_matches(scope_cfg, "com.uniohos.demo"));
+    CHECK(!spawnisk_scope_matches(scope_cfg, "org.omnisu.demo"));
     CHECK(spawnisk_scope_matches("*\n", "com.any.bundle"));
 
     g_tests_passed++;
@@ -759,7 +759,7 @@ static void test_phase4_arkposed_guardrails_and_panda_adler32(void)
     CHECK(arkposed_is_protected_process("samgr", false));
     CHECK(arkposed_is_protected_process("accesstoken_service", false));
     CHECK(arkposed_is_protected_process("storage_daemon", false));
-    CHECK(!arkposed_is_protected_process("com.uniohos.demo.target", false));
+    CHECK(!arkposed_is_protected_process("org.omnisu.demo.target", false));
     CHECK(!arkposed_is_protected_process("foundation", true));
 
     /* RFC 1950 canonical Adler-32 vector for Panda .abc header[8..11] verification */
@@ -832,29 +832,29 @@ static void test_s0_tier0_mount_guard_and_overlay_builder(void)
 {
     char opt[256];
     char tiny[20];
-    const char *mods[2] = { "/data/uniohos/modules/m2/system/fonts", "/data/uniohos/modules/m1/system/fonts" };
+    const char *mods[2] = { "/data/omnisu/modules/m2/system/fonts", "/data/omnisu/modules/m1/system/fonts" };
 
     /* UAPI v2 prctl contract size & magic */
-    CHECK(sizeof(struct unisu_prctl_req) == 32U);
-    CHECK(UNISU_PRCTL_OPTION == 0x554E5355U);
+    CHECK(sizeof(struct omnisu_prctl_req) == 32U);
+    CHECK(OMNISU_PRCTL_OPTION == 0x4F4D5355U);
 
     /* Tier-0 hot shared-lib directories MUST reject OverlayFS */
-    CHECK(unisu_validate_mount_target("/system/lib64", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
-    CHECK(unisu_validate_mount_target("/system/lib64/platformsdk", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
-    CHECK(unisu_validate_mount_target("/system/bin", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
-    CHECK(unisu_validate_mount_target("/vendor/lib64", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(omnisu_validate_mount_target("/system/lib64", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(omnisu_validate_mount_target("/system/lib64/platformsdk", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(omnisu_validate_mount_target("/system/bin", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EPERM);
+    CHECK(omnisu_validate_mount_target("/vendor/lib64", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == -EPERM);
 
     /* Deeper leaf dirs & single-file MS_BIND inside Tier-0 remain allowed */
-    CHECK(unisu_validate_mount_target("/system/lib64/appspawn/common", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
-    CHECK(unisu_validate_mount_target("/system/lib64/unisu_stage", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_OVERLAY_DIR) == 0);
-    CHECK(unisu_validate_mount_target("/system/lib64/libdemo.so", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_BIND_FILE) == 0);
+    CHECK(omnisu_validate_mount_target("/system/lib64/appspawn/common", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(omnisu_validate_mount_target("/system/lib64/omnisu_stage", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_OVERLAY_DIR) == 0);
+    CHECK(omnisu_validate_mount_target("/system/lib64/libdemo.so", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_BIND_FILE) == 0);
 
     /* Safe lowerdir builder: normal mode appends real_target, .replace omits it, tiny buf returns -ENAMETOOLONG */
-    CHECK(unisu_build_overlay_lowerdir(opt, sizeof(opt), mods, 2U, "/system/fonts", false) == 0);
-    CHECK(strcmp(opt, "lowerdir=/data/uniohos/modules/m2/system/fonts:/data/uniohos/modules/m1/system/fonts:/system/fonts") == 0);
-    CHECK(unisu_build_overlay_lowerdir(opt, sizeof(opt), mods, 2U, "/system/fonts", true) == 0);
-    CHECK(strcmp(opt, "lowerdir=/data/uniohos/modules/m2/system/fonts:/data/uniohos/modules/m1/system/fonts") == 0);
-    CHECK(unisu_build_overlay_lowerdir(tiny, sizeof(tiny), mods, 2U, "/system/fonts", false) == -ENAMETOOLONG);
+    CHECK(omnisu_build_overlay_lowerdir(opt, sizeof(opt), mods, 2U, "/system/fonts", false) == 0);
+    CHECK(strcmp(opt, "lowerdir=/data/omnisu/modules/m2/system/fonts:/data/omnisu/modules/m1/system/fonts:/system/fonts") == 0);
+    CHECK(omnisu_build_overlay_lowerdir(opt, sizeof(opt), mods, 2U, "/system/fonts", true) == 0);
+    CHECK(strcmp(opt, "lowerdir=/data/omnisu/modules/m2/system/fonts:/data/omnisu/modules/m1/system/fonts") == 0);
+    CHECK(omnisu_build_overlay_lowerdir(tiny, sizeof(tiny), mods, 2U, "/system/fonts", false) == -ENAMETOOLONG);
 
     g_tests_passed++;
 }
@@ -878,22 +878,22 @@ static void test_s0_rfc4231_hmac_sha256_and_config_tamper(void)
     bool perm = false;
 
     /* FIPS 180-4 SHA-256("abc") & RFC 4231 TC2 HMAC-SHA256 */
-    unisu_sha256("abc", 3U, digest);
-    CHECK(unisu_ct_memeq(digest, exp_sha_abc, 32U));
-    unisu_hmac_sha256("Jefe", 4U, "what do ya want for nothing?", 28U, digest);
-    CHECK(unisu_ct_memeq(digest, exp_hmac_tc2, 32U));
+    omnisu_sha256("abc", 3U, digest);
+    CHECK(omnisu_ct_memeq(digest, exp_sha_abc, 32U));
+    omnisu_hmac_sha256("Jefe", 4U, "what do ya want for nothing?", 28U, digest);
+    CHECK(omnisu_ct_memeq(digest, exp_hmac_tc2, 32U));
 
     if (!base_tmp || base_tmp[0] == '\0')
         base_tmp = ".";
-    snprintf(dir_p, sizeof(dir_p), "%s/unisu_s0_cfg_%d", base_tmp, (int)getpid());
+    snprintf(dir_p, sizeof(dir_p), "%s/omnisu_s0_cfg_%d", base_tmp, (int)getpid());
     (void)mkdir(dir_p, 0700);
     snprintf(hdc_p, sizeof(hdc_p), "%s/hdc_mode.conf", dir_p);
     snprintf(prof_p, sizeof(prof_p), "%s/profiles.conf", dir_p);
     snprintf(key_p, sizeof(key_p), "%s/.hmac.key", dir_p);
 
     /* Persisted HDC config roundtrip + single-bit tamper rejection */
-    CHECK(unisu_hdc_conf_save(hdc_p, key_p, true) == 0);
-    CHECK(unisu_hdc_conf_load(hdc_p, key_p, &perm) == 0 && perm == true);
+    CHECK(omnisu_hdc_conf_save(hdc_p, key_p, true) == 0);
+    CHECK(omnisu_hdc_conf_load(hdc_p, key_p, &perm) == 0 && perm == true);
     {
         int fd = open(hdc_p, O_RDWR | O_CLOEXEC);
         uint8_t b = 0U;
@@ -902,34 +902,34 @@ static void test_s0_rfc4231_hmac_sha256_and_config_tamper(void)
         b ^= 0x01U;
         CHECK(pwrite(fd, &b, 1U, 12) == 1);
         close(fd);
-        CHECK(unisu_hdc_conf_load(hdc_p, key_p, &perm) == -EBADMSG);
+        CHECK(omnisu_hdc_conf_load(hdc_p, key_p, &perm) == -EBADMSG);
     }
 
     /* Persisted profiles.conf roundtrip + tamper rejection */
     {
-        struct unisu_app_profile in_p[2];
-        struct unisu_app_profile out_p[4];
+        struct omnisu_app_profile in_p[2];
+        struct omnisu_app_profile out_p[4];
         uint32_t out_n = 0U;
 
         memset(in_p, 0, sizeof(in_p));
-        in_p[0].version = UNISU_ABI_VERSION;
+        in_p[0].version = OMNISU_ABI_VERSION;
         in_p[0].app_uid = 20010002U;
-        in_p[0].flags = UNISU_PROF_FLAG_ALLOW_SU | UNISU_PROF_FLAG_UNMOUNT_MODULES;
+        in_p[0].flags = OMNISU_PROF_FLAG_ALLOW_SU | OMNISU_PROF_FLAG_UNMOUNT_MODULES;
         in_p[0].capabilities = 0x3000ULL;
-        snprintf(in_p[0].bundle_name, sizeof(in_p[0].bundle_name), "com.uniohos.netdiag");
-        snprintf(in_p[0].selinux_domain, sizeof(in_p[0].selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        snprintf(in_p[0].bundle_name, sizeof(in_p[0].bundle_name), "org.omnisu.netdiag");
+        snprintf(in_p[0].selinux_domain, sizeof(in_p[0].selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
 
-        in_p[1].version = UNISU_ABI_VERSION;
+        in_p[1].version = OMNISU_ABI_VERSION;
         in_p[1].app_uid = 2000U;
-        in_p[1].flags = UNISU_PROF_FLAG_ALLOW_SU | UNISU_PROF_FLAG_GLOBAL_MNT_NS;
-        in_p[1].capabilities = UNISU_CAP_FULL_SET;
+        in_p[1].flags = OMNISU_PROF_FLAG_ALLOW_SU | OMNISU_PROF_FLAG_GLOBAL_MNT_NS;
+        in_p[1].capabilities = OMNISU_CAP_FULL_SET;
         snprintf(in_p[1].bundle_name, sizeof(in_p[1].bundle_name), "com.ohos.shell");
-        snprintf(in_p[1].selinux_domain, sizeof(in_p[1].selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        snprintf(in_p[1].selinux_domain, sizeof(in_p[1].selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
 
-        CHECK(unisu_profiles_conf_save(prof_p, key_p, in_p, 2U) == 0);
-        CHECK(unisu_profiles_conf_load(prof_p, key_p, out_p, 4U, &out_n) == 0);
+        CHECK(omnisu_profiles_conf_save(prof_p, key_p, in_p, 2U) == 0);
+        CHECK(omnisu_profiles_conf_load(prof_p, key_p, out_p, 4U, &out_n) == 0);
         CHECK(out_n == 2U && out_p[0].app_uid == 20010002U &&
-              strcmp(out_p[0].selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN) == 0);
+              strcmp(out_p[0].selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN) == 0);
 
         int fd = open(prof_p, O_RDWR | O_CLOEXEC);
         uint8_t b = 0U;
@@ -938,7 +938,7 @@ static void test_s0_rfc4231_hmac_sha256_and_config_tamper(void)
         b ^= 0x80U;
         CHECK(pwrite(fd, &b, 1U, 56) == 1);
         close(fd);
-        CHECK(unisu_profiles_conf_load(prof_p, key_p, out_p, 4U, &out_n) == -EBADMSG);
+        CHECK(omnisu_profiles_conf_load(prof_p, key_p, out_p, 4U, &out_n) == -EBADMSG);
     }
 
     (void)unlink(hdc_p);
@@ -1009,9 +1009,9 @@ static void test_s0_arkposed_retry_proceed_and_exception_modes(void)
 
 static void test_s1_prctl_param_validation_and_role_auth(void)
 {
-    struct unisu_prctl_req req;
-    struct unisu_caller_identity cid;
-    __u32 granted = UNISU_ROLE_NONE;
+    struct omnisu_prctl_req req;
+    struct omnisu_caller_identity cid;
+    __u32 granted = OMNISU_ROLE_NONE;
     int fd_before = count_open_fds();
 
     /* 1. Root in valid init context: full valid roles & ping */
@@ -1024,106 +1024,106 @@ static void test_s1_prctl_param_validation_and_role_auth(void)
     snprintf(cid.secontext, sizeof(cid.secontext), "u:r:init:s0");
 
     memset(&req, 0, sizeof(req));
-    req.abi_version = UNISU_ABI_VERSION;
-    req.cmd = UNISU_CMD_PING_VERSION;
-    req.requested_role = UNISU_ROLE_NONE;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == 0);
-    CHECK(granted == (UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON | UNISU_ROLE_MANAGER_APP));
+    req.abi_version = OMNISU_ABI_VERSION;
+    req.cmd = OMNISU_CMD_PING_VERSION;
+    req.requested_role = OMNISU_ROLE_NONE;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == 0);
+    CHECK(granted == (OMNISU_ROLE_ROOT_CLI | OMNISU_ROLE_SPAWN_DAEMON | OMNISU_ROLE_MANAGER_APP));
 
     /* Invalid ABI version rejected */
     req.abi_version = 0U;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
-    req.abi_version = UNISU_ABI_VERSION + 1U;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
-    req.abi_version = UNISU_ABI_VERSION;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
+    req.abi_version = OMNISU_ABI_VERSION + 1U;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
+    req.abi_version = OMNISU_ABI_VERSION;
 
     /* Unknown reserved flags rejected fail-closed */
     req.flags = 1ULL;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
     req.flags = 0ULL;
 
     /* Invalid command & unsupported bare ELEVATE_SELF rejected */
     req.cmd = 0xDEADBEEFU;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
-    req.cmd = UNISU_CMD_ELEVATE_SELF;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EOPNOTSUPP);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
+    req.cmd = OMNISU_CMD_ELEVATE_SELF;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EOPNOTSUPP);
 
     /* GET_CTL_FD requires valid non-zero role mask */
-    req.cmd = UNISU_CMD_GET_CTL_FD;
-    req.requested_role = UNISU_ROLE_NONE;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
+    req.cmd = OMNISU_CMD_GET_CTL_FD;
+    req.requested_role = OMNISU_ROLE_NONE;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
     req.requested_role = 0x80U;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
-    req.requested_role = UNISU_ROLE_ROOT_CLI;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == 0);
-    CHECK(granted == UNISU_ROLE_ROOT_CLI);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EINVAL);
+    req.requested_role = OMNISU_ROLE_ROOT_CLI;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == 0);
+    CHECK(granted == OMNISU_ROLE_ROOT_CLI);
 
     /* 2. UID != EUID mismatch rejected fail-closed */
     cid.euid = 2000U;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
     cid.euid = 0U;
 
     /* 3. Missing secid / malformed / untrusted SELinux domain rejected even for UID 0 */
     cid.secid = 0U;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
     cid.secid = 42U;
     snprintf(cid.secontext, sizeof(cid.secontext), "u:r:normal_hap:s0");
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
     snprintf(cid.secontext, sizeof(cid.secontext), "invalid_domain");
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
     snprintf(cid.secontext, sizeof(cid.secontext), "u:r:init:s0");
 
     /* 4. Unprivileged third-party app (20010001) & Shell (2000) denied */
     cid.uid = 20010001U;
     cid.euid = 20010001U;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
-    cid.uid = UNISU_SHELL_UID;
-    cid.euid = UNISU_SHELL_UID;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
+    cid.uid = OMNISU_SHELL_UID;
+    cid.euid = OMNISU_SHELL_UID;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, ~0U, &granted) == -EPERM);
 
-    /* 5. Registered Manager UID strictly confined to UNISU_ROLE_MANAGER_APP */
+    /* 5. Registered Manager UID strictly confined to OMNISU_ROLE_MANAGER_APP */
     cid.uid = 20010999U;
     cid.euid = 20010999U;
     snprintf(cid.secontext, sizeof(cid.secontext), "u:r:normal_hap:s0");
-    req.requested_role = UNISU_ROLE_ROOT_CLI;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == -EPERM);
-    req.requested_role = UNISU_ROLE_SPAWN_DAEMON;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == -EPERM);
-    req.requested_role = UNISU_ROLE_MANAGER_APP;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == 0);
-    CHECK(granted == UNISU_ROLE_MANAGER_APP);
+    req.requested_role = OMNISU_ROLE_ROOT_CLI;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == -EPERM);
+    req.requested_role = OMNISU_ROLE_SPAWN_DAEMON;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == -EPERM);
+    req.requested_role = OMNISU_ROLE_MANAGER_APP;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == 0);
+    CHECK(granted == OMNISU_ROLE_MANAGER_APP);
 
-    /* 6. NWebSpawn UID 3081 strictly confined to UNISU_ROLE_SPAWN_DAEMON */
-    cid.uid = UNISU_NWEBSPAWN_UID;
-    cid.euid = UNISU_NWEBSPAWN_UID;
+    /* 6. NWebSpawn UID 3081 strictly confined to OMNISU_ROLE_SPAWN_DAEMON */
+    cid.uid = OMNISU_NWEBSPAWN_UID;
+    cid.euid = OMNISU_NWEBSPAWN_UID;
     snprintf(cid.secontext, sizeof(cid.secontext), "u:r:nwebspawn:s0");
-    req.requested_role = UNISU_ROLE_ROOT_CLI;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == -EPERM);
-    req.requested_role = UNISU_ROLE_SPAWN_DAEMON;
-    CHECK(unisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == 0);
-    CHECK(granted == UNISU_ROLE_SPAWN_DAEMON);
+    req.requested_role = OMNISU_ROLE_ROOT_CLI;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == -EPERM);
+    req.requested_role = OMNISU_ROLE_SPAWN_DAEMON;
+    CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, 20010999U, &granted) == 0);
+    CHECK(granted == OMNISU_ROLE_SPAWN_DAEMON);
 
     /* 7. Host prctl probe without kmod fails closed and leaks 0 FDs; zeroed req never returns false 0 */
     {
-        struct unisu_prctl_req zero_req;
+        struct omnisu_prctl_req zero_req;
         memset(&zero_req, 0, sizeof(zero_req));
-        zero_req.abi_version = UNISU_ABI_VERSION;
-        zero_req.cmd = UNISU_CMD_PING_VERSION;
-        CHECK(unisu_prctl_exchange(&zero_req) < 0);
+        zero_req.abi_version = OMNISU_ABI_VERSION;
+        zero_req.cmd = OMNISU_CMD_PING_VERSION;
+        CHECK(omnisu_prctl_exchange(&zero_req) < 0);
         CHECK(zero_req.result_fd == -1);
     }
-    CHECK(unisu_prctl_get_ctl_fd(UNISU_ROLE_ROOT_CLI, NULL) < 0);
+    CHECK(omnisu_prctl_get_ctl_fd(OMNISU_ROLE_ROOT_CLI, NULL) < 0);
     {
         const char *bt = getenv("TMPDIR");
         char reg_p[256];
         int tfd;
         if (!bt || bt[0] == '\0')
             bt = ".";
-        snprintf(reg_p, sizeof(reg_p), "%s/.unisu_nonchr_%d", bt, (int)getpid());
+        snprintf(reg_p, sizeof(reg_p), "%s/.omnisu_nonchr_%d", bt, (int)getpid());
         tfd = open(reg_p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         CHECK(tfd >= 0);
         close(tfd);
-        CHECK(unisu_open_ctl_fd(reg_p, UNISU_ROLE_ROOT_CLI) == -1 && errno == ENODEV);
+        CHECK(omnisu_open_ctl_fd(reg_p, OMNISU_ROLE_ROOT_CLI) == -1 && errno == ENODEV);
         (void)unlink(reg_p);
     }
     CHECK(count_open_fds() == fd_before);
@@ -1132,9 +1132,9 @@ static void test_s1_prctl_param_validation_and_role_auth(void)
 
 static void test_s1_anon_fd_binding_and_rbac_enforcement(void)
 {
-    struct unisu_caller_identity owner;
-    struct unisu_caller_identity probe;
-    struct unisu_fd_binding b;
+    struct omnisu_caller_identity owner;
+    struct omnisu_caller_identity probe;
+    struct omnisu_fd_binding b;
     const char *reason = NULL;
     int fd_before = count_open_fds();
 
@@ -1148,86 +1148,86 @@ static void test_s1_anon_fd_binding_and_rbac_enforcement(void)
     owner.start_time = 999999ULL;
     snprintf(owner.secontext, sizeof(owner.secontext), "u:r:init:s0");
 
-    unisu_fd_binding_init(&b, &owner, UNISU_ROLE_ROOT_CLI, (uint32_t)(O_RDWR | O_CLOEXEC), 1000ULL);
+    omnisu_fd_binding_init(&b, &owner, OMNISU_ROLE_ROOT_CLI, (uint32_t)(O_RDWR | O_CLOEXEC), 1000ULL);
     probe = owner;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_EVAL_SESSION, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_EVAL_SESSION, &reason) == 0);
 
     /* Missing O_CLOEXEC fails closed */
     b.open_flags = (uint32_t)O_RDWR;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EPERM);
     CHECK(strcmp(reason, "fd-no-cloexec") == 0);
     b.open_flags = (uint32_t)(O_RDWR | O_CLOEXEC);
 
     /* Cross-PID / fork / SCM_RIGHTS theft blocked */
     probe = owner;
     probe.tgid = 5556U;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
     CHECK(strcmp(reason, "fd-pid-mismatch") == 0);
 
     /* Post-execve survival (fcntl F_SETFD=0 bypass) blocked via self_exec_id & start_time */
     probe = owner;
     probe.self_exec_id = 12ULL;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
     CHECK(strcmp(reason, "fd-exec-mismatch") == 0);
     probe = owner;
     probe.start_time = 1000000ULL;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
     CHECK(strcmp(reason, "fd-start-mismatch") == 0);
 
     /* Cross-UID or euid privilege drop blocked */
     probe = owner;
     probe.euid = 20010001U;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
     CHECK(strcmp(reason, "fd-uid-mismatch") == 0);
 
     /* Cross-SELinux context transition blocked (both secid and string mismatch) */
     probe = owner;
     probe.secid = 778U;
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
     CHECK(strcmp(reason, "fd-ctx-mismatch") == 0);
     probe = owner;
     snprintf(probe.secontext, sizeof(probe.secontext), "u:r:sh:s0");
-    CHECK(unisu_fd_binding_verify(&b, &probe, UNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(omnisu_fd_binding_verify(&b, &probe, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
     CHECK(strcmp(reason, "fd-ctx-mismatch") == 0);
 
     /* Corrupted binding magic rejected */
     b.magic ^= 1U;
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_GET_INFO, &reason) == -EBADF);
-    b.magic = UNISU_FD_BINDING_MAGIC;
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_GET_INFO, &reason) == -EBADF);
+    b.magic = OMNISU_FD_BINDING_MAGIC;
 
     /* Unknown ioctl rejected */
-    CHECK(unisu_fd_binding_verify(&b, &owner, 0xDEADBEEFU, &reason) == -ENOTTY);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, 0xDEADBEEFU, &reason) == -ENOTTY);
 
     /* RBAC: MANAGER_APP cannot call EVAL_SESSION, SET_BIN_PATH, SET_MANAGER, ADD/DEL_MOUNT_PATH */
-    b.granted_role = UNISU_ROLE_MANAGER_APP;
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_GET_INFO, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_UPSERT_PROFILE, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_SET_HDC_MODE, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_EVAL_SESSION, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_SET_MANAGER, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_ADD_MOUNT_PATH, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_DEL_MOUNT_PATH, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_DETACH_SELF_MOUNTS, &reason) == -EPERM);
+    b.granted_role = OMNISU_ROLE_MANAGER_APP;
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_GET_INFO, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_UPSERT_PROFILE, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_SET_HDC_MODE, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_EVAL_SESSION, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_SET_MANAGER, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_ADD_MOUNT_PATH, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_DEL_MOUNT_PATH, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_DETACH_SELF_MOUNTS, &reason) == -EPERM);
 
     /* RBAC: SPAWN_DAEMON can read info/mounts & detach self mounts, cannot mutate policy or mount registry */
-    b.granted_role = UNISU_ROLE_SPAWN_DAEMON;
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_GET_INFO, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_GET_MOUNT_AT, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_DETACH_SELF_MOUNTS, &reason) == 0);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_UPSERT_PROFILE, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_SET_HDC_MODE, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_EVAL_SESSION, &reason) == -EPERM);
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_DEL_MOUNT_PATH, &reason) == -EPERM);
+    b.granted_role = OMNISU_ROLE_SPAWN_DAEMON;
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_GET_INFO, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_GET_MOUNT_AT, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_DETACH_SELF_MOUNTS, &reason) == 0);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_UPSERT_PROFILE, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_SET_HDC_MODE, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_EVAL_SESSION, &reason) == -EPERM);
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_DEL_MOUNT_PATH, &reason) == -EPERM);
 
     /* RBAC: ROOT_CLI is authorized for DEL_MOUNT_PATH */
-    b.granted_role = UNISU_ROLE_ROOT_CLI;
-    CHECK(unisu_fd_binding_verify(&b, &owner, UNISU_IOC_DEL_MOUNT_PATH, &reason) == 0);
+    b.granted_role = OMNISU_ROLE_ROOT_CLI;
+    CHECK(omnisu_fd_binding_verify(&b, &owner, OMNISU_IOC_DEL_MOUNT_PATH, &reason) == 0);
 
-    /* UNISU_MNT_STAGE_EROFS strictly confined to /system/lib64/unisu_stage */
-    CHECK(unisu_validate_mount_target(UNISU_STAGE_LIBS_MNT, UNISU_MAX_MOUNT_TARGET, UNISU_MNT_STAGE_EROFS) == 0);
-    CHECK(unisu_validate_mount_target("/system/lib64", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_STAGE_EROFS) == -EPERM);
-    CHECK(unisu_validate_mount_target("/system/fonts", UNISU_MAX_MOUNT_TARGET, UNISU_MNT_STAGE_EROFS) == -EPERM);
+    /* OMNISU_MNT_STAGE_EROFS strictly confined to /system/lib64/omnisu_stage */
+    CHECK(omnisu_validate_mount_target(OMNISU_STAGE_LIBS_MNT, OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_STAGE_EROFS) == 0);
+    CHECK(omnisu_validate_mount_target("/system/lib64", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_STAGE_EROFS) == -EPERM);
+    CHECK(omnisu_validate_mount_target("/system/fonts", OMNISU_MAX_MOUNT_TARGET, OMNISU_MNT_STAGE_EROFS) == -EPERM);
 
     CHECK(count_open_fds() == fd_before);
     g_tests_passed++;
@@ -1235,7 +1235,7 @@ static void test_s1_anon_fd_binding_and_rbac_enforcement(void)
 
 struct anon_race_slot {
     int fd;
-    struct unisu_fd_binding *binding;
+    struct omnisu_fd_binding *binding;
 };
 
 struct anon_race_ctx {
@@ -1252,12 +1252,12 @@ static void *anon_fd_race_worker(void *arg)
     uint32_t my_tgid = 8000U + (uint32_t)((uintptr_t)pthread_self() & 0x3FFU);
 
     for (int iter = 0; iter < 80; iter++) {
-        struct unisu_prctl_req req;
-        struct unisu_caller_identity cid;
-        struct unisu_caller_identity thief;
-        __u32 granted = UNISU_ROLE_NONE;
+        struct omnisu_prctl_req req;
+        struct omnisu_caller_identity cid;
+        struct omnisu_caller_identity thief;
+        __u32 granted = OMNISU_ROLE_NONE;
         int pfd[2] = { -1, -1 };
-        struct unisu_fd_binding *b = NULL;
+        struct omnisu_fd_binding *b = NULL;
         uint32_t cur_mgr = atomic_load(&ctx->manager_uid);
 
         memset(&cid, 0, sizeof(cid));
@@ -1269,28 +1269,28 @@ static void *anon_fd_race_worker(void *arg)
         snprintf(cid.secontext, sizeof(cid.secontext), "u:r:init:s0");
 
         memset(&req, 0, sizeof(req));
-        req.abi_version = UNISU_ABI_VERSION;
-        req.cmd = UNISU_CMD_GET_CTL_FD;
-        req.requested_role = UNISU_ROLE_ROOT_CLI;
-        CHECK(unisu_prctl_validate_and_authorize(&req, &cid, cur_mgr, &granted) == 0);
+        req.abi_version = OMNISU_ABI_VERSION;
+        req.cmd = OMNISU_CMD_GET_CTL_FD;
+        req.requested_role = OMNISU_ROLE_ROOT_CLI;
+        CHECK(omnisu_prctl_validate_and_authorize(&req, &cid, cur_mgr, &granted) == 0);
         CHECK(pipe2(pfd, O_CLOEXEC) == 0);
         close(pfd[1]); /* Keep single O_CLOEXEC FD simulating anon_inode */
 
-        b = (struct unisu_fd_binding *)calloc(1U, sizeof(*b));
+        b = (struct omnisu_fd_binding *)calloc(1U, sizeof(*b));
         CHECK(b != NULL);
-        unisu_fd_binding_init(b, &cid, granted, (uint32_t)(O_RDWR | O_CLOEXEC), (uint64_t)iter);
+        omnisu_fd_binding_init(b, &cid, granted, (uint32_t)(O_RDWR | O_CLOEXEC), (uint64_t)iter);
 
         pthread_mutex_lock(&ctx->lock);
         atomic_fetch_add(&ctx->active_fds, 1U);
         pthread_mutex_unlock(&ctx->lock);
 
         /* Verify legitimate owner ioctl succeeds */
-        CHECK(unisu_fd_binding_verify(b, &cid, UNISU_IOC_GET_INFO, NULL) == 0);
+        CHECK(omnisu_fd_binding_verify(b, &cid, OMNISU_IOC_GET_INFO, NULL) == 0);
 
         /* Simulate cross-process thief with different tgid */
         thief = cid;
         thief.tgid = my_tgid + 1U;
-        if (unisu_fd_binding_verify(b, &thief, UNISU_IOC_GET_INFO, NULL) == -EACCES)
+        if (omnisu_fd_binding_verify(b, &thief, OMNISU_IOC_GET_INFO, NULL) == -EACCES)
             atomic_fetch_add(&ctx->blocked_thefts, 1U);
 
         /* Simulate concurrent manager UID toggle */
@@ -1348,18 +1348,18 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
     char mnt_p[360];
     uint8_t img_bytes[8192];
     uint8_t sha_out[32];
-    struct unisu_stage_manifest_v1 man;
+    struct omnisu_stage_manifest_v1 man;
     int fd_before = count_open_fds();
 
     /* Select a guaranteed non-/tmp directory so zero-/tmp guardrail passes */
-    if (env_tmp && env_tmp[0] == '/' && !unisu_stage_path_is_forbidden_tmp(env_tmp)) {
+    if (env_tmp && env_tmp[0] == '/' && !omnisu_stage_path_is_forbidden_tmp(env_tmp)) {
         safe_base = env_tmp;
     } else {
         CHECK(getcwd(cwd_buf, sizeof(cwd_buf)) != NULL);
         safe_base = cwd_buf;
     }
 
-    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/.unisu_s1_stage_ut_%d", safe_base, (int)getpid()) < (int)sizeof(dir_p));
+    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/.omnisu_s1_stage_ut_%d", safe_base, (int)getpid()) < (int)sizeof(dir_p));
     CHECK(mkdir(dir_p, 0700) == 0 || errno == EEXIST);
     snprintf(img_p, sizeof(img_p), "%s/stage_libs.erofs", dir_p);
     snprintf(sym_p, sizeof(sym_p), "%s/stage_link.erofs", dir_p);
@@ -1387,41 +1387,41 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
     }
 
     memset(&man, 0, sizeof(man));
-    man.magic = UNISU_STAGE_MANIFEST_MAGIC;
-    man.version = UNISU_STAGE_MANIFEST_VERSION;
-    man.flags = UNISU_STAGE_FLAG_HMAC_PRESENT | UNISU_STAGE_FLAG_STRICT_RO;
+    man.magic = OMNISU_STAGE_MANIFEST_MAGIC;
+    man.version = OMNISU_STAGE_MANIFEST_VERSION;
+    man.flags = OMNISU_STAGE_FLAG_HMAC_PRESENT | OMNISU_STAGE_FLAG_STRICT_RO;
     man.image_size = sizeof(img_bytes);
     man.file_count = 1U;
-    unisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
-    CHECK(unisu_stage_manifest_save(man_p, key_p, &man) == 0);
+    omnisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
+    CHECK(omnisu_stage_manifest_save(man_p, key_p, &man) == 0);
 
     /* 1. Intact 0444 EROFS image + HMAC manifest passes */
-    CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, sha_out) == 0);
-    CHECK(unisu_ct_memeq(sha_out, man.image_sha256, 32U));
+    CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, sha_out) == 0);
+    CHECK(omnisu_ct_memeq(sha_out, man.image_sha256, 32U));
 
     /* 2. Forbidden /tmp, /var/tmp, /dev/shm paths & dangerous mountpoints rejected */
-    CHECK(unisu_stage_path_is_forbidden_tmp("/tmp/stage_libs.erofs"));
-    CHECK(unisu_stage_path_is_forbidden_tmp("/var/tmp/stage_libs.erofs"));
-    CHECK(unisu_stage_path_is_forbidden_tmp("/dev/shm/stage_libs.erofs"));
-    CHECK(unisu_stage_path_is_forbidden_tmp("/data/../tmp/stage_libs.erofs"));
-    CHECK(unisu_stage_verify_image_file("/tmp/stage_libs.erofs", man_p, key_p, true, NULL) == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint("/") == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint("/system/lib64") == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint("/tmp/unisu_stage") == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint("/dev/pts") == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint("/proc/self") == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint("/sys/fs") == -EPERM);
-    CHECK(unisu_stage_validate_mountpoint(UNISU_STAGE_LIBS_MNT) == 0);
+    CHECK(omnisu_stage_path_is_forbidden_tmp("/tmp/stage_libs.erofs"));
+    CHECK(omnisu_stage_path_is_forbidden_tmp("/var/tmp/stage_libs.erofs"));
+    CHECK(omnisu_stage_path_is_forbidden_tmp("/dev/shm/stage_libs.erofs"));
+    CHECK(omnisu_stage_path_is_forbidden_tmp("/data/../tmp/stage_libs.erofs"));
+    CHECK(omnisu_stage_verify_image_file("/tmp/stage_libs.erofs", man_p, key_p, true, NULL) == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint("/") == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint("/system/lib64") == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint("/tmp/omnisu_stage") == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint("/dev/pts") == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint("/proc/self") == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint("/sys/fs") == -EPERM);
+    CHECK(omnisu_stage_validate_mountpoint(OMNISU_STAGE_LIBS_MNT) == 0);
 
     /* 3. Symlink image rejected by O_NOFOLLOW (-ELOOP) */
     (void)unlink(sym_p);
     CHECK(symlink(img_p, sym_p) == 0);
-    CHECK(unisu_stage_verify_image_file(sym_p, man_p, key_p, true, NULL) == -ELOOP);
+    CHECK(omnisu_stage_verify_image_file(sym_p, man_p, key_p, true, NULL) == -ELOOP);
     (void)unlink(sym_p);
 
     /* 4. Writable file mode (0644) rejected under strict RO mode (-EPERM) */
     CHECK(chmod(img_p, 0644) == 0);
-    CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EPERM);
+    CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EPERM);
 
     /* 5. Single-byte tamper in payload rejected (-EBADMSG) */
     {
@@ -1433,7 +1433,7 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
         CHECK(pwrite(fd, &b, 1U, 5000) == 1);
         close(fd);
         CHECK(chmod(img_p, 0444) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
+        CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
 
         /* Restore byte and confirm recovery */
         CHECK(chmod(img_p, 0644) == 0);
@@ -1443,7 +1443,7 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
         CHECK(pwrite(fd, &b, 1U, 5000) == 1);
         close(fd);
         CHECK(chmod(img_p, 0444) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == 0);
+        CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == 0);
     }
 
     /* 6. Single-byte tamper in EROFS superblock magic rejected (-EBADMSG) */
@@ -1457,7 +1457,7 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
         CHECK(pwrite(fd, &bad, 1U, 1024) == 1);
         close(fd);
         CHECK(chmod(img_p, 0444) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
+        CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
 
         /* Restore byte */
         CHECK(chmod(img_p, 0644) == 0);
@@ -1472,16 +1472,16 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
      *    loose HMAC key permissions rejected (-EBADMSG), & single-byte HMAC tamper rejected (-EBADMSG) */
     {
         char down_man_p[360];
-        struct unisu_stage_manifest_v1 forged = man;
+        struct omnisu_stage_manifest_v1 forged = man;
         snprintf(down_man_p, sizeof(down_man_p), "%s/downgrade.manifest", dir_p);
 
         /* Anti-downgrade: clearing HMAC_PRESENT while caller supplies key_p MUST fail (-EBADMSG) */
-        forged.flags = UNISU_STAGE_FLAG_STRICT_RO;
+        forged.flags = OMNISU_STAGE_FLAG_STRICT_RO;
         memset(forged.manifest_hmac, 0, sizeof(forged.manifest_hmac));
-        CHECK(unisu_stage_manifest_save(down_man_p, NULL, &forged) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, down_man_p, key_p, true, NULL) == -EBADMSG);
+        CHECK(omnisu_stage_manifest_save(down_man_p, NULL, &forged) == 0);
+        CHECK(omnisu_stage_verify_image_file(img_p, down_man_p, key_p, true, NULL) == -EBADMSG);
         /* Without key_p, unsigned strict-RO manifest with zeroed HMAC passes */
-        CHECK(unisu_stage_verify_image_file(img_p, down_man_p, NULL, true, NULL) == 0);
+        CHECK(omnisu_stage_verify_image_file(img_p, down_man_p, NULL, true, NULL) == 0);
         /* Non-zero garbage in manifest_hmac when HMAC_PRESENT==0 rejected (-EBADMSG) */
         CHECK(chmod(down_man_p, 0644) == 0);
         {
@@ -1490,18 +1490,18 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
             CHECK(gfd >= 0 && pwrite(gfd, &gb, 1U, 64) == 1);
             close(gfd);
             CHECK(chmod(down_man_p, 0444) == 0);
-            CHECK(unisu_stage_verify_image_file(img_p, down_man_p, NULL, true, NULL) == -EBADMSG);
+            CHECK(omnisu_stage_verify_image_file(img_p, down_man_p, NULL, true, NULL) == -EBADMSG);
         }
         (void)chmod(down_man_p, 0644);
         (void)unlink(down_man_p);
 
         /* Loose key permissions (0644) rejected fail-closed */
         CHECK(chmod(key_p, 0644) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
+        CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
         CHECK(chmod(key_p, 0600) == 0);
 
         CHECK(chmod(man_p, 0666) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EPERM);
+        CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EPERM);
         CHECK(chmod(man_p, 0644) == 0);
         int fd = open(man_p, O_RDWR | O_CLOEXEC);
         uint8_t b = 0U;
@@ -1511,11 +1511,11 @@ static void test_s1_stage_libs_erofs_integrity_and_tamper_rejection(void)
         CHECK(pwrite(fd, &b, 1U, 70) == 1);
         close(fd);
         CHECK(chmod(man_p, 0444) == 0);
-        CHECK(unisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
+        CHECK(omnisu_stage_verify_image_file(img_p, man_p, key_p, true, NULL) == -EBADMSG);
     }
 
     /* 8. Idempotent umount on unmounted directory succeeds with 0 FD delta */
-    CHECK(unisu_stage_erofs_umount(mnt_p, false) == 0);
+    CHECK(omnisu_stage_erofs_umount(mnt_p, false) == 0);
 
     (void)chmod(img_p, 0644);
     (void)chmod(man_p, 0644);
@@ -1564,7 +1564,7 @@ static void test_s1_abnormal_disconnect_cleanup_zero_fd_leak(void)
             _exit(3);
         close(ready_pipe[1]);
 
-        /* Mirror unisud disconnect watch: wait for POLLHUP, signal group, then sleep-poll waitpid */
+        /* Mirror omnisud disconnect watch: wait for POLLHUP, signal group, then sleep-poll waitpid */
         {
             bool hup_sent = false;
             for (int tries = 0; tries < 200; tries++) {
@@ -1612,7 +1612,7 @@ static void test_s2a_valid_hap_v2_v3_cms_and_sha256_binding(void)
     uint8_t hap_v3[12288], hap_v2[8192];
     uint8_t exp_sha1[32], exp_sha3[32], exp_sha_v3[32], exp_sha_v2[32], parsed_sha[32];
     char hex_buf[65];
-    struct unisu_cms_verify_result res;
+    struct omnisu_cms_verify_result res;
     size_t cms1_len, cms3_len, orphan_len, hap3_len, hap2_len;
     int fd_before = count_open_fds();
 
@@ -1640,84 +1640,84 @@ static void test_s2a_valid_hap_v2_v3_cms_and_sha256_binding(void)
             "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
         uint8_t d1[32], d2[32], d384[48], d512[64];
 
-        unisu_sha256("abc", 3U, d1);
-        unisu_hap_sha256("abc", 3U, d2);
-        CHECK(unisu_hap_ct_memeq(d1, d2, 32U));
-        unisu_sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56U, d1);
-        unisu_hap_sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56U, d2);
-        CHECK(unisu_hap_ct_memeq(d1, d2, 32U));
+        omnisu_sha256("abc", 3U, d1);
+        omnisu_hap_sha256("abc", 3U, d2);
+        CHECK(omnisu_hap_ct_memeq(d1, d2, 32U));
+        omnisu_sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56U, d1);
+        omnisu_hap_sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56U, d2);
+        CHECK(omnisu_hap_ct_memeq(d1, d2, 32U));
 
-        unisu_hap_sha512_variant("abc", 3U, true, d384);
-        CHECK(unisu_hap_ct_memeq(d384, nist_sha384_abc, 48U));
-        unisu_hap_sha512_variant("abc", 3U, false, d512);
-        CHECK(unisu_hap_ct_memeq(d512, nist_sha512_abc, 64U));
-        unisu_hap_sha512_variant(msg112, 112U, false, d512);
-        CHECK(unisu_hap_ct_memeq(d512, nist_sha512_2blk, 64U));
+        omnisu_hap_sha512_variant("abc", 3U, true, d384);
+        CHECK(omnisu_hap_ct_memeq(d384, nist_sha384_abc, 48U));
+        omnisu_hap_sha512_variant("abc", 3U, false, d512);
+        CHECK(omnisu_hap_ct_memeq(d512, nist_sha512_abc, 64U));
+        omnisu_hap_sha512_variant(msg112, 112U, false, d512);
+        CHECK(omnisu_hap_ct_memeq(d512, nist_sha512_2blk, 64U));
     }
 
     /* 2. Valid CMS SignedData v1 (IssuerAndSerialNumber, real ECDSA P-256 leaf + CA cert) */
     cms1_len = test_build_cms_signed_data(0x11U, true, false, false, false,
                                           cms_v1, sizeof(cms_v1), exp_sha1);
     CHECK(cms1_len > 200U);
-    CHECK(unisu_cms_parse_signed_data(cms_v1, cms1_len, &res) == 0);
+    CHECK(omnisu_cms_parse_signed_data(cms_v1, cms1_len, &res) == 0);
     CHECK(res.cert_count == 2U && res.signer_count == 1U && res.leaf_cert_index == 0U);
     CHECK(res.econtent_present && res.econtent_digest_ok && res.sig_verified && res.chain_verified);
-    CHECK(unisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha1, 32U));
+    CHECK(omnisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha1, 32U));
 
     /* 2b. S3-A: Orphan leaf cert without issuing CA in CMS MUST be rejected fail-closed */
     orphan_len = test_build_cms_signed_data(0x33U, false, false, false, false,
                                             cms_orphan, sizeof(cms_orphan), NULL);
     CHECK(orphan_len > 200U);
-    CHECK(unisu_cms_parse_signed_data(cms_orphan, orphan_len, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_orphan, orphan_len, &res) == -EBADMSG);
 
     /* 3. Valid CMS SignedData v3 (SubjectKeyIdentifier, real ECDSA P-256 chain) */
     cms3_len = test_build_cms_signed_data(0x22U, true, false, false, true,
                                           cms_v3, sizeof(cms_v3), exp_sha3);
     CHECK(cms3_len > 200U);
-    CHECK(unisu_cms_parse_signed_data(cms_v3, cms3_len, &res) == 0);
+    CHECK(omnisu_cms_parse_signed_data(cms_v3, cms3_len, &res) == 0);
     CHECK(res.cert_count == 2U && res.signer_count == 1U && res.econtent_digest_ok &&
           res.sig_verified && res.chain_verified);
-    CHECK(unisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha3, 32U));
+    CHECK(omnisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha3, 32U));
 
     /* 4. Valid cryptographically signed HAP v3 container (AppSig + Profile + Merkle root) */
-    hap3_len = test_build_signed_hap_container(3U, UNISU_EC_P256, UNISU_HASH_SHA256,
+    hap3_len = test_build_signed_hap_container(3U, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                                0x11U, true, hap_v3, sizeof(hap_v3),
                                                exp_sha_v3, NULL, NULL);
     CHECK(hap3_len > cms1_len);
-    CHECK(unisu_hap_parse_and_verify(hap_v3, hap3_len, &res) == 0);
+    CHECK(omnisu_hap_parse_and_verify(hap_v3, hap3_len, &res) == 0);
     CHECK(res.hap_version == 3U && res.cert_count == 2U && res.signer_count == 1U);
     CHECK(res.econtent_digest_ok && res.sig_verified && res.chain_verified && res.merkle_verified);
-    CHECK(unisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha_v3, 32U));
+    CHECK(omnisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha_v3, 32U));
 
     /* 5. Valid cryptographically signed HAP v2 container ("HAP Sig Block 42" + Merkle root) */
-    hap2_len = test_build_signed_hap_container(2U, UNISU_EC_P256, UNISU_HASH_SHA256,
+    hap2_len = test_build_signed_hap_container(2U, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                                0x12U, false, hap_v2, sizeof(hap_v2),
                                                exp_sha_v2, NULL, NULL);
     CHECK(hap2_len > cms1_len);
-    CHECK(unisu_hap_parse_and_verify(hap_v2, hap2_len, &res) == 0);
+    CHECK(omnisu_hap_parse_and_verify(hap_v2, hap2_len, &res) == 0);
     CHECK(res.hap_version == 2U && res.sig_verified && res.chain_verified && res.merkle_verified);
-    CHECK(unisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha_v2, 32U));
+    CHECK(omnisu_hap_ct_memeq(res.leaf_cert_sha256, exp_sha_v2, 32U));
 
     /* 6. Hex format/parse round-trip & UAPI req validator */
-    unisu_hap_format_hex_sha256(exp_sha1, hex_buf);
-    CHECK(unisu_hap_parse_hex_sha256(hex_buf, parsed_sha) == 0);
-    CHECK(unisu_hap_ct_memeq(parsed_sha, exp_sha1, 32U));
-    CHECK(unisu_hap_parse_hex_sha256("deadbeef", parsed_sha) == -EINVAL);
-    CHECK(unisu_hap_parse_hex_sha256("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", parsed_sha) == -EINVAL);
+    omnisu_hap_format_hex_sha256(exp_sha1, hex_buf);
+    CHECK(omnisu_hap_parse_hex_sha256(hex_buf, parsed_sha) == 0);
+    CHECK(omnisu_hap_ct_memeq(parsed_sha, exp_sha1, 32U));
+    CHECK(omnisu_hap_parse_hex_sha256("deadbeef", parsed_sha) == -EINVAL);
+    CHECK(omnisu_hap_parse_hex_sha256("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", parsed_sha) == -EINVAL);
 
     {
-        struct unisu_cert_verify_req creq;
+        struct omnisu_cert_verify_req creq;
         memset(&creq, 0, sizeof(creq));
-        CHECK(unisu_validate_cert_verify_req(&creq) == -EINVAL);
-        creq.abi_version = UNISU_ABI_VERSION;
+        CHECK(omnisu_validate_cert_verify_req(&creq) == -EINVAL);
+        creq.abi_version = OMNISU_ABI_VERSION;
         creq.payload_ptr = (uint64_t)(uintptr_t)cms_v1;
         creq.payload_len = (uint32_t)cms1_len;
-        CHECK(unisu_validate_cert_verify_req(&creq) == 0);
-        creq.payload_len = UNISU_MAX_CMS_VERIFY_BYTES + 1U;
-        CHECK(unisu_validate_cert_verify_req(&creq) == -EINVAL);
+        CHECK(omnisu_validate_cert_verify_req(&creq) == 0);
+        creq.payload_len = OMNISU_MAX_CMS_VERIFY_BYTES + 1U;
+        CHECK(omnisu_validate_cert_verify_req(&creq) == -EINVAL);
         creq.payload_len = (uint32_t)cms1_len;
         creq.flags = 0x80U;
-        CHECK(unisu_validate_cert_verify_req(&creq) == -EINVAL);
+        CHECK(omnisu_validate_cert_verify_req(&creq) == -EINVAL);
     }
 
     CHECK(count_open_fds() == fd_before);
@@ -1728,7 +1728,7 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
 {
     uint8_t cms_ok[4096], hap_ok[8192], mut[8256];
     uint8_t exp_sha[32];
-    struct unisu_cms_verify_result res;
+    struct omnisu_cms_verify_result res;
     size_t cms_len, hap_len;
     int fd_before = count_open_fds();
 
@@ -1738,19 +1738,19 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
     hap_len = test_build_hap_container(3U, cms_ok, cms_len, NULL, 0U,
                                        hap_ok, sizeof(hap_ok));
     CHECK(hap_len > cms_len);
-    CHECK(unisu_hap_parse_and_verify(hap_ok, hap_len, &res) == 0);
+    CHECK(omnisu_hap_parse_and_verify(hap_ok, hap_len, &res) == 0);
 
     /* Vector 1: EOCD comment stuffing (non-zero comment_len + trailing garbage) */
     memcpy(mut, hap_ok, hap_len);
     mut[hap_len - 2U] = 0x04U; /* comment_len = 4 */
     mut[hap_len - 1U] = 0x00U;
     memcpy(mut + hap_len, "STUF", 4U);
-    CHECK(unisu_hap_parse_and_verify(mut, hap_len + 4U, &res) == -EBADMSG);
+    CHECK(omnisu_hap_parse_and_verify(mut, hap_len + 4U, &res) == -EBADMSG);
 
     /* Vector 2: Prepended polyglot/Janus garbage before ZIP LFH */
     mut[0] = 0xDE; mut[1] = 0xAD; mut[2] = 0xBE; mut[3] = 0xEF;
     memcpy(mut + 4U, hap_ok, hap_len);
-    CHECK(unisu_hap_parse_and_verify(mut, hap_len + 4U, &res) == -EBADMSG);
+    CHECK(omnisu_hap_parse_and_verify(mut, hap_len + 4U, &res) == -EBADMSG);
 
     /* Vector 3: Slack bytes between Central Directory and EOCD */
     {
@@ -1758,23 +1758,23 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         memcpy(mut, hap_ok, eocd_off);
         mut[eocd_off] = 0x99U; mut[eocd_off + 1U] = 0x88U;
         memcpy(mut + eocd_off + 2U, hap_ok + eocd_off, 22U);
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len + 2U, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len + 2U, &res) == -EBADMSG);
     }
 
     /* Vector 4: HAP Signing Block version/magic mismatch (version=2 with v3 magic) */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
         memcpy(mut, hap_ok, hap_len);
         mut[cd_off - 4U] = 2U; /* mismatch with "<hap sign block>" */
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
         mut[cd_off - 4U] = 99U; /* unknown version */
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
     }
 
     /* Vector 5: Slack gap inside HAP Signing Block (block_size inflated by +1 byte) */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
-        uint64_t sb_sz = unisu_hap_le64(hap_ok + cd_off - 28U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
+        uint64_t sb_sz = omnisu_hap_le64(hap_ok + cd_off - 28U);
         size_t sb_start = cd_off - (size_t)sb_sz;
         memcpy(mut, hap_ok, sb_start);
         memcpy(mut + sb_start, hap_ok + sb_start, (size_t)sb_sz - 32U);
@@ -1786,29 +1786,29 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         memcpy(mut + cd_off + 1U, hap_ok + cd_off, hap_len - cd_off);
         uint32_t new_cd_off = (uint32_t)(cd_off + 1U);
         memcpy(mut + hap_len + 1U - 6U, &new_cd_off, 4U);
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len + 1U, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len + 1U, &res) == -EBADMSG);
     }
 
     /* Vector 6: Integer overflow / wraparound in HAP subblock offset/length & block_size */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
-        uint64_t sb_sz = unisu_hap_le64(hap_ok + cd_off - 28U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
+        uint64_t sb_sz = omnisu_hap_le64(hap_ok + cd_off - 28U);
         size_t sb_start = cd_off - (size_t)sb_sz;
         memcpy(mut, hap_ok, hap_len);
         /* Set subblock length = 0xFFFFFFFF (wraparound) */
         mut[sb_start + 4U] = 0xFFU; mut[sb_start + 5U] = 0xFFU;
         mut[sb_start + 6U] = 0xFFU; mut[sb_start + 7U] = 0xFFU;
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
         /* Set block_size = 0xFFFFFFFFFFFFFFFF */
         memcpy(mut, hap_ok, hap_len);
         memset(mut + cd_off - 28U, 0xFF, 8U);
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
     }
 
     /* Vector 7: Duplicate 0x20000000 AppSig subblock smuggling */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
-        uint64_t sb_sz = unisu_hap_le64(hap_ok + cd_off - 28U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
+        uint64_t sb_sz = omnisu_hap_le64(hap_ok + cd_off - 28U);
         size_t sb_start = cd_off - (size_t)sb_sz;
         uint8_t two_sb[8192];
         struct test_der_buf tb;
@@ -1816,10 +1816,10 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
 
         tdb_init(&tb, two_sb, sizeof(two_sb));
         tdb_put(&tb, hap_ok, sb_start);
-        tdb_put_le32(&tb, UNISU_HAP_SUBBLOCK_APP_SIG);
+        tdb_put_le32(&tb, OMNISU_HAP_SUBBLOCK_APP_SIG);
         tdb_put_le32(&tb, (uint32_t)cms_len);
         tdb_put_le32(&tb, 24U);
-        tdb_put_le32(&tb, UNISU_HAP_SUBBLOCK_APP_SIG); /* DUPLICATE! */
+        tdb_put_le32(&tb, OMNISU_HAP_SUBBLOCK_APP_SIG); /* DUPLICATE! */
         tdb_put_le32(&tb, (uint32_t)cms_len);
         tdb_put_le32(&tb, 24U + (uint32_t)cms_len);
         tdb_put(&tb, cms_ok, cms_len);
@@ -1835,36 +1835,36 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         two_sb[tb.len - 4U] = (uint8_t)((new_cd_off >> 16) & 0xFFU);
         two_sb[tb.len - 3U] = (uint8_t)((new_cd_off >> 24) & 0xFFU);
         CHECK(!tb.err);
-        CHECK(unisu_hap_parse_and_verify(two_sb, tb.len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(two_sb, tb.len, &res) == -EBADMSG);
     }
 
     /* Vector 8: BER indefinite length (0x80) rejected */
     memcpy(mut, cms_ok, cms_len);
     mut[1] = 0x80U;
-    CHECK(unisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
 
     /* Vector 9: Non-minimal DER long-form length (leading 0x00 in length & 0x81 < 128 & >4 octets) */
     {
         uint8_t bad_len1[] = { 0x30U, 0x82U, 0x00U, 0x05U, 0x02U, 0x01U, 0x01U, 0x05U, 0x00U };
         uint8_t bad_len2[] = { 0x30U, 0x81U, 0x05U, 0x02U, 0x01U, 0x01U, 0x05U, 0x00U };
         uint8_t bad_len3[] = { 0x30U, 0x85U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U, 0x00U };
-        struct unisu_der_tlv tlv;
-        CHECK(unisu_der_read_tlv(bad_len1, 0U, sizeof(bad_len1), &tlv) == -EBADMSG);
-        CHECK(unisu_der_read_tlv(bad_len2, 0U, sizeof(bad_len2), &tlv) == -EBADMSG);
-        CHECK(unisu_der_read_tlv(bad_len3, 0U, sizeof(bad_len3), &tlv) == -EBADMSG);
+        struct omnisu_der_tlv tlv;
+        CHECK(omnisu_der_read_tlv(bad_len1, 0U, sizeof(bad_len1), &tlv) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(bad_len2, 0U, sizeof(bad_len2), &tlv) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(bad_len3, 0U, sizeof(bad_len3), &tlv) == -EBADMSG);
     }
 
     /* Vector 10: Truncated ASN.1 & empty/oversized blocks rejected */
-    CHECK(unisu_cms_parse_signed_data(NULL, 0U, &res) == -EBADMSG);
-    CHECK(unisu_cms_parse_signed_data(cms_ok, 0U, &res) == -EBADMSG);
-    CHECK(unisu_cms_parse_signed_data(cms_ok, cms_len - 1U, &res) == -EBADMSG);
-    CHECK(unisu_cms_parse_signed_data(cms_ok, 64U, &res) == -EBADMSG);
-    CHECK(unisu_cms_parse_signed_data(cms_ok, UNISU_CMS_MAX_DER_LEN + 1U, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(NULL, 0U, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_ok, 0U, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_ok, cms_len - 1U, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_ok, 64U, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_ok, OMNISU_CMS_MAX_DER_LEN + 1U, &res) == -EBADMSG);
 
     /* Vector 11: Trailing garbage appended after valid CMS ContentInfo */
     memcpy(mut, cms_ok, cms_len);
     mut[cms_len] = 0x00U;
-    CHECK(unisu_cms_parse_signed_data(mut, cms_len + 1U, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(mut, cms_len + 1U, &res) == -EBADMSG);
 
     /* Vector 12: Multi-SignerInfo smuggling (2 SignerInfo entries in SET) */
     {
@@ -1872,7 +1872,7 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         size_t dlen = test_build_cms_signed_data(0x44U, true, true, false, false,
                                                  cms_dup, sizeof(cms_dup), NULL);
         CHECK(dlen > 200U);
-        CHECK(unisu_cms_parse_signed_data(cms_dup, dlen, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(cms_dup, dlen, &res) == -EBADMSG);
     }
 
     /* Vector 13: Weak SHA-1 digest OID & malformed OID (non-minimal 0x80 / truncated) */
@@ -1881,22 +1881,22 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         size_t slen = test_build_cms_signed_data(0x44U, true, false, true, false,
                                                  cms_sha1, sizeof(cms_sha1), NULL);
         CHECK(slen > 200U);
-        CHECK(unisu_cms_parse_signed_data(cms_sha1, slen, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(cms_sha1, slen, &res) == -EBADMSG);
 
         /* Malformed OID checks directly */
         uint8_t oid_nonmin[] = { 0x06U, 0x03U, 0x2AU, 0x80U, 0x01U };
         uint8_t oid_trunc[]  = { 0x06U, 0x02U, 0x2AU, 0x86U };
-        struct unisu_der_tlv tlv;
-        CHECK(unisu_der_read_tlv(oid_nonmin, 0U, sizeof(oid_nonmin), &tlv) == 0);
-        CHECK(unisu_der_validate_oid(oid_nonmin, &tlv) == -EBADMSG);
-        CHECK(unisu_der_read_tlv(oid_trunc, 0U, sizeof(oid_trunc), &tlv) == 0);
-        CHECK(unisu_der_validate_oid(oid_trunc, &tlv) == -EBADMSG);
+        struct omnisu_der_tlv tlv;
+        CHECK(omnisu_der_read_tlv(oid_nonmin, 0U, sizeof(oid_nonmin), &tlv) == 0);
+        CHECK(omnisu_der_validate_oid(oid_nonmin, &tlv) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(oid_trunc, 0U, sizeof(oid_trunc), &tlv) == 0);
+        CHECK(omnisu_der_validate_oid(oid_trunc, &tlv) == -EBADMSG);
     }
 
     /* Vector 14: Wrong ContentInfo OID (flip 1 byte inside id-signedData OID) */
     memcpy(mut, cms_ok, cms_len);
     mut[14] ^= 0x01U; /* byte inside 2a 86 48 86 f7 0d 01 07 02 */
-    CHECK(unisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
 
     /* Vector 15: 1-byte bit-flip inside eContent -> caught by SHA-256(eContent) != messageDigest */
     {
@@ -1911,21 +1911,21 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         CHECK(found_off > 0U);
         memcpy(mut, cms_ok, cms_len);
         mut[found_off] ^= 0x01U;
-        CHECK(unisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
     }
 
     /* Vector 16 (S3-A strengthened): 1-bit flip in leaf cert signatureValue MUST reject cryptographically */
     {
-        CHECK(unisu_cms_parse_signed_data(cms_ok, cms_len, &res) == 0);
+        CHECK(omnisu_cms_parse_signed_data(cms_ok, cms_len, &res) == 0);
         memcpy(mut, cms_ok, cms_len);
         mut[res.leaf_cert_off + res.leaf_cert_len - 5U] ^= 0x80U;
-        CHECK(unisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(mut, cms_len, &res) == -EBADMSG);
     }
 
     /* Vector 17: ZIP LFH-to-SigningBlock 64B slack gap stuffing rejected */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
-        uint64_t sb_sz = unisu_hap_le64(hap_ok + cd_off - 28U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
+        uint64_t sb_sz = omnisu_hap_le64(hap_ok + cd_off - 28U);
         size_t sb_start = cd_off - (size_t)sb_sz;
         uint8_t gap_mut[8400];
         uint32_t new_cd_off = (uint32_t)(cd_off + 64U);
@@ -1933,13 +1933,13 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         memset(gap_mut + sb_start, 0xCC, 64U);
         memcpy(gap_mut + sb_start + 64U, hap_ok + sb_start, hap_len - sb_start);
         memcpy(gap_mut + hap_len + 64U - 6U, &new_cd_off, 4U);
-        CHECK(unisu_hap_parse_and_verify(gap_mut, hap_len + 64U, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(gap_mut, hap_len + 64U, &res) == -EBADMSG);
     }
 
     /* Vector 18: Unknown HAP Signing Block subblock type (0xDEADBEEF) stuffing rejected */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
-        uint64_t sb_sz = unisu_hap_le64(hap_ok + cd_off - 28U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
+        uint64_t sb_sz = omnisu_hap_le64(hap_ok + cd_off - 28U);
         size_t sb_start = cd_off - (size_t)sb_sz;
         uint8_t unk_mut[8400];
         struct test_der_buf tb;
@@ -1950,7 +1950,7 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         tdb_put_le32(&tb, 0xDEADBEEFU);
         tdb_put_le32(&tb, 16U);
         tdb_put_le32(&tb, 24U);
-        tdb_put_le32(&tb, UNISU_HAP_SUBBLOCK_APP_SIG);
+        tdb_put_le32(&tb, OMNISU_HAP_SUBBLOCK_APP_SIG);
         tdb_put_le32(&tb, (uint32_t)cms_len);
         tdb_put_le32(&tb, 24U + 16U);
         tdb_put(&tb, evil, 16U);
@@ -1963,20 +1963,20 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         tdb_put(&tb, hap_ok + cd_off, hap_len - cd_off);
         memcpy(unk_mut + tb.len - 6U, &new_cd_off, 4U);
         CHECK(!tb.err);
-        CHECK(unisu_hap_parse_and_verify(unk_mut, tb.len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(unk_mut, tb.len, &res) == -EBADMSG);
     }
 
     /* Vector 19: Central Directory trailing 32B garbage stuffing rejected */
     {
-        size_t cd_off = unisu_hap_le32(hap_ok + hap_len - 6U);
-        uint32_t cd_sz = unisu_hap_le32(hap_ok + hap_len - 10U);
+        size_t cd_off = omnisu_hap_le32(hap_ok + hap_len - 6U);
+        uint32_t cd_sz = omnisu_hap_le32(hap_ok + hap_len - 10U);
         uint8_t cd_mut[8400];
         uint32_t new_cd_sz = cd_sz + 32U;
         memcpy(cd_mut, hap_ok, cd_off + cd_sz);
         memset(cd_mut + cd_off + cd_sz, 0xEE, 32U);
         memcpy(cd_mut + cd_off + cd_sz + 32U, hap_ok + cd_off + cd_sz, 22U);
         memcpy(cd_mut + hap_len + 32U - 10U, &new_cd_sz, 4U);
-        CHECK(unisu_hap_parse_and_verify(cd_mut, hap_len + 32U, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(cd_mut, hap_len + 32U, &res) == -EBADMSG);
     }
 
     /* Vector 20: Nested BER indefinite 0x80 inside constructed AlgId params & non-NULL digest param rejected */
@@ -1989,11 +1989,11 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
             0x30U, 0x0FU, 0x06U, 0x09U, 0x60U, 0x86U, 0x48U, 0x01U, 0x65U, 0x03U, 0x04U, 0x02U, 0x01U,
             0x04U, 0x02U, 0xAAU, 0xBBU
         };
-        struct unisu_der_tlv tlv, oid;
-        CHECK(unisu_der_read_tlv(alg_ber, 0U, sizeof(alg_ber), &tlv) == 0);
-        CHECK(unisu_der_validate_alg_id(alg_ber, &tlv, &oid) == -EBADMSG);
-        CHECK(unisu_der_read_tlv(alg_stuffed, 0U, sizeof(alg_stuffed), &tlv) == 0);
-        CHECK(unisu_der_validate_alg_id_ex(alg_stuffed, &tlv, &oid, true) == -EBADMSG);
+        struct omnisu_der_tlv tlv, oid;
+        CHECK(omnisu_der_read_tlv(alg_ber, 0U, sizeof(alg_ber), &tlv) == 0);
+        CHECK(omnisu_der_validate_alg_id(alg_ber, &tlv, &oid) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(alg_stuffed, 0U, sizeof(alg_stuffed), &tlv) == 0);
+        CHECK(omnisu_der_validate_alg_id_ex(alg_stuffed, &tlv, &oid, true) == -EBADMSG);
     }
 
     /* Vector 21: X.509 outer signatureAlgorithm != TBSCertificate.signature mismatch rejected */
@@ -2001,8 +2001,8 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
         static const uint8_t oid_ec[] = { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
         uint8_t cert[1024];
         size_t cl = test_build_x509_cert(0x11U, "CA", "Leaf", NULL, cert, sizeof(cert));
-        struct unisu_der_tlv ctlv;
-        struct unisu_cms_cert_ref cref;
+        struct omnisu_der_tlv ctlv;
+        struct omnisu_cms_cert_ref cref;
         int hits = 0;
         CHECK(cl > 100U);
         for (size_t k = 0U; k + sizeof(oid_ec) < cl; k++) {
@@ -2013,47 +2013,47 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
             }
         }
         CHECK(hits == 2);
-        CHECK(unisu_der_read_tlv(cert, 0U, cl, &ctlv) == 0);
-        CHECK(unisu_x509_parse_cert_strict(cert, &ctlv, &cref) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(cert, 0U, cl, &ctlv) == 0);
+        CHECK(omnisu_x509_parse_cert_strict(cert, &ctlv, &cref) == -EBADMSG);
     }
 
     /* Vector 22 (S3-A strengthened): Real ECDSA P-384 + SHA-384 CMS accepted & forged eContent/sig rejected */
     {
-        static const uint8_t ec384[] = "UNISU_S3A_REAL_ECDSA_P384_SHA384_ECONTENT";
+        static const uint8_t ec384[] = "OMNISU_S3A_REAL_ECDSA_P384_SHA384_ECONTENT";
         uint8_t cms384[4096], cms384_mut[4096];
-        size_t l384 = test_build_cms_signed_data_ex(UNISU_EC_P384, UNISU_HASH_SHA384, 0x77U,
+        size_t l384 = test_build_cms_signed_data_ex(OMNISU_EC_P384, OMNISU_HASH_SHA384, 0x77U,
                                                     true, false, false, false, false,
                                                     ec384, sizeof(ec384) - 1U,
                                                     cms384, sizeof(cms384),
                                                     NULL, NULL, NULL);
         CHECK(l384 > 250U);
-        CHECK(unisu_cms_parse_signed_data(cms384, l384, &res) == 0);
+        CHECK(omnisu_cms_parse_signed_data(cms384, l384, &res) == 0);
         CHECK(res.econtent_digest_ok && res.sig_verified && res.chain_verified);
 
         /* Flip 1 bit inside eContent -> rejected */
         memcpy(cms384_mut, cms384, l384);
         cms384_mut[res.econtent_off + 2U] ^= 0x01U;
-        CHECK(unisu_cms_parse_signed_data(cms384_mut, l384, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(cms384_mut, l384, &res) == -EBADMSG);
 
         /* Flip 1 bit inside SignerInfo.signature -> rejected */
         memcpy(cms384_mut, cms384, l384);
         cms384_mut[l384 - 3U] ^= 0x01U;
-        CHECK(unisu_cms_parse_signed_data(cms384_mut, l384, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(cms384_mut, l384, &res) == -EBADMSG);
     }
 
     /* Vector 23: ZIP LFH vs Central Directory filename mismatch rejected */
     {
         memcpy(mut, hap_ok, hap_len);
         mut[30] ^= 0x01U; /* mutate 1st byte of LFH filename ("module.json") without changing CD */
-        CHECK(unisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
+        CHECK(omnisu_hap_parse_and_verify(mut, hap_len, &res) == -EBADMSG);
     }
 
     /* Vector 24: Non-canonical explicit X.509 v1 ([0] EXPLICIT INTEGER 0) rejected */
     {
         uint8_t cert[1024];
         size_t cl = test_build_x509_cert(0x11U, "CA", "Leaf", NULL, cert, sizeof(cert));
-        struct unisu_der_tlv ctlv;
-        struct unisu_cms_cert_ref cref;
+        struct omnisu_der_tlv ctlv;
+        struct omnisu_cms_cert_ref cref;
         bool patched = false;
         for (size_t k = 0U; k + 5U < cl; k++) {
             if (cert[k] == 0xA0U && cert[k + 1U] == 0x03U && cert[k + 2U] == 0x02U &&
@@ -2064,8 +2064,8 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
             }
         }
         CHECK(patched);
-        CHECK(unisu_der_read_tlv(cert, 0U, cl, &ctlv) == 0);
-        CHECK(unisu_x509_parse_cert_strict(cert, &ctlv, &cref) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(cert, 0U, cl, &ctlv) == 0);
+        CHECK(omnisu_x509_parse_cert_strict(cert, &ctlv, &cref) == -EBADMSG);
     }
 
     CHECK(count_open_fds() == fd_before);
@@ -2074,73 +2074,73 @@ static void test_s2a_redteam_16_anti_stuffing_vectors(void)
 
 static void test_s2b_sepolicy_fail_closed_validator_and_rbac(void)
 {
-    struct unisu_sepol_req req;
+    struct omnisu_sepol_req req;
     int fd_before = count_open_fds();
 
     memset(&req, 0, sizeof(req));
-    req.abi_version = UNISU_ABI_VERSION;
-    req.cmd = UNISU_SEPOL_CMD_GET_STATUS;
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == 0);
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_MANAGER_APP) == 0);
+    req.abi_version = OMNISU_ABI_VERSION;
+    req.cmd = OMNISU_SEPOL_CMD_GET_STATUS;
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == 0);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_MANAGER_APP) == 0);
 
-    /* CHECK_DOMAIN accepts valid u:r:unisu_root:s0 and rejects unlabeled/malformed */
-    req.cmd = UNISU_SEPOL_CMD_CHECK_DOMAIN;
-    snprintf(req.src_domain, sizeof(req.src_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == 0);
+    /* CHECK_DOMAIN accepts valid u:r:omnisu_root:s0 and rejects unlabeled/malformed */
+    req.cmd = OMNISU_SEPOL_CMD_CHECK_DOMAIN;
+    snprintf(req.src_domain, sizeof(req.src_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == 0);
     snprintf(req.src_domain, sizeof(req.src_domain), "u:r:unlabeled:s0");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.src_domain, sizeof(req.src_domain), "bad_domain");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EINVAL);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
 
-    /* ADD_RULE accepts valid HarmonyOS custom classes & Linux classes for unisu_root */
-    req.cmd = UNISU_SEPOL_CMD_ADD_RULE;
-    req.rule_op = UNISU_SEPOL_RULE_ALLOW;
-    snprintf(req.src_domain, sizeof(req.src_domain), "unisu_root");
+    /* ADD_RULE accepts valid HarmonyOS custom classes & Linux classes for omnisu_root */
+    req.cmd = OMNISU_SEPOL_CMD_ADD_RULE;
+    req.rule_op = OMNISU_SEPOL_RULE_ALLOW;
+    snprintf(req.src_domain, sizeof(req.src_domain), "omnisu_root");
     snprintf(req.tgt_type, sizeof(req.tgt_type), "default_param");
     snprintf(req.tclass, sizeof(req.tclass), "parameter_service");
     snprintf(req.perm, sizeof(req.perm), "set");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == 0);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == 0);
 
     /* RBAC: MANAGER_APP strictly forbidden from mutating policy rules */
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_MANAGER_APP) == -EPERM);
-    req.cmd = UNISU_SEPOL_CMD_DEL_RULE;
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_MANAGER_APP) == -EPERM);
-    req.cmd = UNISU_SEPOL_CMD_ADD_RULE;
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_MANAGER_APP) == -EPERM);
+    req.cmd = OMNISU_SEPOL_CMD_DEL_RULE;
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_MANAGER_APP) == -EPERM);
+    req.cmd = OMNISU_SEPOL_CMD_ADD_RULE;
 
     /* Fail-closed redlines: reject untrusted/normal_hap/dac_override/dac_read_search/unlabeled/wildcard */
     snprintf(req.src_domain, sizeof(req.src_domain), "normal_hap");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.src_domain, sizeof(req.src_domain), "untrusted_app");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
-    snprintf(req.src_domain, sizeof(req.src_domain), "unisu_untrusted");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
-    snprintf(req.src_domain, sizeof(req.src_domain), "unisu_root");
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
+    snprintf(req.src_domain, sizeof(req.src_domain), "omnisu_untrusted");
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
+    snprintf(req.src_domain, sizeof(req.src_domain), "omnisu_root");
 
     snprintf(req.tgt_type, sizeof(req.tgt_type), "unlabeled");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.tgt_type, sizeof(req.tgt_type), "*");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EINVAL);
-    snprintf(req.tgt_type, sizeof(req.tgt_type), "unisu_data_file");
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+    snprintf(req.tgt_type, sizeof(req.tgt_type), "omnisu_data_file");
 
     snprintf(req.perm, sizeof(req.perm), "dontaudit");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.tclass, sizeof(req.tclass), "capability");
     snprintf(req.perm, sizeof(req.perm), "dac_override");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.perm, sizeof(req.perm), "dac_read_search");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.perm, sizeof(req.perm), "mac_admin");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EPERM);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EPERM);
     snprintf(req.perm, sizeof(req.perm), "write");
 
     snprintf(req.tclass, sizeof(req.tclass), "unknown_fake_class");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == -EINVAL);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
 
     /* Validate samgr_class / xpm / hmcap HarmonyOS classes */
     snprintf(req.tclass, sizeof(req.tclass), "samgr_class");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == 0);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == 0);
     snprintf(req.tclass, sizeof(req.tclass), "xpm");
-    CHECK(unisu_validate_sepol_req(&req, UNISU_ROLE_ROOT_CLI) == 0);
+    CHECK(omnisu_validate_sepol_req(&req, OMNISU_ROLE_ROOT_CLI) == 0);
 
     CHECK(count_open_fds() == fd_before);
     g_tests_passed++;
@@ -2348,7 +2348,7 @@ static void test_s2c_spawnisk_four_point_zero_fd_leak_host(void)
     int fd0, fd1, fd2, fd3, fd4;
 
     CHECK(base_d != NULL);
-    snprintf(root_d, sizeof(root_d), "%s/.unisu_s2_spw_%d", base_d, (int)getpid());
+    snprintf(root_d, sizeof(root_d), "%s/.omnisu_s2_spw_%d", base_d, (int)getpid());
     snprintf(m_bad, sizeof(m_bad), "%s/bad_mod", root_d);
     snprintf(m_bad_sp, sizeof(m_bad_sp), "%s/spawnisk", m_bad);
     snprintf(m_bad_abi, sizeof(m_bad_abi), "%s/arm64-v8a", m_bad_sp);
@@ -2372,8 +2372,8 @@ static void test_s2c_spawnisk_four_point_zero_fd_leak_host(void)
         close(fd);
     }
 
-    (void)setenv("UNISU_MODULES_DIR", root_d, 1);
-    (void)setenv("UNISU_STAGE_LIBS_DIR", "/tmp/evil_stage", 1); /* Must be ignored by safe guard */
+    (void)setenv("OMNISU_MODULES_DIR", root_d, 1);
+    (void)setenv("OMNISU_STAGE_LIBS_DIR", "/tmp/evil_stage", 1); /* Must be ignored by safe guard */
     (void)setenv("SPAWNISK_TARGET_BUNDLE", "com.test.target", 1);
 
     fd0 = count_open_fds();
@@ -2400,8 +2400,8 @@ static void test_s2c_spawnisk_four_point_zero_fd_leak_host(void)
     fd4 = count_open_fds();
     CHECK(fd4 == fd0);
 
-    (void)unsetenv("UNISU_MODULES_DIR");
-    (void)unsetenv("UNISU_STAGE_LIBS_DIR");
+    (void)unsetenv("OMNISU_MODULES_DIR");
+    (void)unsetenv("OMNISU_STAGE_LIBS_DIR");
     (void)unsetenv("SPAWNISK_TARGET_BUNDLE");
 
     (void)unlink(fake_so);
@@ -2428,22 +2428,22 @@ static void *s2_tsan_worker(void *arg)
     uint32_t tramp[SPAWNISK_A64_MAX_TRAMP_INSNS];
 
     for (int i = 0; i < 40; i++) {
-        struct unisu_cms_verify_result res;
-        struct unisu_sepol_req sreq;
+        struct omnisu_cms_verify_result res;
+        struct omnisu_sepol_req sreq;
         size_t t_n = 0U;
 
-        CHECK(unisu_hap_parse_and_verify(ctx->hap_buf, ctx->hap_len, &res) == 0);
-        CHECK(unisu_hap_ct_memeq(res.leaf_cert_sha256, ctx->exp_sha, 32U));
+        CHECK(omnisu_hap_parse_and_verify(ctx->hap_buf, ctx->hap_len, &res) == 0);
+        CHECK(omnisu_hap_ct_memeq(res.leaf_cert_sha256, ctx->exp_sha, 32U));
 
         memset(&sreq, 0, sizeof(sreq));
-        sreq.abi_version = UNISU_ABI_VERSION;
-        sreq.cmd = UNISU_SEPOL_CMD_ADD_RULE;
-        sreq.rule_op = UNISU_SEPOL_RULE_ALLOW;
-        snprintf(sreq.src_domain, sizeof(sreq.src_domain), "unisu_root");
-        snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "unisu_data_file");
+        sreq.abi_version = OMNISU_ABI_VERSION;
+        sreq.cmd = OMNISU_SEPOL_CMD_ADD_RULE;
+        sreq.rule_op = OMNISU_SEPOL_RULE_ALLOW;
+        snprintf(sreq.src_domain, sizeof(sreq.src_domain), "omnisu_root");
+        snprintf(sreq.tgt_type, sizeof(sreq.tgt_type), "omnisu_data_file");
         snprintf(sreq.tclass, sizeof(sreq.tclass), "file");
         snprintf(sreq.perm, sizeof(sreq.perm), "read");
-        CHECK(unisu_validate_sepol_req(&sreq, UNISU_ROLE_ROOT_CLI) == 0);
+        CHECK(omnisu_validate_sepol_req(&sreq, OMNISU_ROLE_ROOT_CLI) == 0);
 
         CHECK(spawnisk_a64_build_trampoline(prologue, 5U, 0x5500010000ULL, 0x7F91000000ULL,
                                             tramp, SPAWNISK_A64_MAX_TRAMP_INSNS, &t_n, NULL) == 0);
@@ -2545,69 +2545,69 @@ static void test_s3a_crypto_ecdsa_rsa_chain_and_anchor(void)
         0xD3U, 0x3BU, 0x99U, 0xBEU, 0xB2U, 0x6AU, 0x24U, 0x88U, 0x81U, 0xC5U, 0x38U, 0x1CU, 0x68U, 0x4FU, 0xC2U, 0x6DU,
         0xABU, 0xD3U, 0x9AU, 0x42U, 0x9FU, 0xFCU, 0x27U, 0x41U, 0xE0U, 0x7DU, 0xB9U, 0xE3U, 0x0BU, 0x84U, 0x1AU, 0xF1U,
     };
-    struct unisu_crypto_ws *ws = unisu_crypto_ws_alloc();
+    struct omnisu_crypto_ws *ws = omnisu_crypto_ws_alloc();
     uint8_t mut_sig[256], mut_dig[32];
     int fd_before = count_open_fds();
 
     CHECK(ws != NULL);
 
     /* 1. RSA-2048 PKCS#1 v1.5 & RSASSA-PSS positive KAT + negative boundary rejections */
-    CHECK(unisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                                    UNISU_HASH_SHA256, kat_rsa_dig, 32U,
+    CHECK(omnisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                                    OMNISU_HASH_SHA256, kat_rsa_dig, 32U,
                                     kat_rsa_sig_pkcs1, sizeof(kat_rsa_sig_pkcs1), ws) == 0);
-    CHECK(unisu_rsa_pss_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                               UNISU_HASH_SHA256, UNISU_HASH_SHA256, 32U,
+    CHECK(omnisu_rsa_pss_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                               OMNISU_HASH_SHA256, OMNISU_HASH_SHA256, 32U,
                                kat_rsa_dig, 32U, kat_rsa_sig_pss, sizeof(kat_rsa_sig_pss), ws) == 0);
 
     memcpy(mut_sig, kat_rsa_sig_pkcs1, sizeof(mut_sig));
     mut_sig[128] ^= 0x01U;
-    CHECK(unisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                                    UNISU_HASH_SHA256, kat_rsa_dig, 32U,
+    CHECK(omnisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                                    OMNISU_HASH_SHA256, kat_rsa_dig, 32U,
                                     mut_sig, sizeof(mut_sig), ws) == -EBADMSG);
     memcpy(mut_dig, kat_rsa_dig, 32U);
     mut_dig[0] ^= 0x01U;
-    CHECK(unisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                                    UNISU_HASH_SHA256, mut_dig, 32U,
+    CHECK(omnisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                                    OMNISU_HASH_SHA256, mut_dig, 32U,
                                     kat_rsa_sig_pkcs1, sizeof(kat_rsa_sig_pkcs1), ws) == -EBADMSG);
-    CHECK(unisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                                    UNISU_HASH_SHA256, kat_rsa_dig, 32U,
+    CHECK(omnisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                                    OMNISU_HASH_SHA256, kat_rsa_dig, 32U,
                                     kat_rsa_mod, sizeof(kat_rsa_mod), ws) == -EBADMSG);
-    CHECK(unisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 2U,
-                                    UNISU_HASH_SHA256, kat_rsa_dig, 32U,
+    CHECK(omnisu_rsa_pkcs1v15_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 2U,
+                                    OMNISU_HASH_SHA256, kat_rsa_dig, 32U,
                                     kat_rsa_sig_pkcs1, sizeof(kat_rsa_sig_pkcs1), ws) == -EBADMSG);
-    CHECK(unisu_rsa_pkcs1v15_verify(kat_rsa_mod, 128U, 65537U,
-                                    UNISU_HASH_SHA256, kat_rsa_dig, 32U,
+    CHECK(omnisu_rsa_pkcs1v15_verify(kat_rsa_mod, 128U, 65537U,
+                                    OMNISU_HASH_SHA256, kat_rsa_dig, 32U,
                                     kat_rsa_sig_pkcs1, 128U, ws) == -EBADMSG);
 
     memcpy(mut_sig, kat_rsa_sig_pss, sizeof(mut_sig));
     mut_sig[0] ^= 0x01U;
-    CHECK(unisu_rsa_pss_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                               UNISU_HASH_SHA256, UNISU_HASH_SHA256, 32U,
+    CHECK(omnisu_rsa_pss_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                               OMNISU_HASH_SHA256, OMNISU_HASH_SHA256, 32U,
                                kat_rsa_dig, 32U, mut_sig, sizeof(mut_sig), ws) == -EBADMSG);
-    CHECK(unisu_rsa_pss_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
-                               UNISU_HASH_SHA256, UNISU_HASH_SHA256, 20U,
+    CHECK(omnisu_rsa_pss_verify(kat_rsa_mod, sizeof(kat_rsa_mod), 65537U,
+                               OMNISU_HASH_SHA256, OMNISU_HASH_SHA256, 20U,
                                kat_rsa_dig, 32U, kat_rsa_sig_pss, sizeof(kat_rsa_sig_pss), ws) == -EBADMSG);
 
     /* 2. P-384 + SHA-384 HAP v3 with trust anchor pinning (positive + wrong anchor -EACCES) */
     {
         uint8_t hap_p384[8192], ca_good[1280], ca_other[1280], leaf_sha[32];
         size_t hap_len, ca_len = 0U, ca_other_len = 0U;
-        struct unisu_cms_verify_result res;
+        struct omnisu_cms_verify_result res;
         uint8_t other_cms[4096];
 
-        hap_len = test_build_signed_hap_container(3U, UNISU_EC_P384, UNISU_HASH_SHA384,
+        hap_len = test_build_signed_hap_container(3U, OMNISU_EC_P384, OMNISU_HASH_SHA384,
                                                   0x81U, false, hap_p384, sizeof(hap_p384),
                                                   leaf_sha, ca_good, &ca_len);
         CHECK(hap_len > 400U && ca_len > 100U);
-        CHECK(unisu_hap_parse_and_verify_ex(hap_p384, hap_len, ca_good, ca_len, &res) == 0);
+        CHECK(omnisu_hap_parse_and_verify_ex(hap_p384, hap_len, ca_good, ca_len, &res) == 0);
         CHECK(res.sig_verified && res.chain_verified && res.merkle_verified && res.chain_depth == 2U);
-        CHECK(unisu_hap_ct_memeq(res.leaf_cert_sha256, leaf_sha, 32U));
+        CHECK(omnisu_hap_ct_memeq(res.leaf_cert_sha256, leaf_sha, 32U));
 
-        CHECK(test_build_cms_signed_data_ex(UNISU_EC_P384, UNISU_HASH_SHA384, 0x82U,
+        CHECK(test_build_cms_signed_data_ex(OMNISU_EC_P384, OMNISU_HASH_SHA384, 0x82U,
                                             true, false, false, false, false,
                                             NULL, 0U, other_cms, sizeof(other_cms),
                                             NULL, ca_other, &ca_other_len) > 200U);
-        CHECK(unisu_hap_parse_and_verify_ex(hap_p384, hap_len, ca_other, ca_other_len, &res) == -EACCES);
+        CHECK(omnisu_hap_parse_and_verify_ex(hap_p384, hap_len, ca_other, ca_other_len, &res) == -EACCES);
     }
 
     /* 3. 3-level X.509 chain (leaf -> intermediate CA -> root CA) & pathLenConstraint enforcement */
@@ -2615,30 +2615,30 @@ static void test_s3a_crypto_ecdsa_rsa_chain_and_anchor(void)
         uint8_t k_root[48], k_int[48], k_leaf[48];
         uint8_t c_root_ok[1280], c_root_pl0[1280], c_int[1280], c_leaf[1280];
         size_t l_root_ok, l_root_pl0, l_int, l_leaf;
-        struct unisu_cms_cert_ref refs[3];
+        struct omnisu_cms_cert_ref refs[3];
         uint8_t chain_buf[4096];
         size_t pos;
         uint32_t depth = 0U;
         uint8_t top_sha[32];
 
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xA1U, 1U, k_root);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xA2U, 2U, k_int);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xA3U, 3U, k_leaf);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xA1U, 1U, k_root);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xA2U, 2U, k_int);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xA3U, 3U, k_leaf);
 
-        l_root_ok = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
-                                                1U, "UniSU-Root", "UniSU-Root",
+        l_root_ok = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
+                                                1U, "OmniSU-Root", "OmniSU-Root",
                                                 true, true, 1U, true, 0x06U, 1U, NULL,
                                                 k_root, k_root, c_root_ok, sizeof(c_root_ok));
-        l_root_pl0 = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
-                                                 1U, "UniSU-Root", "UniSU-Root",
+        l_root_pl0 = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
+                                                 1U, "OmniSU-Root", "OmniSU-Root",
                                                  true, true, 0U, true, 0x06U, 1U, NULL,
                                                  k_root, k_root, c_root_pl0, sizeof(c_root_pl0));
-        l_int = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
-                                            2U, "UniSU-Root", "UniSU-SubCA",
+        l_int = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
+                                            2U, "OmniSU-Root", "OmniSU-SubCA",
                                             true, true, 0U, true, 0x06U, 1U, NULL,
                                             k_int, k_root, c_int, sizeof(c_int));
-        l_leaf = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
-                                             3U, "UniSU-SubCA", "UniSU-App",
+        l_leaf = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
+                                             3U, "OmniSU-SubCA", "OmniSU-App",
                                              false, false, 0U, true, 0x80U, 7U, NULL,
                                              k_leaf, k_int, c_leaf, sizeof(c_leaf));
         CHECK(l_root_ok > 100U && l_root_pl0 > 100U && l_int > 100U && l_leaf > 100U);
@@ -2648,22 +2648,22 @@ static void test_s3a_crypto_ecdsa_rsa_chain_and_anchor(void)
         memcpy(chain_buf + pos, c_int, l_int); pos += l_int;
         memcpy(chain_buf + pos, c_root_ok, l_root_ok); pos += l_root_ok;
         {
-            struct unisu_der_tlv t0, t1, t2;
-            CHECK(unisu_der_read_tlv(chain_buf, 0U, pos, &t0) == 0 &&
-                  unisu_x509_parse_cert_strict(chain_buf, &t0, &refs[0]) == 0);
-            CHECK(unisu_der_read_tlv(chain_buf, t0.next_off, pos, &t1) == 0 &&
-                  unisu_x509_parse_cert_strict(chain_buf, &t1, &refs[1]) == 0);
-            CHECK(unisu_der_read_tlv(chain_buf, t1.next_off, pos, &t2) == 0 &&
-                  unisu_x509_parse_cert_strict(chain_buf, &t2, &refs[2]) == 0);
-            CHECK(unisu_cms_verify_cert_chain(chain_buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top_sha) == 0);
+            struct omnisu_der_tlv t0, t1, t2;
+            CHECK(omnisu_der_read_tlv(chain_buf, 0U, pos, &t0) == 0 &&
+                  omnisu_x509_parse_cert_strict(chain_buf, &t0, &refs[0]) == 0);
+            CHECK(omnisu_der_read_tlv(chain_buf, t0.next_off, pos, &t1) == 0 &&
+                  omnisu_x509_parse_cert_strict(chain_buf, &t1, &refs[1]) == 0);
+            CHECK(omnisu_der_read_tlv(chain_buf, t1.next_off, pos, &t2) == 0 &&
+                  omnisu_x509_parse_cert_strict(chain_buf, &t2, &refs[2]) == 0);
+            CHECK(omnisu_cms_verify_cert_chain(chain_buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top_sha) == 0);
             CHECK(depth == 3U);
             /* Round 1 Audit regression: pinning intermediate (non-self-signed) SubCA as trust anchor */
             {
-                struct unisu_der_tlv ta;
-                struct unisu_cms_cert_ref anchor_ref;
-                CHECK(unisu_der_read_tlv(c_int, 0U, l_int, &ta) == 0 &&
-                      unisu_x509_parse_cert_strict(c_int, &ta, &anchor_ref) == 0);
-                CHECK(unisu_cms_verify_cert_chain(chain_buf, refs, 2U, 0U, c_int, &anchor_ref, ws, &depth, top_sha) == 0);
+                struct omnisu_der_tlv ta;
+                struct omnisu_cms_cert_ref anchor_ref;
+                CHECK(omnisu_der_read_tlv(c_int, 0U, l_int, &ta) == 0 &&
+                      omnisu_x509_parse_cert_strict(c_int, &ta, &anchor_ref) == 0);
+                CHECK(omnisu_cms_verify_cert_chain(chain_buf, refs, 2U, 0U, c_int, &anchor_ref, ws, &depth, top_sha) == 0);
                 CHECK(depth == 2U);
             }
         }
@@ -2673,14 +2673,14 @@ static void test_s3a_crypto_ecdsa_rsa_chain_and_anchor(void)
         memcpy(chain_buf + pos, c_int, l_int); pos += l_int;
         memcpy(chain_buf + pos, c_root_pl0, l_root_pl0); pos += l_root_pl0;
         {
-            struct unisu_der_tlv t0, t1, t2;
-            CHECK(unisu_der_read_tlv(chain_buf, 0U, pos, &t0) == 0 &&
-                  unisu_x509_parse_cert_strict(chain_buf, &t0, &refs[0]) == 0);
-            CHECK(unisu_der_read_tlv(chain_buf, t0.next_off, pos, &t1) == 0 &&
-                  unisu_x509_parse_cert_strict(chain_buf, &t1, &refs[1]) == 0);
-            CHECK(unisu_der_read_tlv(chain_buf, t1.next_off, pos, &t2) == 0 &&
-                  unisu_x509_parse_cert_strict(chain_buf, &t2, &refs[2]) == 0);
-            CHECK(unisu_cms_verify_cert_chain(chain_buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top_sha) == -EBADMSG);
+            struct omnisu_der_tlv t0, t1, t2;
+            CHECK(omnisu_der_read_tlv(chain_buf, 0U, pos, &t0) == 0 &&
+                  omnisu_x509_parse_cert_strict(chain_buf, &t0, &refs[0]) == 0);
+            CHECK(omnisu_der_read_tlv(chain_buf, t0.next_off, pos, &t1) == 0 &&
+                  omnisu_x509_parse_cert_strict(chain_buf, &t1, &refs[1]) == 0);
+            CHECK(omnisu_der_read_tlv(chain_buf, t1.next_off, pos, &t2) == 0 &&
+                  omnisu_x509_parse_cert_strict(chain_buf, &t2, &refs[2]) == 0);
+            CHECK(omnisu_cms_verify_cert_chain(chain_buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top_sha) == -EBADMSG);
         }
     }
 
@@ -2717,7 +2717,7 @@ static void test_s3a_crypto_ecdsa_rsa_chain_and_anchor(void)
                                                     &off, &cov, &insn) == -ERANGE);
     }
 
-    unisu_crypto_ws_free(ws);
+    omnisu_crypto_ws_free(ws);
     CHECK(count_open_fds() == fd_before);
     g_tests_passed++;
 }
@@ -2726,7 +2726,7 @@ static void test_s3a_redteam_4_high_tier_crypto_attacks(void)
 {
     uint8_t hap_ok[8192], hap_mut[8192], cms_ok[4096], cms_mut[4096], cms_self[4096];
     uint8_t exp_sha[32];
-    struct unisu_cms_verify_result res;
+    struct omnisu_cms_verify_result res;
     size_t hap_len, cms_len, self_len;
     int fd_before = count_open_fds();
 
@@ -2735,13 +2735,13 @@ static void test_s3a_redteam_4_high_tier_crypto_attacks(void)
     CHECK(cms_len > 200U);
     hap_len = test_build_hap_container(3U, cms_ok, cms_len, NULL, 0U, hap_ok, sizeof(hap_ok));
     CHECK(hap_len > cms_len);
-    CHECK(unisu_hap_parse_and_verify(hap_ok, hap_len, &res) == 0);
+    CHECK(omnisu_hap_parse_and_verify(hap_ok, hap_len, &res) == 0);
     CHECK(res.sig_verified && res.chain_verified && res.merkle_verified);
 
     /* Red-Team Attack 1: 1-bit flip inside SignerInfo.signature -> REJECT */
     memcpy(cms_mut, cms_ok, cms_len);
     cms_mut[cms_len - 3U] ^= 0x01U;
-    CHECK(unisu_cms_parse_signed_data(cms_mut, cms_len, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_mut, cms_len, &res) == -EBADMSG);
 
     /* Red-Team Attack 2: 1-bit flip inside signedAttrs -> REJECT */
     {
@@ -2756,73 +2756,73 @@ static void test_s3a_redteam_4_high_tier_crypto_attacks(void)
         CHECK(md_off > 0U);
         memcpy(cms_mut, cms_ok, cms_len);
         cms_mut[md_off] ^= 0x01U;
-        CHECK(unisu_cms_parse_signed_data(cms_mut, cms_len, &res) == -EBADMSG);
+        CHECK(omnisu_cms_parse_signed_data(cms_mut, cms_len, &res) == -EBADMSG);
     }
 
     /* Red-Team Attack 3: Genuine cert + genuine CMS untouched, flip 1 byte in ZIP payload -> REJECT */
     memcpy(hap_mut, hap_ok, hap_len);
     hap_mut[45] ^= 0x01U;
-    CHECK(unisu_hap_parse_and_verify(hap_mut, hap_len, &res) == -EBADMSG);
+    CHECK(omnisu_hap_parse_and_verify(hap_mut, hap_len, &res) == -EBADMSG);
 
     /* Red-Team Attack 4: Forged self-signed orphan leaf cert replacing signing chain -> REJECT */
-    self_len = test_build_cms_signed_data_ex(UNISU_EC_P256, UNISU_HASH_SHA256, 0x92U,
+    self_len = test_build_cms_signed_data_ex(OMNISU_EC_P256, OMNISU_HASH_SHA256, 0x92U,
                                              false, true, false, false, false,
                                              NULL, 0U, cms_self, sizeof(cms_self),
                                              NULL, NULL, NULL);
     CHECK(self_len > 200U);
-    CHECK(unisu_cms_parse_signed_data(cms_self, self_len, &res) == -EBADMSG);
+    CHECK(omnisu_cms_parse_signed_data(cms_self, self_len, &res) == -EBADMSG);
 
     /* Bonus Red-Team 5-8: CA:FALSE issuer, missing keyCertSign, stuffed orphan cert, ECDSA edge cases */
     {
-        struct unisu_crypto_ws *ws = unisu_crypto_ws_alloc();
+        struct omnisu_crypto_ws *ws = omnisu_crypto_ws_alloc();
         uint8_t k_ca[48], k_leaf[48], c_bad_ca[1280], c_leaf[1280], c_orphan[1280];
         uint8_t buf[4096];
-        struct unisu_cms_cert_ref refs[3];
-        struct unisu_der_tlv t0, t1, t2;
+        struct omnisu_cms_cert_ref refs[3];
+        struct omnisu_der_tlv t0, t1, t2;
         uint32_t depth = 0U;
         uint8_t top[32];
         size_t l_ca, l_leaf, l_orp, pos;
 
         CHECK(ws != NULL);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xB1U, 1U, k_ca);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xB2U, 2U, k_leaf);
-        l_leaf = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xB1U, 1U, k_ca);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xB2U, 2U, k_leaf);
+        l_leaf = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                              10U, "Fake-CA", "Leaf", false, false, 0U,
                                              true, 0x80U, 7U, NULL, k_leaf, k_ca, c_leaf, sizeof(c_leaf));
-        l_ca = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        l_ca = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                            11U, "Fake-CA", "Fake-CA", false, false, 0U,
                                            true, 0x06U, 1U, NULL, k_ca, k_ca, c_bad_ca, sizeof(c_bad_ca));
         pos = 0U;
         memcpy(buf + pos, c_leaf, l_leaf); pos += l_leaf;
         memcpy(buf + pos, c_bad_ca, l_ca); pos += l_ca;
-        CHECK(unisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && unisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
-        CHECK(unisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && unisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
-        CHECK(unisu_cms_verify_cert_chain(buf, refs, 2U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && omnisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
+        CHECK(omnisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && omnisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
+        CHECK(omnisu_cms_verify_cert_chain(buf, refs, 2U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
 
-        l_ca = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        l_ca = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                            12U, "Fake-CA", "Fake-CA", true, false, 0U,
                                            true, 0x80U, 7U, NULL, k_ca, k_ca, c_bad_ca, sizeof(c_bad_ca));
         pos = 0U;
         memcpy(buf + pos, c_leaf, l_leaf); pos += l_leaf;
         memcpy(buf + pos, c_bad_ca, l_ca); pos += l_ca;
-        CHECK(unisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && unisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
-        CHECK(unisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && unisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
-        CHECK(unisu_cms_verify_cert_chain(buf, refs, 2U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && omnisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
+        CHECK(omnisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && omnisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
+        CHECK(omnisu_cms_verify_cert_chain(buf, refs, 2U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
 
-        l_ca = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        l_ca = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                            13U, "Fake-CA", "Fake-CA", true, false, 0U,
                                            true, 0x06U, 1U, NULL, k_ca, k_ca, c_bad_ca, sizeof(c_bad_ca));
-        l_orp = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        l_orp = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                             14U, "Orphan-CA", "Orphan", false, false, 0U,
                                             true, 0x80U, 7U, NULL, k_leaf, k_ca, c_orphan, sizeof(c_orphan));
         pos = 0U;
         memcpy(buf + pos, c_leaf, l_leaf); pos += l_leaf;
         memcpy(buf + pos, c_bad_ca, l_ca); pos += l_ca;
         memcpy(buf + pos, c_orphan, l_orp); pos += l_orp;
-        CHECK(unisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && unisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
-        CHECK(unisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && unisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
-        CHECK(unisu_der_read_tlv(buf, t1.next_off, pos, &t2) == 0 && unisu_x509_parse_cert_strict(buf, &t2, &refs[2]) == 0);
-        CHECK(unisu_cms_verify_cert_chain(buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && omnisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
+        CHECK(omnisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && omnisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
+        CHECK(omnisu_der_read_tlv(buf, t1.next_off, pos, &t2) == 0 && omnisu_x509_parse_cert_strict(buf, &t2, &refs[2]) == 0);
+        CHECK(omnisu_cms_verify_cert_chain(buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
 
         {
             uint8_t pub[65], dig[32], zero32[32], one32[32];
@@ -2830,13 +2830,13 @@ static void test_s3a_redteam_4_high_tier_crypto_attacks(void)
             memset(zero32, 0, sizeof(zero32));
             memset(one32, 0, sizeof(one32));
             one32[31] = 1U;
-            CHECK(unisu_test_ec_derive_pubkey(UNISU_EC_P256, k_leaf, 32U, pub) == 0);
-            CHECK(unisu_ecdsa_verify_raw_rs(UNISU_EC_P256, pub, 65U, dig, 32U, zero32, 32U, one32, 32U, ws) == -EBADMSG);
-            CHECK(unisu_ecdsa_verify_raw_rs(UNISU_EC_P256, pub, 65U, dig, 32U, one32, 32U, zero32, 32U, ws) == -EBADMSG);
+            CHECK(omnisu_test_ec_derive_pubkey(OMNISU_EC_P256, k_leaf, 32U, pub) == 0);
+            CHECK(omnisu_ecdsa_verify_raw_rs(OMNISU_EC_P256, pub, 65U, dig, 32U, zero32, 32U, one32, 32U, ws) == -EBADMSG);
+            CHECK(omnisu_ecdsa_verify_raw_rs(OMNISU_EC_P256, pub, 65U, dig, 32U, one32, 32U, zero32, 32U, ws) == -EBADMSG);
             pub[64] ^= 0x01U;
-            CHECK(unisu_ecdsa_verify_raw_rs(UNISU_EC_P256, pub, 65U, dig, 32U, one32, 32U, one32, 32U, ws) == -EBADMSG);
+            CHECK(omnisu_ecdsa_verify_raw_rs(OMNISU_EC_P256, pub, 65U, dig, 32U, one32, 32U, one32, 32U, ws) == -EBADMSG);
         }
-        unisu_crypto_ws_free(ws);
+        omnisu_crypto_ws_free(ws);
     }
 
     CHECK(count_open_fds() == fd_before);
@@ -3026,14 +3026,14 @@ static void test_s3c_appspawn_scope_and_manager_napi_fail_closed(void)
         const char *hex_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         const char *hex_b = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         const char *scope =
-            "# UniSU S3-C scope\n"
-            "bundle:com.uniohos.app\n"
+            "# OmniSU S3-C scope\n"
+            "bundle:org.omnisu.app\n"
             "uid:20010555\n"
             "cert_sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
-            "deny_bundle:com.uniohos.bank\n"
+            "deny_bundle:org.omnisu.bank\n"
             "deny_uid:20019999\n";
 
-        CHECK(spawnisk_bundle_name_valid("com.uniohos.app"));
+        CHECK(spawnisk_bundle_name_valid("org.omnisu.app"));
         CHECK(!spawnisk_bundle_name_valid("../escape"));
         CHECK(!spawnisk_bundle_name_valid("com/evil"));
         CHECK(!spawnisk_bundle_name_valid(""));
@@ -3042,20 +3042,20 @@ static void test_s3c_appspawn_scope_and_manager_napi_fail_closed(void)
         CHECK(!spawnisk_scope_text_valid("cert_sha256:short\n"));
         CHECK(!spawnisk_scope_text_valid("# comments only\n"));
 
-        CHECK(spawnisk_scope_eval_ex(scope, "com.uniohos.app", 20010555U, hex_a));
-        CHECK(!spawnisk_scope_eval_ex(scope, "com.uniohos.app", 20010556U, hex_a));
-        CHECK(!spawnisk_scope_eval_ex(scope, "com.uniohos.app", 20010555U, hex_b));
-        CHECK(!spawnisk_scope_eval_ex(scope, "com.uniohos.app", 20010555U, NULL));
+        CHECK(spawnisk_scope_eval_ex(scope, "org.omnisu.app", 20010555U, hex_a));
+        CHECK(!spawnisk_scope_eval_ex(scope, "org.omnisu.app", 20010556U, hex_a));
+        CHECK(!spawnisk_scope_eval_ex(scope, "org.omnisu.app", 20010555U, hex_b));
+        CHECK(!spawnisk_scope_eval_ex(scope, "org.omnisu.app", 20010555U, NULL));
         CHECK(!spawnisk_scope_eval_ex(scope, "../escape", 20010555U, hex_a));
 
-        const char *wild_deny = "*\ndeny_bundle:com.uniohos.bank\ndeny_uid:20019999\n";
-        CHECK(spawnisk_scope_eval_ex(wild_deny, "com.uniohos.ok", 20010001U, NULL));
-        CHECK(!spawnisk_scope_eval_ex(wild_deny, "com.uniohos.bank", 20010001U, NULL));
-        CHECK(!spawnisk_scope_eval_ex(wild_deny, "com.uniohos.ok", 20019999U, NULL));
+        const char *wild_deny = "*\ndeny_bundle:org.omnisu.bank\ndeny_uid:20019999\n";
+        CHECK(spawnisk_scope_eval_ex(wild_deny, "org.omnisu.ok", 20010001U, NULL));
+        CHECK(!spawnisk_scope_eval_ex(wild_deny, "org.omnisu.bank", 20010001U, NULL));
+        CHECK(!spawnisk_scope_eval_ex(wild_deny, "org.omnisu.ok", 20019999U, NULL));
     }
 
     CHECK(base_d != NULL);
-    snprintf(work_d, sizeof(work_d), "%s/.unisu_s3c_%d", base_d, (int)getpid());
+    snprintf(work_d, sizeof(work_d), "%s/.omnisu_s3c_%d", base_d, (int)getpid());
     snprintf(hap_p, sizeof(hap_p), "%s/app.hap", work_d);
     snprintf(ca_p, sizeof(ca_p), "%s/root_ca.der", work_d);
     snprintf(mods_d, sizeof(mods_d), "%s/mods", work_d);
@@ -3063,11 +3063,11 @@ static void test_s3c_appspawn_scope_and_manager_napi_fail_closed(void)
     (void)mkdir(work_d, 0700);
     (void)mkdir(mods_d, 0700);
 
-    hap_len = test_build_signed_hap_container(3U, UNISU_EC_P256, UNISU_HASH_SHA256,
+    hap_len = test_build_signed_hap_container(3U, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                               0xA5U, false, hap_buf, sizeof(hap_buf),
                                               leaf_sha, ca_buf, &ca_len);
     CHECK(hap_len > 400U && ca_len > 100U);
-    unisu_hap_format_hex_sha256(leaf_sha, leaf_hex);
+    omnisu_hap_format_hex_sha256(leaf_sha, leaf_hex);
     {
         int fd = open(hap_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         CHECK(fd >= 0 && write(fd, hap_buf, hap_len) == (ssize_t)hap_len);
@@ -3077,25 +3077,25 @@ static void test_s3c_appspawn_scope_and_manager_napi_fail_closed(void)
         close(fd);
     }
 
-    CHECK(unisu_mgr_verify_hap_json(hap_p, ca_p, json_buf, sizeof(json_buf)) == 0);
+    CHECK(omnisu_mgr_verify_hap_json(hap_p, ca_p, json_buf, sizeof(json_buf)) == 0);
     CHECK(strstr(json_buf, "\"ok\":true") != NULL &&
           strstr(json_buf, "\"sig_verified\":true") != NULL &&
           strstr(json_buf, "\"chain_verified\":true") != NULL &&
           strstr(json_buf, "\"merkle_verified\":true") != NULL &&
           strstr(json_buf, leaf_hex) != NULL);
-    CHECK(unisu_mgr_verify_hap_json("../bad.hap", NULL, json_buf, sizeof(json_buf)) == -EINVAL);
+    CHECK(omnisu_mgr_verify_hap_json("../bad.hap", NULL, json_buf, sizeof(json_buf)) == -EINVAL);
 
-    CHECK(unisu_mgr_set_module_scope(mods_d, "../bad", "com.uniohos.app\n") == -EINVAL);
-    CHECK(unisu_mgr_set_module_scope(mods_d, "mod1", "bad_directive:123\n") == -EINVAL);
-    CHECK(unisu_mgr_set_module_scope(mods_d, "mod1", "bundle:com.uniohos.app\nuid:20010555\n") == 0);
-    CHECK(unisu_mgr_upsert_profile_cert("/nonexistent", 20010555U, "../bad", false, true, 0ULL, NULL) == -EINVAL);
-    CHECK(unisu_mgr_upsert_profile_cert("/nonexistent", 20010555U, "com.uniohos.app", false, true, 0ULL, "nothex") == -EINVAL);
+    CHECK(omnisu_mgr_set_module_scope(mods_d, "../bad", "org.omnisu.app\n") == -EINVAL);
+    CHECK(omnisu_mgr_set_module_scope(mods_d, "mod1", "bad_directive:123\n") == -EINVAL);
+    CHECK(omnisu_mgr_set_module_scope(mods_d, "mod1", "bundle:org.omnisu.app\nuid:20010555\n") == 0);
+    CHECK(omnisu_mgr_upsert_profile_cert("/nonexistent", 20010555U, "../bad", false, true, 0ULL, NULL) == -EINVAL);
+    CHECK(omnisu_mgr_upsert_profile_cert("/nonexistent", 20010555U, "org.omnisu.app", false, true, 0ULL, "nothex") == -EINVAL);
 
-    (void)setenv("UNISU_MODULES_DIR", mods_d, 1);
+    (void)setenv("OMNISU_MODULES_DIR", mods_d, 1);
     (void)setenv("SPAWNISK_TARGET_BUNDLE", "../escape", 1);
     CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EINVAL);
 
-    (void)setenv("SPAWNISK_TARGET_BUNDLE", "com.uniohos.app", 1);
+    (void)setenv("SPAWNISK_TARGET_BUNDLE", "org.omnisu.app", 1);
     (void)setenv("SPAWNISK_TARGET_HAP", hap_p, 1);
     CHECK(spawnisk_on_stage31_pre(NULL, NULL) == 0);
 
@@ -3105,7 +3105,7 @@ static void test_s3c_appspawn_scope_and_manager_napi_fail_closed(void)
         CHECK(fd >= 0 && write(fd, hap_buf, hap_len) == (ssize_t)hap_len);
         close(fd);
     }
-    CHECK(unisu_mgr_verify_hap_json(hap_p, ca_p, json_buf, sizeof(json_buf)) == -EBADMSG);
+    CHECK(omnisu_mgr_verify_hap_json(hap_p, ca_p, json_buf, sizeof(json_buf)) == -EBADMSG);
     CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EACCES);
 
     /* Round 2 Audit regression: malformed SPAWNISK_TARGET_CERT_SHA256 fails closed */
@@ -3114,7 +3114,7 @@ static void test_s3c_appspawn_scope_and_manager_napi_fail_closed(void)
     CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EACCES);
     (void)unsetenv("SPAWNISK_TARGET_CERT_SHA256");
 
-    (void)unsetenv("UNISU_MODULES_DIR");
+    (void)unsetenv("OMNISU_MODULES_DIR");
     (void)unsetenv("SPAWNISK_TARGET_BUNDLE");
     (void)unsetenv("SPAWNISK_TARGET_HAP");
     spawnisk_unload_all();
@@ -3379,7 +3379,7 @@ static void *s3_mgr_race_writer(void *arg)
 {
     struct s3_mgr_race_ctx *c = (struct s3_mgr_race_ctx *)arg;
     for (int i = 0; i < 60; i++) {
-        if (unisu_mgr_set_module_scope(c->mods_dir, "race_mod", "bundle:com.uniohos.app\n") != 0)
+        if (omnisu_mgr_set_module_scope(c->mods_dir, "race_mod", "bundle:org.omnisu.app\n") != 0)
             atomic_fetch_add_explicit(&c->errs, 1, memory_order_relaxed);
     }
     return NULL;
@@ -3388,7 +3388,7 @@ static void *s3_mgr_race_writer(void *arg)
 static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
 {
     int fd_before = count_open_fds();
-    struct unisu_crypto_ws *ws = unisu_crypto_ws_alloc();
+    struct omnisu_crypto_ws *ws = omnisu_crypto_ws_alloc();
     CHECK(ws != NULL);
 
     /* 1. Reject weak 2041-bit RSA modulus (256 B with MSB=0) */
@@ -3398,7 +3398,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         mod[0] = 0x01U;
         mod[255] |= 0x01U;
         memset(sig, 0x00, sizeof(sig));
-        CHECK(unisu_rsa_pub_modexp(mod, sizeof(mod), 65537U, sig, sizeof(sig), ws->rsa_em, ws) == -EBADMSG);
+        CHECK(omnisu_rsa_pub_modexp(mod, sizeof(mod), 65537U, sig, sizeof(sig), ws->rsa_em, ws) == -EBADMSG);
     }
 
     /* 2. Reject bare ecPublicKey with stuffed non-NULL/non-curve DER param */
@@ -3408,41 +3408,41 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
             0x06U, 0x07U, 0x2AU, 0x86U, 0x48U, 0xCEU, 0x3DU, 0x02U, 0x01U,
             0x04U, 0x09U, 'E','V','I','L','S','T','U','F','F'
         };
-        struct unisu_der_tlv seq;
-        struct unisu_sigalg_spec spec;
-        CHECK(unisu_der_read_tlv(bad_alg, 0U, sizeof(bad_alg), &seq) == 0);
-        CHECK(unisu_der_parse_sig_alg(bad_alg, &seq, true, &spec) == -EBADMSG);
+        struct omnisu_der_tlv seq;
+        struct omnisu_sigalg_spec spec;
+        CHECK(omnisu_der_read_tlv(bad_alg, 0U, sizeof(bad_alg), &seq) == 0);
+        CHECK(omnisu_der_parse_sig_alg(bad_alg, &seq, true, &spec) == -EBADMSG);
     }
 
     /* 3. Reject mutually cyclic certificate chain (Leaf -> CA1 <-> CA2) */
     {
         uint8_t k1[48], k2[48], kl[48];
         uint8_t c1[1280], c2[1280], cl[1280], buf[4096];
-        struct unisu_cms_cert_ref refs[3];
-        struct unisu_der_tlv t0, t1, t2;
+        struct omnisu_cms_cert_ref refs[3];
+        struct omnisu_der_tlv t0, t1, t2;
         uint32_t depth = 0U;
         uint8_t top[32];
         size_t l1, l2, ll, pos = 0U;
 
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xC1U, 1U, k1);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xC2U, 2U, k2);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xC3U, 3U, kl);
-        l1 = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xC1U, 1U, k1);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xC2U, 2U, k2);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xC3U, 3U, kl);
+        l1 = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                          1U, "Cycle-CA2", "Cycle-CA1", true, false, 0U,
                                          true, 0x06U, 1U, NULL, k1, k2, c1, sizeof(c1));
-        l2 = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        l2 = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                          2U, "Cycle-CA1", "Cycle-CA2", true, false, 0U,
                                          true, 0x06U, 1U, NULL, k2, k1, c2, sizeof(c2));
-        ll = test_build_x509_cert_signed(UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+        ll = test_build_x509_cert_signed(OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                          3U, "Cycle-CA1", "Cycle-Leaf", false, false, 0U,
                                          true, 0x80U, 7U, NULL, kl, k1, cl, sizeof(cl));
         memcpy(buf + pos, cl, ll); pos += ll;
         memcpy(buf + pos, c1, l1); pos += l1;
         memcpy(buf + pos, c2, l2); pos += l2;
-        CHECK(unisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && unisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
-        CHECK(unisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && unisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
-        CHECK(unisu_der_read_tlv(buf, t1.next_off, pos, &t2) == 0 && unisu_x509_parse_cert_strict(buf, &t2, &refs[2]) == 0);
-        CHECK(unisu_cms_verify_cert_chain(buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(buf, 0U, pos, &t0) == 0 && omnisu_x509_parse_cert_strict(buf, &t0, &refs[0]) == 0);
+        CHECK(omnisu_der_read_tlv(buf, t0.next_off, pos, &t1) == 0 && omnisu_x509_parse_cert_strict(buf, &t1, &refs[1]) == 0);
+        CHECK(omnisu_der_read_tlv(buf, t1.next_off, pos, &t2) == 0 && omnisu_x509_parse_cert_strict(buf, &t2, &refs[2]) == 0);
+        CHECK(omnisu_cms_verify_cert_chain(buf, refs, 3U, 0U, NULL, NULL, ws, &depth, top) == -EBADMSG);
     }
 
     /* 4. Reject invalid DN tags (0x0D RELATIVE-OID) and invalid UTF-8 in X.509 Name */
@@ -3457,51 +3457,51 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
             0x06U, 0x03U, 0x55U, 0x04U, 0x03U,
             0x0CU, 0x03U, 0xC0U, 0xAFU, 'x'
         };
-        struct unisu_der_tlv t;
-        CHECK(unisu_der_read_tlv(bad_dn_tag, 0U, sizeof(bad_dn_tag), &t) == 0);
-        CHECK(unisu_der_validate_name(bad_dn_tag, &t) == -EBADMSG);
-        CHECK(unisu_der_read_tlv(bad_dn_utf8, 0U, sizeof(bad_dn_utf8), &t) == 0);
-        CHECK(unisu_der_validate_name(bad_dn_utf8, &t) == -EBADMSG);
+        struct omnisu_der_tlv t;
+        CHECK(omnisu_der_read_tlv(bad_dn_tag, 0U, sizeof(bad_dn_tag), &t) == 0);
+        CHECK(omnisu_der_validate_name(bad_dn_tag, &t) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(bad_dn_utf8, 0U, sizeof(bad_dn_utf8), &t) == 0);
+        CHECK(omnisu_der_validate_name(bad_dn_utf8, &t) == -EBADMSG);
     }
 
     /* 5. Reject id-RSASSA-PSS restricted key used for PKCS#1 v1.5 or mismatched PSS hash */
     {
-        struct unisu_cms_cert_ref fake_pss_cert;
-        struct unisu_sigalg_spec pkcs1_alg, pss_sha384_alg;
+        struct omnisu_cms_cert_ref fake_pss_cert;
+        struct omnisu_sigalg_spec pkcs1_alg, pss_sha384_alg;
         uint8_t dummy_buf[300], dig[48], sig[256];
         memset(&fake_pss_cert, 0, sizeof(fake_pss_cert));
         memset(dummy_buf, 0x81, sizeof(dummy_buf));
         memset(dig, 0x33, sizeof(dig));
         memset(sig, 0x01, sizeof(sig));
-        fake_pss_cert.pubkey_kind = UNISU_PUBKEY_RSA_PSS;
+        fake_pss_cert.pubkey_kind = OMNISU_PUBKEY_RSA_PSS;
         fake_pss_cert.pubkey_off = 0U;
         fake_pss_cert.pubkey_len = 256U;
         fake_pss_cert.rsa_pub_exp = 65537U;
         fake_pss_cert.has_spki_pss_params = true;
-        fake_pss_cert.spki_pss_params.kind = UNISU_SIGALG_RSA_PSS;
-        fake_pss_cert.spki_pss_params.hash_alg = UNISU_HASH_SHA256;
-        fake_pss_cert.spki_pss_params.mgf_hash = UNISU_HASH_SHA256;
+        fake_pss_cert.spki_pss_params.kind = OMNISU_SIGALG_RSA_PSS;
+        fake_pss_cert.spki_pss_params.hash_alg = OMNISU_HASH_SHA256;
+        fake_pss_cert.spki_pss_params.mgf_hash = OMNISU_HASH_SHA256;
         fake_pss_cert.spki_pss_params.salt_len = 32U;
 
         memset(&pkcs1_alg, 0, sizeof(pkcs1_alg));
-        pkcs1_alg.kind = UNISU_SIGALG_RSA_PKCS1;
-        pkcs1_alg.hash_alg = UNISU_HASH_SHA256;
-        CHECK(unisu_verify_digest_with_cert(dummy_buf, &fake_pss_cert, &pkcs1_alg,
-                                            UNISU_HASH_SHA256, dig, 32U, sig, 256U, ws) == -EBADMSG);
+        pkcs1_alg.kind = OMNISU_SIGALG_RSA_PKCS1;
+        pkcs1_alg.hash_alg = OMNISU_HASH_SHA256;
+        CHECK(omnisu_verify_digest_with_cert(dummy_buf, &fake_pss_cert, &pkcs1_alg,
+                                            OMNISU_HASH_SHA256, dig, 32U, sig, 256U, ws) == -EBADMSG);
 
         memset(&pss_sha384_alg, 0, sizeof(pss_sha384_alg));
-        pss_sha384_alg.kind = UNISU_SIGALG_RSA_PSS;
-        pss_sha384_alg.hash_alg = UNISU_HASH_SHA384;
-        pss_sha384_alg.mgf_hash = UNISU_HASH_SHA384;
+        pss_sha384_alg.kind = OMNISU_SIGALG_RSA_PSS;
+        pss_sha384_alg.hash_alg = OMNISU_HASH_SHA384;
+        pss_sha384_alg.mgf_hash = OMNISU_HASH_SHA384;
         pss_sha384_alg.salt_len = 48U;
-        CHECK(unisu_verify_digest_with_cert(dummy_buf, &fake_pss_cert, &pss_sha384_alg,
-                                            UNISU_HASH_SHA384, dig, 48U, sig, 256U, ws) == -EBADMSG);
+        CHECK(omnisu_verify_digest_with_cert(dummy_buf, &fake_pss_cert, &pss_sha384_alg,
+                                            OMNISU_HASH_SHA384, dig, 48U, sig, 256U, ws) == -EBADMSG);
     }
 
     /* 5b. Reject unsorted non-canonical DER SET OF signedAttrs (X.690 s11.6) */
     {
         uint8_t cms_ok[4096], cms_unsorted[4096];
-        struct unisu_cms_verify_result r;
+        struct omnisu_cms_verify_result r;
         size_t clen = test_build_cms_signed_data(0xC7U, true, false, false, false,
                                                  cms_ok, sizeof(cms_ok), NULL);
         CHECK(clen > 200U);
@@ -3516,14 +3516,14 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         }
         CHECK(sa_off > 0U);
         {
-            struct unisu_der_tlv sa, a1, a2;
-            CHECK(unisu_der_read_tlv(cms_ok, sa_off, clen, &sa) == 0 && sa.tag == 0xA0U);
-            CHECK(unisu_der_read_tlv(cms_ok, sa.val_off, sa.next_off, &a1) == 0);
-            CHECK(unisu_der_read_tlv(cms_ok, a1.next_off, sa.next_off, &a2) == 0 && a2.next_off == sa.next_off);
+            struct omnisu_der_tlv sa, a1, a2;
+            CHECK(omnisu_der_read_tlv(cms_ok, sa_off, clen, &sa) == 0 && sa.tag == 0xA0U);
+            CHECK(omnisu_der_read_tlv(cms_ok, sa.val_off, sa.next_off, &a1) == 0);
+            CHECK(omnisu_der_read_tlv(cms_ok, a1.next_off, sa.next_off, &a2) == 0 && a2.next_off == sa.next_off);
             memcpy(cms_unsorted, cms_ok, clen);
             memcpy(cms_unsorted + sa.val_off, cms_ok + a2.tlv_off, a2.tlv_len);
             memcpy(cms_unsorted + sa.val_off + a2.tlv_len, cms_ok + a1.tlv_off, a1.tlv_len);
-            CHECK(unisu_cms_parse_signed_data(cms_unsorted, clen, &r) == -EBADMSG);
+            CHECK(omnisu_cms_parse_signed_data(cms_unsorted, clen, &r) == -EBADMSG);
         }
     }
 
@@ -3559,7 +3559,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         size_t hap_len, ca_len = 0U;
 
         CHECK(base_d != NULL);
-        snprintf(work_d, sizeof(work_d), "%s/.unisu_s3_audit_%d", base_d, (int)getpid());
+        snprintf(work_d, sizeof(work_d), "%s/.omnisu_s3_audit_%d", base_d, (int)getpid());
         snprintf(mods_d, sizeof(mods_d), "%s/mods", work_d);
         snprintf(mod_dir, sizeof(mod_dir), "%s/race_mod", mods_d);
         snprintf(scope_dir, sizeof(scope_dir), "%s/spawnisk", mod_dir);
@@ -3569,7 +3569,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         (void)mkdir(work_d, 0700);
         (void)mkdir(mods_d, 0700);
 
-        /* 7a: 8-thread concurrent unisu_mgr_set_module_scope must have 0 errors */
+        /* 7a: 8-thread concurrent omnisu_mgr_set_module_scope must have 0 errors */
         rctx.mods_dir = mods_d;
         atomic_init(&rctx.errs, 0);
         for (int i = 0; i < 8; i++)
@@ -3581,21 +3581,21 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         /* 7b: Oversized (2129 B) and embedded-NUL scope.conf rejected fail-closed */
         {
             char big_scope[2300];
-            size_t pos = (size_t)snprintf(big_scope, sizeof(big_scope), "bundle:com.uniohos.bank\n");
+            size_t pos = (size_t)snprintf(big_scope, sizeof(big_scope), "bundle:org.omnisu.bank\n");
             while (pos < 2080U) {
                 big_scope[pos++] = '#';
                 for (int k = 0; k < 60 && pos < 2079U; k++) big_scope[pos++] = 'A';
                 big_scope[pos++] = '\n';
             }
-            pos += (size_t)snprintf(big_scope + pos, sizeof(big_scope) - pos, "deny_bundle:com.uniohos.bank\n");
+            pos += (size_t)snprintf(big_scope + pos, sizeof(big_scope) - pos, "deny_bundle:org.omnisu.bank\n");
             int fd = open(scope_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             CHECK(fd >= 0 && write(fd, big_scope, pos) == (ssize_t)pos);
             close(fd);
-            (void)setenv("UNISU_MODULES_DIR", mods_d, 1);
-            (void)setenv("SPAWNISK_TARGET_BUNDLE", "com.uniohos.bank", 1);
+            (void)setenv("OMNISU_MODULES_DIR", mods_d, 1);
+            (void)setenv("SPAWNISK_TARGET_BUNDLE", "org.omnisu.bank", 1);
             CHECK(spawnisk_on_stage31_pre(NULL, NULL) == 0 && spawnisk_get_active_mod_count() == 0U);
 
-            const char nul_scope[] = "bundle:com.uniohos.bank\n\0deny_bundle:com.uniohos.bank\n";
+            const char nul_scope[] = "bundle:org.omnisu.bank\n\0deny_bundle:org.omnisu.bank\n";
             fd = open(scope_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             CHECK(fd >= 0 && write(fd, nul_scope, sizeof(nul_scope) - 1U) == (ssize_t)(sizeof(nul_scope) - 1U));
             close(fd);
@@ -3603,7 +3603,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         }
 
         /* 7c: SPAWNISK_TARGET_HAP + mismatched SPAWNISK_TARGET_CERT_SHA256 must fail closed -EACCES */
-        hap_len = test_build_signed_hap_container(3U, UNISU_EC_P256, UNISU_HASH_SHA256,
+        hap_len = test_build_signed_hap_container(3U, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                                   0xB5U, false, hap_buf, sizeof(hap_buf),
                                                   leaf_sha, ca_buf, &ca_len);
         CHECK(hap_len > 400U && ca_len > 100U);
@@ -3622,11 +3622,11 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EACCES);
         {
             char good_hex[65];
-            unisu_hap_format_hex_sha256(leaf_sha, good_hex);
+            omnisu_hap_format_hex_sha256(leaf_sha, good_hex);
             (void)setenv("SPAWNISK_TARGET_CERT_SHA256", good_hex, 1);
             CHECK(spawnisk_on_stage31_pre(NULL, NULL) == 0);
         }
-        (void)unsetenv("UNISU_MODULES_DIR");
+        (void)unsetenv("OMNISU_MODULES_DIR");
         (void)unsetenv("SPAWNISK_TARGET_BUNDLE");
         (void)unsetenv("SPAWNISK_TARGET_HAP");
         (void)unsetenv("SPAWNISK_ROOT_CA_DER");
@@ -3634,7 +3634,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         spawnisk_unload_all();
 
         /* 7d: Full Mock N-API JS Glue Verification (all 9 exported JS wrappers + strict fail-closed arg checking) */
-        CHECK(g_host_napi_mod != NULL && strcmp(g_host_napi_mod->nm_modname, "unisu_mgr_napi") == 0);
+        CHECK(g_host_napi_mod != NULL && strcmp(g_host_napi_mod->nm_modname, "omnisu_mgr_napi") == 0);
         g_host_napi_fn_cnt = 0U;
         g_host_napi_ver[0] = '\0';
         (void)g_host_napi_mod->nm_register_func(NULL, NULL);
@@ -3677,7 +3677,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
 
             /* Malformed caps_hex on upsertProfileCert -> immediate -EINVAL (NEVER escalates to FULL_SET) */
             struct napi_value__ bad_caps[6] = {
-                { .kind = 1, .u32 = 20010555U }, { .kind = 3, .s = "com.uniohos.app" },
+                { .kind = 1, .u32 = 20010555U }, { .kind = 3, .s = "org.omnisu.app" },
                 { .kind = 2, .b = true }, { .kind = 2, .b = true },
                 { .kind = 3, .s = "garbage_not_hex" }, { .kind = 3, .s = "" }
             };
@@ -3730,7 +3730,7 @@ static void test_s3_adversarial_audit_regressions_and_napi_js_glue(void)
         (void)rmdir(work_d);
     }
 
-    unisu_crypto_ws_free(ws);
+    omnisu_crypto_ws_free(ws);
     CHECK(count_open_fds() == fd_before);
     g_tests_passed++;
 }
@@ -4145,8 +4145,8 @@ static void test_s4a_panda_abc_validator_splicer_and_merge_abc_redteam(void)
     size_t base_len = 0U, patch_len = 0U, merged_len = 0U;
     const uint8_t ver24[4] = { 24U, 0U, 0U, 0U };
     const uint8_t ver12[4] = { 12U, 0U, 2U, 0U };
-    const uint8_t pay_base[] = "Lcom/uniohos/BaseA;\0Lcom/uniohos/BaseB;\0Lcom/uniohos/BaseC;\0";
-    const uint8_t pay_patch[] = "Lcom/uniohos/PatchX;\0Lcom/uniohos/PatchY;\0";
+    const uint8_t pay_base[] = "Lcom/omnisu/BaseA;\0Lcom/omnisu/BaseB;\0Lcom/omnisu/BaseC;\0";
+    const uint8_t pay_patch[] = "Lcom/omnisu/PatchX;\0Lcom/omnisu/PatchY;\0";
     arkposed_abc_header_t hdr;
 
     arkposed_runtime_reset();
@@ -4442,14 +4442,14 @@ static void test_s4a_panda_abc_validator_splicer_and_merge_abc_redteam(void)
 static int parse_time_str_helper(uint8_t tag, const char *s, __s64 *out_ep)
 {
     uint8_t der[32];
-    struct unisu_der_tlv t;
+    struct omnisu_der_tlv t;
     size_t n = strlen(s);
     der[0] = tag;
     der[1] = (uint8_t)n;
     memcpy(der + 2U, s, n);
-    if (unisu_der_read_tlv(der, 0U, 2U + n, &t) != 0)
+    if (omnisu_der_read_tlv(der, 0U, 2U + n, &t) != 0)
         return -EBADMSG;
-    return unisu_der_parse_time_epoch(der, &t, out_ep);
+    return omnisu_der_parse_time_epoch(der, &t, out_ep);
 }
 
 static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
@@ -4487,82 +4487,82 @@ static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
     /* 2. Inverted validity window (notBefore > notAfter) rejected strictly during X.509 parsing */
     {
         uint8_t k_ca[48], k_leaf[48], bad_cert[1280];
-        struct unisu_der_tlv tlv;
-        struct unisu_cms_cert_ref ref;
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xA1U, 1U, k_ca);
-        (void)test_derive_ec_priv(UNISU_EC_P256, 0xA2U, 2U, k_leaf);
+        struct omnisu_der_tlv tlv;
+        struct omnisu_cms_cert_ref ref;
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xA1U, 1U, k_ca);
+        (void)test_derive_ec_priv(OMNISU_EC_P256, 0xA2U, 2U, k_leaf);
         size_t clen = test_build_x509_cert_signed_validity(
-            UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256,
+            OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256,
             1U, "Invert-CA", "Invert-Leaf",
             0x17U, "360101000000Z", 0x17U, "260101000000Z",
             false, false, 0U, true, 0x80U, 7U, NULL, k_leaf, k_ca, bad_cert, sizeof(bad_cert));
         CHECK(clen > 100U);
-        CHECK(unisu_der_read_tlv(bad_cert, 0U, clen, &tlv) == 0);
-        CHECK(unisu_x509_parse_cert_strict(bad_cert, &tlv, &ref) == -EBADMSG);
+        CHECK(omnisu_der_read_tlv(bad_cert, 0U, clen, &tlv) == 0);
+        CHECK(omnisu_x509_parse_cert_strict(bad_cert, &tlv, &ref) == -EBADMSG);
     }
 
     /* 3. GeneralizedTime 2055 expiry & wall-clock boundary checks + mandatory trust-anchor enforcement */
     {
         uint8_t hap_buf[8192], ca_buf[1280], wrong_ca[1280], leaf_sha[32];
         size_t hap_len, ca_len = 0U, wrong_ca_len = 0U;
-        struct unisu_cms_verify_opts opts;
-        struct unisu_cms_verify_result res;
+        struct omnisu_cms_verify_opts opts;
+        struct omnisu_cms_verify_result res;
 
-        hap_len = test_build_signed_hap_container(3U, UNISU_EC_P256, UNISU_HASH_SHA256,
+        hap_len = test_build_signed_hap_container(3U, OMNISU_EC_P256, OMNISU_HASH_SHA256,
                                                   0xD4U, false, hap_buf, sizeof(hap_buf),
                                                   leaf_sha, ca_buf, &ca_len);
         CHECK(hap_len > 400U && ca_len > 100U);
         {
             uint8_t wk[48];
-            (void)test_derive_ec_priv(UNISU_EC_P256, 0xEEU, 9U, wk);
+            (void)test_derive_ec_priv(OMNISU_EC_P256, 0xEEU, 9U, wk);
             wrong_ca_len = test_build_x509_cert_signed(
-                UNISU_EC_P256, UNISU_EC_P256, UNISU_HASH_SHA256, 9U,
+                OMNISU_EC_P256, OMNISU_EC_P256, OMNISU_HASH_SHA256, 9U,
                 "Wrong-Root", "Wrong-Root", true, true, 1U, true, 0x06U, 1U,
                 NULL, wk, wk, wrong_ca, sizeof(wrong_ca));
             CHECK(wrong_ca_len > 100U);
         }
 
-        /* 3a. UNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR without trust_anchor_der MUST fail -EACCES */
+        /* 3a. OMNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR without trust_anchor_der MUST fail -EACCES */
         memset(&opts, 0, sizeof(opts));
-        opts.flags = UNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EACCES);
+        opts.flags = OMNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EACCES);
 
         /* 3b. Wrong trust anchor MUST fail -EACCES */
         opts.trust_anchor_der = wrong_ca;
         opts.trust_anchor_len = wrong_ca_len;
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EACCES);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EACCES);
 
         /* 3c. Correct trust anchor + exact notBefore/notAfter boundary checks */
         /* Default test certs are 2026-01-01 00:00:00Z (1767225600) .. 2036-01-01 00:00:00Z (2082758400) */
         opts.trust_anchor_der = ca_buf;
         opts.trust_anchor_len = ca_len;
         opts.now_epoch = 0;
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == 0);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == 0);
         CHECK(res.anchor_verified && !res.validity_checked &&
               res.leaf_not_before == 1767225600LL && res.leaf_not_after == 2082758400LL);
 
         opts.now_epoch = 1767225599LL; /* 1s before notBefore -> -EKEYEXPIRED */
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EKEYEXPIRED);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EKEYEXPIRED);
 
         opts.now_epoch = 1767225600LL; /* Exact notBefore -> OK */
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == 0 && res.validity_checked);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == 0 && res.validity_checked);
 
         opts.now_epoch = 2082758400LL; /* Exact notAfter -> OK */
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == 0 && res.validity_checked);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == 0 && res.validity_checked);
 
         opts.now_epoch = 2082758401LL; /* 1s after notAfter -> -EKEYEXPIRED */
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EKEYEXPIRED);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EKEYEXPIRED);
 
         /* 3d. Negative now_epoch and unknown opts.flags rejected -EINVAL */
         opts.now_epoch = -5LL;
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EINVAL);
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EINVAL);
         opts.now_epoch = 0;
         opts.flags = (1U << 31);
-        CHECK(unisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EINVAL);
-        CHECK(unisu_cms_parse_signed_data_opts(ca_buf, ca_len, &opts, &res) == -EINVAL);
-        opts.flags = UNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
+        CHECK(omnisu_hap_parse_and_verify_opts(hap_buf, hap_len, &opts, &res) == -EINVAL);
+        CHECK(omnisu_cms_parse_signed_data_opts(ca_buf, ca_len, &opts, &res) == -EINVAL);
+        opts.flags = OMNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
 
-        /* 3e. Spawnisk SPAWNISK_REQUIRE_ROOT_CA=1 & Manager unisu_mgr_verify_hap_opts_json */
+        /* 3e. Spawnisk SPAWNISK_REQUIRE_ROOT_CA=1 & Manager omnisu_mgr_verify_hap_opts_json */
         {
             char cwd_buf[256] = { 0 };
             const char *env_tmp = getenv("TMPDIR");
@@ -4571,7 +4571,7 @@ static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
             int fd;
 
             CHECK(base_d != NULL);
-            snprintf(work_d, sizeof(work_d), "%s/.unisu_s4c_%d", base_d, (int)getpid());
+            snprintf(work_d, sizeof(work_d), "%s/.omnisu_s4c_%d", base_d, (int)getpid());
             snprintf(hap_p, sizeof(hap_p), "%s/t.hap", work_d);
             snprintf(ca_p, sizeof(ca_p), "%s/ca.der", work_d);
             (void)mkdir(work_d, 0700);
@@ -4583,19 +4583,19 @@ static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
             close(fd);
 
             /* Manager strict anchor, negative epoch & validity */
-            CHECK(unisu_mgr_verify_hap_opts_json(hap_p, ca_p, true, -1LL, json_buf, sizeof(json_buf)) == -EINVAL);
-            CHECK(unisu_mgr_verify_hap_opts_json(hap_p, NULL, true, 1796515200LL, json_buf, sizeof(json_buf)) == -EACCES);
-            CHECK(unisu_mgr_verify_hap_opts_json(hap_p, ca_p, true, 2082758401LL, json_buf, sizeof(json_buf)) == -EKEYEXPIRED);
-            CHECK(unisu_mgr_verify_hap_opts_json(hap_p, ca_p, true, 1796515200LL, json_buf, sizeof(json_buf)) == 0);
+            CHECK(omnisu_mgr_verify_hap_opts_json(hap_p, ca_p, true, -1LL, json_buf, sizeof(json_buf)) == -EINVAL);
+            CHECK(omnisu_mgr_verify_hap_opts_json(hap_p, NULL, true, 1796515200LL, json_buf, sizeof(json_buf)) == -EACCES);
+            CHECK(omnisu_mgr_verify_hap_opts_json(hap_p, ca_p, true, 2082758401LL, json_buf, sizeof(json_buf)) == -EKEYEXPIRED);
+            CHECK(omnisu_mgr_verify_hap_opts_json(hap_p, ca_p, true, 1796515200LL, json_buf, sizeof(json_buf)) == 0);
             CHECK(strstr(json_buf, "\"anchor_verified\":true") != NULL &&
                   strstr(json_buf, "\"validity_checked\":true") != NULL);
 
             /* Spawnisk SPAWNISK_REQUIRE_ROOT_CA fail-closed parsing ("1", "true", "yes", "garbage") */
-            (void)setenv("SPAWNISK_TARGET_BUNDLE", "com.uniohos.strict.app", 1);
+            (void)setenv("SPAWNISK_TARGET_BUNDLE", "org.omnisu.strict.app", 1);
             (void)setenv("SPAWNISK_TARGET_HAP", hap_p, 1);
             (void)setenv("SPAWNISK_REQUIRE_ROOT_CA", "1", 1);
             (void)unsetenv("SPAWNISK_ROOT_CA_DER");
-            (void)setenv("UNISU_DEFAULT_ROOT_CA_DER", "/nonexistent/missing_ca.der", 1);
+            (void)setenv("OMNISU_DEFAULT_ROOT_CA_DER", "/nonexistent/missing_ca.der", 1);
             CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EACCES);
 
             (void)setenv("SPAWNISK_REQUIRE_ROOT_CA", "true", 1);
@@ -4604,7 +4604,7 @@ static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
             CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EACCES);
             (void)setenv("SPAWNISK_REQUIRE_ROOT_CA", "1", 1);
 
-            (void)setenv("UNISU_DEFAULT_ROOT_CA_DER", ca_p, 1);
+            (void)setenv("OMNISU_DEFAULT_ROOT_CA_DER", ca_p, 1);
             (void)setenv("SPAWNISK_VERIFY_NOW_EPOCH", "2082758401", 1);
             CHECK(spawnisk_on_stage31_pre(NULL, NULL) == -EACCES);
 
@@ -4614,7 +4614,7 @@ static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
             (void)unsetenv("SPAWNISK_TARGET_BUNDLE");
             (void)unsetenv("SPAWNISK_TARGET_HAP");
             (void)unsetenv("SPAWNISK_REQUIRE_ROOT_CA");
-            (void)unsetenv("UNISU_DEFAULT_ROOT_CA_DER");
+            (void)unsetenv("OMNISU_DEFAULT_ROOT_CA_DER");
             (void)unsetenv("SPAWNISK_VERIFY_NOW_EPOCH");
             spawnisk_unload_all();
 
@@ -4657,19 +4657,19 @@ static void test_s4c_x509_validity_boundaries_and_mandatory_root_ca(void)
                       strstr(g_host_napi_last_str, "\"anchor_verified\":true") != NULL &&
                       strstr(g_host_napi_last_str, "\"validity_checked\":true") != NULL);
 
-                /* Env UNISU_REQUIRE_ROOT_CA=1 cannot be weakened by JS passing requireRootCa=false */
-                (void)setenv("UNISU_REQUIRE_ROOT_CA", "1", 1);
+                /* Env OMNISU_REQUIRE_ROOT_CA=1 cannot be weakened by JS passing requireRootCa=false */
+                (void)setenv("OMNISU_REQUIRE_ROOT_CA", "1", 1);
                 a3[2].b = false;
                 ci.argc = 3U; ci.argv = a3;
                 CHECK(f_js_vhap(&env_s, &ci) != NULL);
                 CHECK(strcmp(g_host_napi_last_str, "{\"ok\":false}") == 0);
-                (void)unsetenv("UNISU_REQUIRE_ROOT_CA");
+                (void)unsetenv("OMNISU_REQUIRE_ROOT_CA");
             }
 
             (void)unsetenv("SPAWNISK_TARGET_BUNDLE");
             (void)unsetenv("SPAWNISK_TARGET_HAP");
             (void)unsetenv("SPAWNISK_REQUIRE_ROOT_CA");
-            (void)unsetenv("UNISU_DEFAULT_ROOT_CA_DER");
+            (void)unsetenv("OMNISU_DEFAULT_ROOT_CA_DER");
             (void)unsetenv("SPAWNISK_VERIFY_NOW_EPOCH");
             spawnisk_unload_all();
 
@@ -4741,7 +4741,7 @@ static void test_s4c_spawnisk_plt_cross_arch_restore_and_zero_fd(void)
         };
         struct s4_aps2_cap cap;
         memset(&cap, 0, sizeof(cap));
-        CHECK(unisu_aps2_decode_rela(valid_aps2, sizeof(valid_aps2), s4_aps2_collect, &cap) == 3);
+        CHECK(omnisu_aps2_decode_rela(valid_aps2, sizeof(valid_aps2), s4_aps2_collect, &cap) == 3);
         CHECK(cap.n == 3U);
         CHECK(cap.recs[0].off == 0x1008ULL && cap.recs[0].info == 0x0401ULL && cap.recs[0].addend == 16LL);
         CHECK(cap.recs[1].off == 0x1010ULL && cap.recs[1].info == 0x0401ULL && cap.recs[1].addend == 0LL);
@@ -4756,12 +4756,12 @@ static void test_s4c_spawnisk_plt_cross_arch_restore_and_zero_fd(void)
         uint8_t trailing[sizeof(valid_aps2) + 1U];
         memcpy(trailing, valid_aps2, sizeof(valid_aps2));
         trailing[sizeof(valid_aps2)] = 0x00;
-        CHECK(unisu_aps2_decode_rela(bad_magic, sizeof(bad_magic), s4_aps2_collect, &cap) == -EBADMSG);
-        CHECK(unisu_aps2_decode_rela(valid_aps2, sizeof(valid_aps2) - 1U, s4_aps2_collect, &cap) == -EBADMSG);
-        CHECK(unisu_aps2_decode_rela(bad_flags, sizeof(bad_flags), s4_aps2_collect, &cap) == -EBADMSG);
-        CHECK(unisu_aps2_decode_rela(bad_gsize, sizeof(bad_gsize), s4_aps2_collect, &cap) == -EBADMSG);
-        CHECK(unisu_aps2_decode_rela(bad_sleb, sizeof(bad_sleb), s4_aps2_collect, &cap) == -EBADMSG);
-        CHECK(unisu_aps2_decode_rela(trailing, sizeof(trailing), s4_aps2_collect, &cap) == -EBADMSG);
+        CHECK(omnisu_aps2_decode_rela(bad_magic, sizeof(bad_magic), s4_aps2_collect, &cap) == -EBADMSG);
+        CHECK(omnisu_aps2_decode_rela(valid_aps2, sizeof(valid_aps2) - 1U, s4_aps2_collect, &cap) == -EBADMSG);
+        CHECK(omnisu_aps2_decode_rela(bad_flags, sizeof(bad_flags), s4_aps2_collect, &cap) == -EBADMSG);
+        CHECK(omnisu_aps2_decode_rela(bad_gsize, sizeof(bad_gsize), s4_aps2_collect, &cap) == -EBADMSG);
+        CHECK(omnisu_aps2_decode_rela(bad_sleb, sizeof(bad_sleb), s4_aps2_collect, &cap) == -EBADMSG);
+        CHECK(omnisu_aps2_decode_rela(trailing, sizeof(trailing), s4_aps2_collect, &cap) == -EBADMSG);
     }
 
     spawnisk_plt_reset();
@@ -5065,7 +5065,7 @@ static void test_wave2a_plugin_cleanup_retention_and_inflight_drain(void)
                                                           4096U, &tramp_mem) == 0);
         CHECK(tramp_mem != NULL);
         tramp_u32 = (volatile uint32_t *)tramp_mem;
-        *tramp_u32 = 0x554E5355U;
+        *tramp_u32 = 0x4F4D5355U;
 
         dlc_before = spawnisk_loader_test_get_dlclose_count();
         spawnisk_bridge_test_set_restore_hook(w2a_fail_bridge_restore_ebusy);
@@ -5076,7 +5076,7 @@ static void test_wave2a_plugin_cleanup_retention_and_inflight_drain(void)
         CHECK(spawnisk_get_retained_mod_count() == 1U);
         CHECK(spawnisk_loader_test_get_dlclose_count() == dlc_before);
         /* Trampoline page & DSO code remain mapped and readable without UAF */
-        CHECK(*tramp_u32 == 0x554E5355U);
+        CHECK(*tramp_u32 == 0x4F4D5355U);
         CHECK((intptr_t)f_fnref(NULL, NULL, (void *)(intptr_t)5, NULL, 0) == 105);
 
         /* Clear fault injection: retry unmaps trampoline & dlcloses DSO cleanly */
@@ -5602,7 +5602,7 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
     };
 
     CHECK(base_d != NULL);
-    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/unisu_wo2_umask_%d", base_d, (int)getpid()) < (int)sizeof(dir_p));
+    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/omnisu_wo2_umask_%d", base_d, (int)getpid()) < (int)sizeof(dir_p));
     CHECK(mkdir(dir_p, 0700) == 0 || errno == EEXIST);
     CHECK(snprintf(p_file, sizeof(p_file), "%s/item.dat", dir_p) < (int)sizeof(p_file));
     CHECK(snprintf(p_hdc, sizeof(p_hdc), "%s/hdc.conf", dir_p) < (int)sizeof(p_hdc));
@@ -5612,19 +5612,19 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
     CHECK(snprintf(p_vic, sizeof(p_vic), "%s/victim.txt", dir_p) < (int)sizeof(p_vic));
 
     /* 1. Invalid inputs and path overflow */
-    CHECK(unisu_cfg_write_atomic(NULL, "x", 1U, 0600) == -EINVAL);
-    CHECK(unisu_cfg_write_atomic("", "x", 1U, 0600) == -EINVAL);
-    CHECK(unisu_cfg_write_atomic(p_file, NULL, 1U, 0600) == -EINVAL);
+    CHECK(omnisu_cfg_write_atomic(NULL, "x", 1U, 0600) == -EINVAL);
+    CHECK(omnisu_cfg_write_atomic("", "x", 1U, 0600) == -EINVAL);
+    CHECK(omnisu_cfg_write_atomic(p_file, NULL, 1U, 0600) == -EINVAL);
     memset(long_p, 'a', sizeof(long_p) - 1U);
     long_p[0] = '/';
     long_p[sizeof(long_p) - 1U] = '\0';
-    CHECK(unisu_cfg_write_atomic(long_p, "x", 1U, 0600) == -ENAMETOOLONG);
+    CHECK(omnisu_cfg_write_atomic(long_p, "x", 1U, 0600) == -ENAMETOOLONG);
 
     /* 2. Exact mode matrix across permissive, default, group-restricted, strict, and special-bit modes */
     for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
         (void)unlink(p_file);
         (void)umask(cases[i].mask);
-        CHECK(unisu_cfg_write_atomic(p_file, "ok", 2U, cases[i].req) == 0);
+        CHECK(omnisu_cfg_write_atomic(p_file, "ok", 2U, cases[i].req) == 0);
         CHECK(lstat(p_file, &st) == 0 && S_ISREG(st.st_mode));
         CHECK((st.st_mode & 07777) == cases[i].expect);
         CHECK(((st.st_mode & 0777) & ~(cases[i].req & 0777)) == 0);
@@ -5633,18 +5633,18 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
 
     /* 3. Hostile umask(0000) keeps .hmac.key / hdc.conf strictly 0600 (zero group/other bits) */
     (void)umask(0000);
-    CHECK(unisu_hdc_conf_save(p_hdc, p_key, true) == 0);
+    CHECK(omnisu_hdc_conf_save(p_hdc, p_key, true) == 0);
     CHECK(lstat(p_key, &st) == 0 && (st.st_mode & 0777) == 0600);
     CHECK(lstat(p_hdc, &st) == 0 && (st.st_mode & 0777) == 0600);
-    CHECK(unisu_hdc_conf_load(p_hdc, p_key, &perm) == 0 && perm == true);
+    CHECK(omnisu_hdc_conf_load(p_hdc, p_key, &perm) == 0 && perm == true);
 
     /* 4. Restrictive umask(0277) produces 0400 and still allows atomic replacement via rename */
     (void)umask(0277);
-    CHECK(unisu_hdc_conf_save(p_hdc, p_key, false) == 0);
+    CHECK(omnisu_hdc_conf_save(p_hdc, p_key, false) == 0);
     CHECK(lstat(p_hdc, &st) == 0 && (st.st_mode & 0777) == 0400);
-    CHECK(unisu_hdc_conf_load(p_hdc, p_key, &perm) == 0 && perm == false);
-    CHECK(unisu_hdc_conf_save(p_hdc, p_key, true) == 0);
-    CHECK(unisu_hdc_conf_load(p_hdc, p_key, &perm) == 0 && perm == true);
+    CHECK(omnisu_hdc_conf_load(p_hdc, p_key, &perm) == 0 && perm == false);
+    CHECK(omnisu_hdc_conf_save(p_hdc, p_key, true) == 0);
+    CHECK(omnisu_hdc_conf_load(p_hdc, p_key, &perm) == 0 && perm == true);
 
     /* 5. Pathological umask(0400) / umask(0777) stripping S_IRUSR fails closed with -EPERM and leaves no tmp file */
     {
@@ -5654,13 +5654,13 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
 
         (void)unlink(p_file);
         (void)umask(0400);
-        CHECK(unisu_cfg_write_atomic(p_file, "secret", 6U, 0600) == -EPERM);
+        CHECK(omnisu_cfg_write_atomic(p_file, "secret", 6U, 0600) == -EPERM);
         CHECK(lstat(p_file, &st) != 0 && errno == ENOENT);
         (void)umask(0777);
-        CHECK(unisu_cfg_write_atomic(p_file, "secret", 6U, 0444) == -EPERM);
+        CHECK(omnisu_cfg_write_atomic(p_file, "secret", 6U, 0444) == -EPERM);
         CHECK(lstat(p_file, &st) != 0 && errno == ENOENT);
         /* Mode 0000 does not request S_IRUSR so creation remains permitted */
-        CHECK(unisu_cfg_write_atomic(p_file, "z", 1U, 0000) == 0);
+        CHECK(omnisu_cfg_write_atomic(p_file, "z", 1U, 0000) == 0);
         CHECK(lstat(p_file, &st) == 0 && (st.st_mode & 0777) == 0000);
         CHECK(unlink(p_file) == 0);
 
@@ -5675,29 +5675,29 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
     }
 
     /* 6. stage_libs manifest (0444) under strict umask(0077) stays read-only (0400) and round-trips */
-    if (!unisu_stage_path_is_forbidden_tmp(p_man)) {
-        struct unisu_stage_manifest_v1 m_in, m_out;
+    if (!omnisu_stage_path_is_forbidden_tmp(p_man)) {
+        struct omnisu_stage_manifest_v1 m_in, m_out;
         memset(&m_in, 0, sizeof(m_in));
-        m_in.magic = UNISU_STAGE_MANIFEST_MAGIC;
-        m_in.version = UNISU_STAGE_MANIFEST_VERSION;
-        m_in.flags = UNISU_STAGE_FLAG_HMAC_PRESENT;
-        m_in.image_size = UNISU_STAGE_MIN_IMAGE_BYTES;
+        m_in.magic = OMNISU_STAGE_MANIFEST_MAGIC;
+        m_in.version = OMNISU_STAGE_MANIFEST_VERSION;
+        m_in.flags = OMNISU_STAGE_FLAG_HMAC_PRESENT;
+        m_in.image_size = OMNISU_STAGE_MIN_IMAGE_BYTES;
         m_in.file_count = 1U;
         (void)umask(0077);
-        CHECK(unisu_stage_manifest_save(p_man, p_key, &m_in) == 0);
+        CHECK(omnisu_stage_manifest_save(p_man, p_key, &m_in) == 0);
         CHECK(lstat(p_man, &st) == 0 && (st.st_mode & 0777) == 0400);
         CHECK((st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0);
-        CHECK(unisu_stage_manifest_load(p_man, p_key, &m_out) == 0);
+        CHECK(omnisu_stage_manifest_load(p_man, p_key, &m_out) == 0);
         CHECK(m_out.image_size == m_in.image_size && m_out.file_count == 1U);
         CHECK(unlink(p_man) == 0);
     }
 
     /* 7. Symlink at target path is replaced atomically without modifying the symlink victim */
     (void)umask(0022);
-    CHECK(unisu_cfg_write_atomic(p_vic, "KEEP_ME", 7U, 0600) == 0);
+    CHECK(omnisu_cfg_write_atomic(p_vic, "KEEP_ME", 7U, 0600) == 0);
     (void)unlink(p_sym);
     CHECK(symlink(p_vic, p_sym) == 0);
-    CHECK(unisu_cfg_write_atomic(p_sym, "NEW_VAL", 7U, 0600) == 0);
+    CHECK(omnisu_cfg_write_atomic(p_sym, "NEW_VAL", 7U, 0600) == 0);
     CHECK(lstat(p_sym, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
     {
         char vbuf[16] = { 0 };
@@ -5715,7 +5715,7 @@ static void test_wo2_config_io_umask_and_no_chmod_boundaries(void)
         (void)unlink(p_dangling);
         (void)unlink(p_sym);
         CHECK(symlink(p_dangling, p_sym) == 0);
-        CHECK(unisu_cfg_write_atomic(p_sym, "SAFE", 4U, 0600) == 0);
+        CHECK(omnisu_cfg_write_atomic(p_sym, "SAFE", 4U, 0600) == 0);
         CHECK(lstat(p_sym, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
         CHECK(lstat(p_dangling, &st) != 0 && errno == ENOENT);
     }
@@ -6086,7 +6086,7 @@ static void test_wave2a3_shadow_lr_lifo_nest_overflow_and_mixed_dispatch(void)
 struct w3c_audit_cons_ctx {
     pthread_mutex_t consumer_mu;
     pthread_mutex_t ring_mu;
-    struct unisu_audit_ring ring;
+    struct omnisu_audit_ring ring;
     uint32_t delivered_counts[48];
     uint32_t fault_injected;
     uint32_t total_delivered;
@@ -6095,16 +6095,16 @@ struct w3c_audit_cons_ctx {
 };
 
 static int w3c_audit_pop_confirm(struct w3c_audit_cons_ctx *ctx,
-                                 struct unisu_audit_record *out,
+                                 struct omnisu_audit_record *out,
                                  bool fail_copy)
 {
-    struct unisu_audit_record rec;
+    struct omnisu_audit_record rec;
     __u64 seq = 0ULL;
     int rc;
 
     pthread_mutex_lock(&ctx->consumer_mu);
     pthread_mutex_lock(&ctx->ring_mu);
-    rc = unisu_audit_peek_locked(&ctx->ring, &rec, &seq);
+    rc = omnisu_audit_peek_locked(&ctx->ring, &rec, &seq);
     pthread_mutex_unlock(&ctx->ring_mu);
     if (rc != 0) {
         pthread_mutex_unlock(&ctx->consumer_mu);
@@ -6119,7 +6119,7 @@ static int w3c_audit_pop_confirm(struct w3c_audit_cons_ctx *ctx,
     *out = rec;
 
     pthread_mutex_lock(&ctx->ring_mu);
-    (void)unisu_audit_commit_pop_locked(&ctx->ring, seq);
+    (void)omnisu_audit_commit_pop_locked(&ctx->ring, seq);
     pthread_mutex_unlock(&ctx->ring_mu);
     pthread_mutex_unlock(&ctx->consumer_mu);
     return 0;
@@ -6128,7 +6128,7 @@ static int w3c_audit_pop_confirm(struct w3c_audit_cons_ctx *ctx,
 static void *w3c_audit_consumer_worker(void *arg)
 {
     struct w3c_audit_cons_ctx *ctx = (struct w3c_audit_cons_ctx *)arg;
-    struct unisu_audit_record rec;
+    struct omnisu_audit_record rec;
 
     for (unsigned step = 0U; step < 64U; step++) {
         bool inject_fault = ((step % 5U) == 0U);
@@ -6157,53 +6157,53 @@ static void *w3c_audit_consumer_worker(void *arg)
 static void test_wave3c_p1_01_02_03_audit_confirm_and_uapi_contracts(void)
 {
     int fd_before = count_open_fds();
-    struct unisu_audit_ring ring;
-    struct unisu_audit_record rec, out;
+    struct omnisu_audit_ring ring;
+    struct omnisu_audit_record rec, out;
     __u64 seq1 = 0ULL, seq2 = 0ULL;
 
     /* P1-01/03 static contract checks */
-    CHECK(UNISU_MAX_PROFILES == 1024U);
-    CHECK(unisu_ioctl_required_roles(UNISU_IOC_DETACH_SELF_MOUNTS) ==
-          (UNISU_ROLE_ROOT_CLI | UNISU_ROLE_SPAWN_DAEMON));
+    CHECK(OMNISU_MAX_PROFILES == 1024U);
+    CHECK(omnisu_ioctl_required_roles(OMNISU_IOC_DETACH_SELF_MOUNTS) ==
+          (OMNISU_ROLE_ROOT_CLI | OMNISU_ROLE_SPAWN_DAEMON));
 
     /* P1-02a: Peek -> simulated copy_to_user -EFAULT preserves entry with zero loss */
     memset(&ring, 0, sizeof(ring));
-    CHECK(unisu_audit_peek_locked(&ring, &out, &seq1) == -ENOENT);
-    CHECK(unisu_audit_commit_pop_locked(&ring, 0ULL) == -ENOENT);
-    CHECK(unisu_audit_peek_locked(NULL, &out, &seq1) == -EINVAL);
-    CHECK(unisu_audit_commit_pop_locked(NULL, 0ULL) == -EINVAL);
+    CHECK(omnisu_audit_peek_locked(&ring, &out, &seq1) == -ENOENT);
+    CHECK(omnisu_audit_commit_pop_locked(&ring, 0ULL) == -ENOENT);
+    CHECK(omnisu_audit_peek_locked(NULL, &out, &seq1) == -EINVAL);
+    CHECK(omnisu_audit_commit_pop_locked(NULL, 0ULL) == -EINVAL);
 
     for (__u32 i = 0U; i < 3U; i++) {
         memset(&rec, 0, sizeof(rec));
         rec.caller_pid = 2000U + i;
         rec.boottime_ns = (__u64)(i + 1U) * 100ULL;
-        unisu_audit_push_locked(&ring, &rec);
+        omnisu_audit_push_locked(&ring, &rec);
     }
     CHECK(ring.count == 3U);
 
     /* Peek without commit (models copy_to_user -EFAULT): entry 2000 MUST remain at head */
-    CHECK(unisu_audit_peek_locked(&ring, &out, &seq1) == 0);
+    CHECK(omnisu_audit_peek_locked(&ring, &out, &seq1) == 0);
     CHECK(out.caller_pid == 2000U && seq1 == 0ULL && ring.count == 3U);
-    CHECK(unisu_audit_peek_locked(&ring, &out, &seq2) == 0);
+    CHECK(omnisu_audit_peek_locked(&ring, &out, &seq2) == 0);
     CHECK(out.caller_pid == 2000U && seq2 == seq1 && ring.count == 3U);
 
     /* Commit succeeds and advances head_seq; duplicate commit with stale seq fails -ESTALE without dropping 2001 */
-    CHECK(unisu_audit_commit_pop_locked(&ring, seq1) == 0);
+    CHECK(omnisu_audit_commit_pop_locked(&ring, seq1) == 0);
     CHECK(ring.count == 2U && ring.head_seq == 1ULL);
-    CHECK(unisu_audit_commit_pop_locked(&ring, seq1) == -ESTALE);
+    CHECK(omnisu_audit_commit_pop_locked(&ring, seq1) == -ESTALE);
     CHECK(ring.count == 2U);
 
     /* P1-02b: Wraparound during lock-free copy_to_user evicts peeked entry -> commit returns -ESTALE without dropping newer head */
-    CHECK(unisu_audit_peek_locked(&ring, &out, &seq2) == 0 && out.caller_pid == 2001U && seq2 == 1ULL);
-    for (__u32 i = 0U; i < UNISU_AUDIT_RING_CAP + 4U; i++) {
+    CHECK(omnisu_audit_peek_locked(&ring, &out, &seq2) == 0 && out.caller_pid == 2001U && seq2 == 1ULL);
+    for (__u32 i = 0U; i < OMNISU_AUDIT_RING_CAP + 4U; i++) {
         memset(&rec, 0, sizeof(rec));
         rec.caller_pid = 9000U + i;
-        unisu_audit_push_locked(&ring, &rec);
+        omnisu_audit_push_locked(&ring, &rec);
     }
-    CHECK(ring.count == UNISU_AUDIT_RING_CAP);
-    CHECK(unisu_audit_commit_pop_locked(&ring, seq2) == -ESTALE);
-    CHECK(ring.count == UNISU_AUDIT_RING_CAP);
-    CHECK(unisu_audit_pop_locked(&ring, &out) == 0);
+    CHECK(ring.count == OMNISU_AUDIT_RING_CAP);
+    CHECK(omnisu_audit_commit_pop_locked(&ring, seq2) == -ESTALE);
+    CHECK(ring.count == OMNISU_AUDIT_RING_CAP);
+    CHECK(omnisu_audit_pop_locked(&ring, &out) == 0);
     CHECK(out.caller_pid == 9004U);
 
     /* P1-02c: 4 concurrent serialized consumers with injected -EFAULT deliver all 48 records exactly once */
@@ -6217,7 +6217,7 @@ static void test_wave3c_p1_01_02_03_audit_confirm_and_uapi_contracts(void)
         for (__u32 i = 0U; i < 48U; i++) {
             memset(&rec, 0, sizeof(rec));
             rec.caller_pid = 5000U + i;
-            unisu_audit_push_locked(&ctx.ring, &rec);
+            omnisu_audit_push_locked(&ctx.ring, &rec);
         }
         for (int t = 0; t < 4; t++)
             CHECK(pthread_create(&thrs[t], NULL, w3c_audit_consumer_worker, &ctx) == 0);
@@ -6261,9 +6261,9 @@ static void *w3c_param_multi_writer_fn(void *arg)
             memset(val, 'A' + (int)(a->tid % 26U), 140U);
             snprintf(val + 140U, sizeof(val) - 140U, "_%u_%u", a->tid, i);
         }
-        if (unisu_param_ws_set(a->ws, a->sz, key, val, true) != 0)
+        if (omnisu_param_ws_set(a->ws, a->sz, key, val, true) != 0)
             __atomic_fetch_add(&a->errors, 1U, __ATOMIC_RELAXED);
-        if (unisu_param_ws_set(a->ws, a->sz, "w3c.shared.hot", val, true) != 0)
+        if (omnisu_param_ws_set(a->ws, a->sz, "w3c.shared.hot", val, true) != 0)
             __atomic_fetch_add(&a->errors, 1U, __ATOMIC_RELAXED);
     }
     return NULL;
@@ -6271,14 +6271,14 @@ static void *w3c_param_multi_writer_fn(void *arg)
 
 struct w3c_key_race_arg {
     const char *key_path;
-    uint8_t key[UNISU_HMAC_KEY_BYTES];
+    uint8_t key[OMNISU_HMAC_KEY_BYTES];
     int rc;
 };
 
 static void *w3c_key_race_worker(void *arg)
 {
     struct w3c_key_race_arg *a = (struct w3c_key_race_arg *)arg;
-    a->rc = unisu_cfg_load_or_create_key(a->key_path, true, a->key);
+    a->rc = omnisu_cfg_load_or_create_key(a->key_path, true, a->key);
     return NULL;
 }
 
@@ -6294,15 +6294,15 @@ static void *w3c_prof_rmw_worker(void *arg)
 {
     struct w3c_prof_rmw_arg *a = (struct w3c_prof_rmw_arg *)arg;
     for (uint32_t i = 0U; i < a->count; i++) {
-        struct unisu_app_profile p;
+        struct omnisu_app_profile p;
         memset(&p, 0, sizeof(p));
-        p.version = UNISU_ABI_VERSION;
+        p.version = OMNISU_ABI_VERSION;
         p.app_uid = a->base_uid + i;
-        p.flags = UNISU_PROF_FLAG_ALLOW_SU;
-        p.capabilities = UNISU_CAP_FULL_SET;
-        snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.p%u", p.app_uid);
-        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
-        int rc = unisu_profiles_conf_upsert_atomic(a->prof_path, a->key_path, &p);
+        p.flags = OMNISU_PROF_FLAG_ALLOW_SU;
+        p.capabilities = OMNISU_CAP_FULL_SET;
+        snprintf(p.bundle_name, sizeof(p.bundle_name), "org.omnisu.p%u", p.app_uid);
+        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
+        int rc = omnisu_profiles_conf_upsert_atomic(a->prof_path, a->key_path, &p);
         if (rc != 0 && a->err == 0)
             a->err = rc;
     }
@@ -6325,7 +6325,7 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
     char prof_lock_p[360];
 
     CHECK(base_d != NULL);
-    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/unisu_w3c_p0406_%d", base_d, (int)getpid()) < (int)sizeof(dir_p));
+    CHECK(snprintf(dir_p, sizeof(dir_p), "%s/omnisu_w3c_p0406_%d", base_d, (int)getpid()) < (int)sizeof(dir_p));
     CHECK(mkdir(dir_p, 0700) == 0 || errno == EEXIST);
     CHECK(snprintf(ws_p, sizeof(ws_p), "%s/param_shared.ws", dir_p) < (int)sizeof(ws_p));
     CHECK(snprintf(key_p, sizeof(key_p), "%s/race.key", dir_p) < (int)sizeof(key_p));
@@ -6339,14 +6339,14 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
     {
         uint32_t sz = 524288U;
         void *ws = calloc(1U, sz);
-        struct unisu_ohos_trie_hdr *hdr;
+        struct omnisu_ohos_trie_hdr *hdr;
         pthread_t thrs[4];
         struct w3c_param_mw_arg args[4];
         char vbuf[256];
 
         CHECK(ws != NULL);
-        CHECK(unisu_param_ws_init(ws, sz) == 0);
-        hdr = (struct unisu_ohos_trie_hdr *)ws;
+        CHECK(omnisu_param_ws_init(ws, sz) == 0);
+        hdr = (struct omnisu_ohos_trie_hdr *)ws;
         for (uint32_t t = 0U; t < 4U; t++) {
             args[t].ws = ws;
             args[t].sz = sz;
@@ -6360,9 +6360,9 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
             CHECK(args[t].errors == 0U);
         }
         /* 4 threads * 20 iters * 2 sets = 160 commits; lock bit must be clear */
-        CHECK((((uint64_t)hdr->commit_id) & UNISU_PARAM_HDR_WRITER_LOCK) == 0ULL);
-        CHECK(unisu_param_ws_commit_id(ws) == 160ULL);
-        CHECK(unisu_param_ws_get(ws, sz, "w3c.shared.hot", vbuf, sizeof(vbuf)) == 0);
+        CHECK((((uint64_t)hdr->commit_id) & OMNISU_PARAM_HDR_WRITER_LOCK) == 0ULL);
+        CHECK(omnisu_param_ws_commit_id(ws) == 160ULL);
+        CHECK(omnisu_param_ws_get(ws, sz, "w3c.shared.hot", vbuf, sizeof(vbuf)) == 0);
         free(ws);
     }
 
@@ -6379,7 +6379,7 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
         mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd);
         CHECK(mem != MAP_FAILED);
-        CHECK(unisu_param_ws_init(mem, sz) == 0);
+        CHECK(omnisu_param_ws_init(mem, sz) == 0);
 
         pid = fork();
         CHECK(pid >= 0);
@@ -6389,7 +6389,7 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
                 snprintf(k, sizeof(k), "proc.child.k%d", i % 4);
                 memset(v, 'C', 110U);
                 snprintf(v + 110U, sizeof(v) - 110U, "_%d", i);
-                if (unisu_param_ws_set(mem, sz, k, v, true) != 0)
+                if (omnisu_param_ws_set(mem, sz, k, v, true) != 0)
                     _exit(2);
             }
             _exit(0);
@@ -6399,10 +6399,10 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
             snprintf(k, sizeof(k), "proc.parent.k%d", i % 4);
             memset(v, 'P', 110U);
             snprintf(v + 110U, sizeof(v) - 110U, "_%d", i);
-            CHECK(unisu_param_ws_set(mem, sz, k, v, true) == 0);
+            CHECK(omnisu_param_ws_set(mem, sz, k, v, true) == 0);
         }
         CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-        CHECK(unisu_param_ws_commit_id(mem) == 80ULL);
+        CHECK(omnisu_param_ws_commit_id(mem) == 80ULL);
         (void)munmap(mem, sz);
         (void)unlink(ws_p);
     }
@@ -6422,25 +6422,25 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
         for (int t = 0; t < 8; t++) {
             CHECK(pthread_join(thrs[t], NULL) == 0);
             CHECK(args[t].rc == 0);
-            CHECK(memcmp(args[t].key, args[0].key, UNISU_HMAC_KEY_BYTES) == 0);
+            CHECK(memcmp(args[t].key, args[0].key, OMNISU_HMAC_KEY_BYTES) == 0);
         }
     }
 
     /* P1-05b: Existing corrupt/symlink/unreadable key MUST NOT be overwritten when create_if_missing=true */
     {
-        uint8_t kbuf[UNISU_HMAC_KEY_BYTES];
+        uint8_t kbuf[OMNISU_HMAC_KEY_BYTES];
         struct stat st;
         int cfd = open(key_corrupt_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         CHECK(cfd >= 0);
         CHECK(write(cfd, "SHORT_BAD", 9U) == 9);
         close(cfd);
 
-        CHECK(unisu_cfg_load_or_create_key(key_corrupt_p, true, kbuf) == -EIO);
+        CHECK(omnisu_cfg_load_or_create_key(key_corrupt_p, true, kbuf) == -EIO);
         CHECK(lstat(key_corrupt_p, &st) == 0 && st.st_size == 9);
 
         (void)unlink(key_sym_p);
         CHECK(symlink(key_p, key_sym_p) == 0);
-        CHECK(unisu_cfg_load_or_create_key(key_sym_p, true, kbuf) == -ELOOP);
+        CHECK(omnisu_cfg_load_or_create_key(key_sym_p, true, kbuf) == -ELOOP);
         CHECK(lstat(key_sym_p, &st) == 0 && S_ISLNK(st.st_mode));
 
         if (geteuid() != 0) {
@@ -6449,30 +6449,30 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
             CHECK(write(nfd, "0123456789abcdef0123456789abcdef", 32U) == 32);
             close(nfd);
             CHECK(chmod(key_noacc_p, 0000) == 0);
-            CHECK(unisu_cfg_load_or_create_key(key_noacc_p, true, kbuf) == -EACCES);
+            CHECK(omnisu_cfg_load_or_create_key(key_noacc_p, true, kbuf) == -EACCES);
             CHECK(lstat(key_noacc_p, &st) == 0 && (st.st_mode & 0777) == 0000);
             CHECK(chmod(key_noacc_p, 0600) == 0);
         }
     }
 
-    /* P1-06a: Capacity parity (1024 == UNISU_MAX_PROFILES) + >128 profile roundtrip */
-    CHECK(UNISU_MAX_PERSIST_PROFS == UNISU_MAX_PROFILES && UNISU_MAX_PERSIST_PROFS == 1024U);
+    /* P1-06a: Capacity parity (1024 == OMNISU_MAX_PROFILES) + >128 profile roundtrip */
+    CHECK(OMNISU_MAX_PERSIST_PROFS == OMNISU_MAX_PROFILES && OMNISU_MAX_PERSIST_PROFS == 1024U);
     {
-        struct unisu_app_profile *big = calloc(200U, sizeof(*big));
-        struct unisu_app_profile *got = calloc(200U, sizeof(*got));
+        struct omnisu_app_profile *big = calloc(200U, sizeof(*big));
+        struct omnisu_app_profile *got = calloc(200U, sizeof(*got));
         uint32_t out_n = 0U;
 
         CHECK(big != NULL && got != NULL);
         for (uint32_t i = 0U; i < 200U; i++) {
-            big[i].version = UNISU_ABI_VERSION;
+            big[i].version = OMNISU_ABI_VERSION;
             big[i].app_uid = 30000U + i;
-            big[i].flags = UNISU_PROF_FLAG_ALLOW_SU;
-            big[i].capabilities = UNISU_CAP_FULL_SET;
-            snprintf(big[i].bundle_name, sizeof(big[i].bundle_name), "com.uniohos.cap%u", i);
-            snprintf(big[i].selinux_domain, sizeof(big[i].selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+            big[i].flags = OMNISU_PROF_FLAG_ALLOW_SU;
+            big[i].capabilities = OMNISU_CAP_FULL_SET;
+            snprintf(big[i].bundle_name, sizeof(big[i].bundle_name), "org.omnisu.cap%u", i);
+            snprintf(big[i].selinux_domain, sizeof(big[i].selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
         }
-        CHECK(unisu_profiles_conf_save(prof_p, key_p, big, 200U) == 0);
-        CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 200U, &out_n) == 0);
+        CHECK(omnisu_profiles_conf_save(prof_p, key_p, big, 200U) == 0);
+        CHECK(omnisu_profiles_conf_load(prof_p, key_p, got, 200U, &out_n) == 0);
         CHECK(out_n == 200U && got[199].app_uid == 30199U);
         free(big);
         free(got);
@@ -6480,20 +6480,20 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
 
     /* P1-06b: Corrupt/tampered profiles.conf MUST fail closed on upsert & delete (never wipe/overwrite) */
     {
-        struct unisu_app_profile p;
+        struct omnisu_app_profile p;
         struct stat st_before, st_after;
         int pfd;
         uint8_t b = 0U;
 
         memset(&p, 0, sizeof(p));
-        p.version = UNISU_ABI_VERSION;
+        p.version = OMNISU_ABI_VERSION;
         p.app_uid = 40001U;
-        p.flags = UNISU_PROF_FLAG_ALLOW_SU;
-        snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.intact");
-        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        p.flags = OMNISU_PROF_FLAG_ALLOW_SU;
+        snprintf(p.bundle_name, sizeof(p.bundle_name), "org.omnisu.intact");
+        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
 
         (void)unlink(prof_p);
-        CHECK(unisu_profiles_conf_upsert_atomic(prof_p, key_p, &p) == 0);
+        CHECK(omnisu_profiles_conf_upsert_atomic(prof_p, key_p, &p) == 0);
 
         /* Flip 1 byte in profiles.conf to simulate tampering/corruption */
         pfd = open(prof_p, O_RDWR | O_CLOEXEC);
@@ -6504,8 +6504,8 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
         CHECK(lstat(prof_p, &st_before) == 0);
 
         p.app_uid = 40002U;
-        CHECK(unisu_profiles_conf_upsert_atomic(prof_p, key_p, &p) == -EBADMSG);
-        CHECK(unisu_profiles_conf_delete_atomic(prof_p, key_p, 40001U) == -EBADMSG);
+        CHECK(omnisu_profiles_conf_upsert_atomic(prof_p, key_p, &p) == -EBADMSG);
+        CHECK(omnisu_profiles_conf_delete_atomic(prof_p, key_p, 40001U) == -EBADMSG);
         CHECK(lstat(prof_p, &st_after) == 0 && st_after.st_ino == st_before.st_ino &&
               st_after.st_size == st_before.st_size);
     }
@@ -6514,7 +6514,7 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
     {
         pthread_t thrs[4];
         struct w3c_prof_rmw_arg args[4];
-        struct unisu_app_profile *got = calloc(64U, sizeof(*got));
+        struct omnisu_app_profile *got = calloc(64U, sizeof(*got));
         uint32_t out_n = 0U;
 
         CHECK(got != NULL);
@@ -6531,10 +6531,10 @@ static void test_wave3c_p1_04_05_06_param_mutex_key_excl_and_profile_tx(void)
             CHECK(pthread_join(thrs[t], NULL) == 0);
             CHECK(args[t].err == 0);
         }
-        CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 64U, &out_n) == 0);
+        CHECK(omnisu_profiles_conf_load(prof_p, key_p, got, 64U, &out_n) == 0);
         CHECK(out_n == 40U);
-        CHECK(unisu_profiles_conf_delete_atomic(prof_p, key_p, 50000U) == 0);
-        CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 64U, &out_n) == 0);
+        CHECK(omnisu_profiles_conf_delete_atomic(prof_p, key_p, 50000U) == 0);
+        CHECK(omnisu_profiles_conf_load(prof_p, key_p, got, 64U, &out_n) == 0);
         CHECK(out_n == 39U);
         free(got);
     }
@@ -6585,13 +6585,13 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
 {
     int fd_before = count_open_fds();
 
-    /* P1-07a: unisu_copy_cstr_exact rejects oversized strings with -ENAMETOOLONG (no silent truncation) */
+    /* P1-07a: omnisu_copy_cstr_exact rejects oversized strings with -ENAMETOOLONG (no silent truncation) */
     {
         char small[8];
-        CHECK(unisu_copy_cstr_exact(small, sizeof(small), "1234567") == 0);
+        CHECK(omnisu_copy_cstr_exact(small, sizeof(small), "1234567") == 0);
         CHECK(strcmp(small, "1234567") == 0);
-        CHECK(unisu_copy_cstr_exact(small, sizeof(small), "12345678") == -ENAMETOOLONG);
-        CHECK(unisu_copy_cstr_exact(small, sizeof(small), "1234567890") == -ENAMETOOLONG);
+        CHECK(omnisu_copy_cstr_exact(small, sizeof(small), "12345678") == -ENAMETOOLONG);
+        CHECK(omnisu_copy_cstr_exact(small, sizeof(small), "1234567890") == -ENAMETOOLONG);
     }
 
     /* P1-07b: Fragmented stream delivery + 3 SCM_RIGHTS FDs roundtrips cleanly with zero FD leaks */
@@ -6600,7 +6600,7 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
         int p1[2] = { -1, -1 }, p2[2] = { -1, -1 };
         int send_fds[3];
         int rx_fds[3] = { -1, -1, -1 };
-        struct unisu_wire_req tx, rx;
+        struct omnisu_wire_req tx, rx;
         const uint8_t *raw;
         size_t off;
         char probe = 0;
@@ -6613,34 +6613,34 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
         send_fds[2] = p2[1];
 
         memset(&tx, 0, sizeof(tx));
-        tx.magic = UNISU_WIRE_MAGIC;
+        tx.magic = OMNISU_WIRE_MAGIC;
         tx.is_hdc_daemon = 0U;
         tx.has_cmd = 1U;
-        CHECK(unisu_copy_cstr_exact(tx.cwd, sizeof(tx.cwd), "/data/local/tmp") == 0);
-        CHECK(unisu_copy_cstr_exact(tx.cmd, sizeof(tx.cmd), "id && echo ok") == 0);
+        CHECK(omnisu_copy_cstr_exact(tx.cwd, sizeof(tx.cwd), "/data/local/tmp") == 0);
+        CHECK(omnisu_copy_cstr_exact(tx.cmd, sizeof(tx.cmd), "id && echo ok") == 0);
 
         raw = (const uint8_t *)&tx;
         CHECK(w3c_send_raw_with_fds(sp[0], raw, 13U, send_fds, 3U) == 0);
         off = 13U;
         while (off < sizeof(tx)) {
             size_t chunk = (sizeof(tx) - off > 17U) ? 17U : (sizeof(tx) - off);
-            CHECK(unisu_wire_send_all(sp[0], raw + off, chunk) == 0);
+            CHECK(omnisu_wire_send_all(sp[0], raw + off, chunk) == 0);
             off += chunk;
         }
-        CHECK(unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds) == 0);
-        CHECK(rx.magic == UNISU_WIRE_MAGIC && rx.has_cmd == 1U);
+        CHECK(omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds) == 0);
+        CHECK(rx.magic == OMNISU_WIRE_MAGIC && rx.has_cmd == 1U);
         CHECK(strcmp(rx.cwd, "/data/local/tmp") == 0);
         CHECK(strcmp(rx.cmd, "id && echo ok") == 0);
         CHECK(write(rx_fds[1], "Z", 1U) == 1 && read(p2[0], &probe, 1U) == 1 && probe == 'Z');
 
         /* Full helper roundtrip on response frame + short-EOF failure check */
         {
-            struct unisu_wire_resp resp_tx = { UNISU_WIRE_MAGIC, 0, 42 };
-            struct unisu_wire_resp resp_rx;
-            CHECK(unisu_wire_send_all(sp[1], &resp_tx, 5U) == 0);
-            CHECK(unisu_wire_send_all(sp[1], (const uint8_t *)&resp_tx + 5U, sizeof(resp_tx) - 5U) == 0);
-            CHECK(unisu_wire_recv_all(sp[0], &resp_rx, sizeof(resp_rx)) == 0);
-            CHECK(resp_rx.magic == UNISU_WIRE_MAGIC && resp_rx.exit_code == 42);
+            struct omnisu_wire_resp resp_tx = { OMNISU_WIRE_MAGIC, 0, 42 };
+            struct omnisu_wire_resp resp_rx;
+            CHECK(omnisu_wire_send_all(sp[1], &resp_tx, 5U) == 0);
+            CHECK(omnisu_wire_send_all(sp[1], (const uint8_t *)&resp_tx + 5U, sizeof(resp_tx) - 5U) == 0);
+            CHECK(omnisu_wire_recv_all(sp[0], &resp_rx, sizeof(resp_rx)) == 0);
+            CHECK(resp_rx.magic == OMNISU_WIRE_MAGIC && resp_rx.exit_code == 42);
         }
 
         close(rx_fds[0]);
@@ -6663,7 +6663,7 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
             int p[2] = { -1, -1 };
             int fds4[4];
             int rx_fds[3] = { -1, -1, -1 };
-            struct unisu_wire_req tx, rx;
+            struct omnisu_wire_req tx, rx;
             int rc;
 
             CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
@@ -6674,7 +6674,7 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
             fds4[3] = p[0];
 
             memset(&tx, 0, sizeof(tx));
-            tx.magic = UNISU_WIRE_MAGIC;
+            tx.magic = OMNISU_WIRE_MAGIC;
             strcpy(tx.cwd, "/");
             strcpy(tx.cmd, "id");
 
@@ -6682,35 +6682,35 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
                 /* Short/EOF frame with 3 attached FDs */
                 CHECK(w3c_send_raw_with_fds(sp[0], &tx, 24U, fds4, 3U) == 0);
                 shutdown(sp[0], SHUT_WR);
-                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                rc = omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
                 CHECK(rc == -EIO);
             } else if (cases == 1) {
                 /* Bad magic */
                 tx.magic = 0xDEADBEEFCAFEBABEULL;
                 CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 3U) == 0);
-                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                rc = omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
                 CHECK(rc == -EBADMSG);
             } else if (cases == 2) {
                 /* Non-NUL terminated cmd */
                 memset(tx.cmd, 'A', sizeof(tx.cmd));
                 CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 3U) == 0);
-                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                rc = omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
                 CHECK(rc == -EINVAL);
             } else if (cases == 3) {
                 /* Relative cwd rejected */
                 strcpy(tx.cwd, "relative/dir");
                 CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 3U) == 0);
-                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                rc = omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
                 CHECK(rc == -EINVAL);
             } else if (cases == 4) {
                 /* Extra (4) SCM_RIGHTS FDs rejected and all closed */
                 CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 4U) == 0);
-                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                rc = omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
                 CHECK(rc == -EINVAL);
             } else {
                 /* Missing FDs (only 2) rejected and closed */
                 CHECK(w3c_send_raw_with_fds(sp[0], &tx, sizeof(tx), fds4, 2U) == 0);
-                rc = unisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
+                rc = omnisu_wire_recv_req_with_fds(sp[1], &rx, rx_fds);
                 CHECK(rc == -EINVAL);
             }
             CHECK(rx_fds[0] == -1 && rx_fds[1] == -1 && rx_fds[2] == -1);
@@ -6724,7 +6724,7 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
 
     /* P1-08: Self-pipe SIGCHLD reaper wakes idle poll() loop & reaps workers with zero lingering zombies */
     {
-        struct unisu_sig_reaper reaper;
+        struct omnisu_sig_reaper reaper;
         int srv_fd;
         struct sockaddr_un addr;
         socklen_t addr_len;
@@ -6739,19 +6739,19 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
         addr.sun_path[0] = '\0';
         {
             int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1U,
-                             "unisu_w3c_p108_%d", (int)getpid());
+                             "omnisu_w3c_p108_%d", (int)getpid());
             CHECK(n > 0);
             addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + (size_t)n);
         }
         CHECK(bind(srv_fd, (struct sockaddr *)&addr, addr_len) == 0);
         CHECK(listen(srv_fd, 8) == 0);
-        CHECK(unisu_reaper_init(&reaper) == 0);
+        CHECK(omnisu_reaper_init(&reaper) == 0);
 
         for (int k = 0; k < 4; k++) {
             pid_t pid = fork();
             CHECK(pid >= 0);
             if (pid == 0) {
-                unisu_reaper_after_fork_child(&reaper);
+                omnisu_reaper_after_fork_child(&reaper);
                 close(srv_fd);
                 if (k > 0)
                     usleep((useconds_t)(k * 3000));
@@ -6765,7 +6765,7 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
             struct pollfd pfds[2];
             int pr;
 
-            total_reaped += unisu_reaper_drain_and_reap(&reaper);
+            total_reaped += omnisu_reaper_drain_and_reap(&reaper);
             if (total_reaped >= 4U)
                 break;
             pfds[0].fd = reaper.pipe_fds[0];
@@ -6781,7 +6781,7 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
             }
             CHECK(pr > 0);
             CHECK((pfds[0].revents & POLLIN) != 0);
-            total_reaped += unisu_reaper_drain_and_reap(&reaper);
+            total_reaped += omnisu_reaper_drain_and_reap(&reaper);
             rounds++;
         }
         CHECK(total_reaped == 4U);
@@ -6789,17 +6789,17 @@ static void test_wave3c_p1_07_08_ipc_framing_and_sigchld_reaper(void)
             CHECK(kill(kids[k], 0) != 0 && errno == ESRCH);
 
         /* SIGTERM wakes poll() immediately and flips stop flag */
-        CHECK(g_unisu_reaper_stop == 0);
+        CHECK(g_omnisu_reaper_stop == 0);
         CHECK(raise(SIGTERM) == 0);
         {
             struct pollfd pfd = { .fd = reaper.pipe_fds[0], .events = POLLIN, .revents = 0 };
             CHECK(poll(&pfd, 1, 500) == 1 && (pfd.revents & POLLIN) != 0);
-            CHECK(g_unisu_reaper_stop == 1);
+            CHECK(g_omnisu_reaper_stop == 1);
         }
 
-        unisu_reaper_destroy(&reaper);
+        omnisu_reaper_destroy(&reaper);
         close(srv_fd);
-        g_unisu_reaper_stop = 0;
+        g_omnisu_reaper_stop = 0;
     }
 
     CHECK(count_open_fds() == fd_before);
@@ -7000,7 +7000,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
     char root_dir[220];
     int fd_before = count_open_fds();
 
-    if (env_tmp && env_tmp[0] == '/' && !unisu_stage_path_is_forbidden_tmp(env_tmp)) {
+    if (env_tmp && env_tmp[0] == '/' && !omnisu_stage_path_is_forbidden_tmp(env_tmp)) {
         safe_base = env_tmp;
     } else {
         CHECK(getcwd(cwd_buf, sizeof(cwd_buf)) != NULL);
@@ -7107,9 +7107,9 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         memset(&mst, 0, sizeof(mst));
         mst.fail_on_reg_add_seq = 3;
         ctx->mod_count = 1U;
-        CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-        CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-        CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
         ctx->ctl_fd = -1;
         ctx->ops = &ops;
 
@@ -7144,9 +7144,9 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         memset(&mst, 0, sizeof(mst));
         mst.fail_on_remount_seq = 1;
         ctx->mod_count = 1U;
-        CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-        CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-        CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
         ctx->ctl_fd = -1;
         ctx->ops = &ops;
         CHECK(p2_mount_subtree_checked(ctx, "system") == -EROFS);
@@ -7157,9 +7157,9 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         memset(ctx, 0, sizeof(*ctx));
         memset(&mst, 0, sizeof(mst));
         ctx->mod_count = 1U;
-        CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-        CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-        CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+        CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
         ctx->ctl_fd = -1;
         ctx->ops = &ops;
         CHECK(p2_mount_subtree_checked(ctx, "system") == 0);
@@ -7172,8 +7172,8 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
     {
         char img_p[250], man_p[250], mnt_p[250];
         uint8_t img_bytes[8192];
-        struct unisu_stage_manifest_v1 man;
-        struct unisu_stage_test_ops tops;
+        struct omnisu_stage_manifest_v1 man;
+        struct omnisu_stage_test_ops tops;
 
         snprintf(img_p, sizeof(img_p), "%s/st.erofs", root_dir);
         snprintf(man_p, sizeof(man_p), "%s/st.man", root_dir);
@@ -7194,13 +7194,13 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
             CHECK(chmod(img_p, 0444) == 0);
         }
         memset(&man, 0, sizeof(man));
-        man.magic = UNISU_STAGE_MANIFEST_MAGIC;
-        man.version = UNISU_STAGE_MANIFEST_VERSION;
-        man.flags = UNISU_STAGE_FLAG_STRICT_RO;
+        man.magic = OMNISU_STAGE_MANIFEST_MAGIC;
+        man.version = OMNISU_STAGE_MANIFEST_VERSION;
+        man.flags = OMNISU_STAGE_FLAG_STRICT_RO;
         man.image_size = sizeof(img_bytes);
         man.file_count = 1U;
-        unisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
-        CHECK(unisu_stage_manifest_save(man_p, NULL, &man) == 0);
+        omnisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
+        CHECK(omnisu_stage_manifest_save(man_p, NULL, &man) == 0);
 
         memset(&tops, 0, sizeof(tops));
         tops.flock_fn = w3c_stage_mock_flock;
@@ -7209,7 +7209,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         tops.umount2_fn = w3c_stage_mock_umount2;
         tops.count_mounts_fn = w3c_stage_mock_count_mounts;
         tops.ctl_reg_fn = w3c_stage_mock_ctl_reg;
-        unisu_stage_test_set_ops(&tops);
+        omnisu_stage_test_set_ops(&tops);
 
         /* 10a: flock EINTR retry succeeds AND lock remains held across ctl registration */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -7219,14 +7219,14 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
-        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == 0);
+        CHECK(omnisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == 0);
         CHECK(g_w3c_stage_st.flock_calls == 2 && g_w3c_stage_st.lock_held_during_ctl_reg);
         CHECK(!g_w3c_stage_st.lock_held && g_w3c_stage_st.ctl_reg_calls == 1);
 
         /* 10b: Non-EINTR flock failure aborts before mounting */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
         g_w3c_stage_st.flock_fail_errno = EACCES;
-        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EACCES);
+        CHECK(omnisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EACCES);
         CHECK(g_w3c_stage_st.mount_calls == 0 && g_w3c_stage_st.ctl_reg_calls == 0);
 
         /* 10c: Post-mount mountinfo failure (-EIO) rolls back under lock and propagates -EIO */
@@ -7234,7 +7234,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_mounts_seq[0] = 0;
         g_w3c_stage_st.count_mounts_seq[1] = -EIO;
         g_w3c_stage_st.count_mounts_len = 2;
-        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EIO);
+        CHECK(omnisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EIO);
         CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
         CHECK(!g_w3c_stage_st.lock_held && g_w3c_stage_st.ctl_reg_calls == 0);
 
@@ -7245,7 +7245,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
-        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EBUSY);
+        CHECK(omnisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EBUSY);
         CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
 
         /* 10e: Non-RO-EROFS post-mount state rolls back and returns -EPERM */
@@ -7255,7 +7255,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.count_ro_erofs = false;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
-        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EPERM);
+        CHECK(omnisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -EPERM);
         CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
 
         /* 10f: Kernel mount registration failure rolls back mount BEFORE releasing lock */
@@ -7266,7 +7266,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
-        CHECK(unisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -ENOSPC);
+        CHECK(omnisu_stage_erofs_mount(img_p, man_p, NULL, mnt_p, NULL, true) == -ENOSPC);
         CHECK(g_w3c_stage_st.lock_held_during_ctl_reg);
         CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked);
         CHECK(!g_w3c_stage_st.lock_held);
@@ -7280,7 +7280,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.umount0_errno = EBUSY;
         g_w3c_stage_st.umount_detach_errno = EINVAL;
-        CHECK(unisu_stage_erofs_umount_ctl(mnt_p, NULL, true) == -EINVAL);
+        CHECK(omnisu_stage_erofs_umount_ctl(mnt_p, NULL, true) == -EINVAL);
         CHECK(g_w3c_stage_st.ctl_reg_calls == 0);
 
         /* 10h: umount propagates kernel deregistration error instead of ignoring it */
@@ -7291,7 +7291,7 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -EACCES;
-        CHECK(unisu_stage_erofs_umount_ctl(mnt_p, NULL, false) == -EACCES);
+        CHECK(omnisu_stage_erofs_umount_ctl(mnt_p, NULL, false) == -EACCES);
 
         /* 10i: Clean umount + deregistration returns 0 */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -7300,9 +7300,9 @@ static void test_wave3c_p1_09_10_phase2_and_stage_erofs_transactions(void)
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
-        CHECK(unisu_stage_erofs_umount_ctl(mnt_p, NULL, false) == 0);
+        CHECK(omnisu_stage_erofs_umount_ctl(mnt_p, NULL, false) == 0);
 
-        unisu_stage_test_set_ops(NULL);
+        omnisu_stage_test_set_ops(NULL);
         (void)chmod(img_p, 0644);
         (void)chmod(man_p, 0644);
     }
@@ -7457,7 +7457,7 @@ static void test_wave3c_p1_11_spawnisk_retired_queue_ownership_and_backpressure(
 struct w3c1_kstore_mock {
     pthread_mutex_t mu;
     bool has_entry;
-    struct unisu_app_profile entry;
+    struct omnisu_app_profile entry;
     uint32_t manager_uid;
     int upsert_calls;
     int delete_calls;
@@ -7472,7 +7472,7 @@ struct w3c1_kstore_mock {
     uint64_t dseq[256];
 };
 
-static int w3c1_kmock_get(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
+static int w3c1_kmock_get(uint32_t app_uid, struct omnisu_app_profile *out_prof, void *udata)
 {
     struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
     int rc = -ENOENT;
@@ -7499,7 +7499,7 @@ static int w3c1_kmock_get_mgr(uint32_t *out_mgr_uid, void *udata)
     return 0;
 }
 
-static int w3c1_kmock_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+static int w3c1_kmock_upsert(const struct omnisu_app_profile *prof, bool is_manager, void *udata)
 {
     struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
 
@@ -7546,7 +7546,7 @@ static int w3c1_kmock_delete(uint32_t app_uid, void *udata)
 }
 
 static int w3c1_kmock_save(const char *conf_path, const char *explicit_key_path,
-                           const struct unisu_app_profile *profs, uint32_t count, void *udata)
+                           const struct omnisu_app_profile *profs, uint32_t count, void *udata)
 {
     struct w3c1_kstore_mock *m = (struct w3c1_kstore_mock *)udata;
     int rc;
@@ -7559,7 +7559,7 @@ static int w3c1_kmock_save(const char *conf_path, const char *explicit_key_path,
     }
     pthread_mutex_unlock(&m->mu);
 
-    rc = unisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
+    rc = omnisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
     if (rc == 0) {
         pthread_mutex_lock(&m->mu);
         for (uint32_t i = 0U; i < count; i++) {
@@ -7583,7 +7583,7 @@ struct w3c1_same_uid_thr_arg {
 static void *w3c1_same_uid_tx_worker(void *arg)
 {
     struct w3c1_same_uid_thr_arg *a = (struct w3c1_same_uid_thr_arg *)arg;
-    struct unisu_profile_tx_ops ops;
+    struct omnisu_profile_tx_ops ops;
 
     memset(&ops, 0, sizeof(ops));
     ops.get_kernel_fn = w3c1_kmock_get;
@@ -7594,21 +7594,21 @@ static void *w3c1_same_uid_tx_worker(void *arg)
     ops.udata = a->mock;
 
     for (uint32_t i = 0U; i < a->iters; i++) {
-        struct unisu_app_profile p;
-        struct unisu_profile_tx_result tr;
+        struct omnisu_app_profile p;
+        struct omnisu_profile_tx_result tr;
         uint64_t tag = (((uint64_t)(a->tid + 1U)) << 16) | (uint64_t)(i + 1U);
         int rc;
 
         memset(&p, 0, sizeof(p));
-        p.version = UNISU_ABI_VERSION;
+        p.version = OMNISU_ABI_VERSION;
         p.app_uid = 61001U;
-        p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+        p.flags = OMNISU_PROF_FLAG_ALLOW_SU;
         p.capabilities = tag;
-        snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.t%u.i%u", a->tid, i);
-        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+        snprintf(p.bundle_name, sizeof(p.bundle_name), "org.omnisu.t%u.i%u", a->tid, i);
+        snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
 
-        rc = unisu_profile_tx_set(a->prof_path, a->key_path, &p, false, &ops, &tr);
-        if ((rc != 0 || tr.sync_state != UNISU_PROF_TX_SYNCED) && a->err == 0)
+        rc = omnisu_profile_tx_set(a->prof_path, a->key_path, &p, false, &ops, &tr);
+        if ((rc != 0 || tr.sync_state != OMNISU_PROF_TX_SYNCED) && a->err == 0)
             a->err = (rc != 0) ? rc : -EIO;
     }
     return NULL;
@@ -7616,14 +7616,14 @@ static void *w3c1_same_uid_tx_worker(void *arg)
 
 struct w3c1_mp_shm {
     uint32_t has_entry;
-    struct unisu_app_profile entry;
+    struct omnisu_app_profile entry;
     uint32_t kseq_len;
     uint64_t kseq[64];
     uint32_t dseq_len;
     uint64_t dseq[64];
 };
 
-static int w3c1_mp_get(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
+static int w3c1_mp_get(uint32_t app_uid, struct omnisu_app_profile *out_prof, void *udata)
 {
     struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
     if (s->has_entry && s->entry.app_uid == app_uid) {
@@ -7634,7 +7634,7 @@ static int w3c1_mp_get(uint32_t app_uid, struct unisu_app_profile *out_prof, voi
     return -ENOENT;
 }
 
-static int w3c1_mp_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+static int w3c1_mp_upsert(const struct omnisu_app_profile *prof, bool is_manager, void *udata)
 {
     struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
     (void)is_manager;
@@ -7657,10 +7657,10 @@ static int w3c1_mp_delete(uint32_t app_uid, void *udata)
 }
 
 static int w3c1_mp_save(const char *conf_path, const char *explicit_key_path,
-                        const struct unisu_app_profile *profs, uint32_t count, void *udata)
+                        const struct omnisu_app_profile *profs, uint32_t count, void *udata)
 {
     struct w3c1_mp_shm *s = (struct w3c1_mp_shm *)udata;
-    int rc = unisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
+    int rc = omnisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
     if (rc == 0) {
         for (uint32_t i = 0U; i < count; i++) {
             if (profs[i].app_uid == 61002U && s->dseq_len < 64U)
@@ -7675,7 +7675,7 @@ struct w3c2_restore_race_mock {
     pthread_cond_t cv;
     uint32_t target_uid;
     bool has_entry;
-    struct unisu_app_profile entry;
+    struct omnisu_app_profile entry;
     bool disk_committed_has_entry;
     uint64_t disk_committed_caps;
     uint64_t seq;
@@ -7695,7 +7695,7 @@ struct w3c2_restore_race_mock {
     int inject_restore_rc;
 };
 
-static int w3c2_rmock_get(uint32_t app_uid, struct unisu_app_profile *out_prof, void *udata)
+static int w3c2_rmock_get(uint32_t app_uid, struct omnisu_app_profile *out_prof, void *udata)
 {
     struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
     int rc = -ENOENT;
@@ -7710,7 +7710,7 @@ static int w3c2_rmock_get(uint32_t app_uid, struct unisu_app_profile *out_prof, 
     return rc;
 }
 
-static int w3c2_rmock_set_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+static int w3c2_rmock_set_upsert(const struct omnisu_app_profile *prof, bool is_manager, void *udata)
 {
     struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
     bool should_pause = false;
@@ -7768,10 +7768,10 @@ static int w3c2_rmock_delete(uint32_t app_uid, void *udata)
 }
 
 static int w3c2_rmock_save(const char *conf_path, const char *explicit_key_path,
-                           const struct unisu_app_profile *profs, uint32_t count, void *udata)
+                           const struct omnisu_app_profile *profs, uint32_t count, void *udata)
 {
     struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
-    int rc = unisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
+    int rc = omnisu_profiles_conf_save(conf_path, explicit_key_path, profs, count);
 
     if (rc == 0) {
         bool found = false;
@@ -7795,7 +7795,7 @@ static int w3c2_rmock_save(const char *conf_path, const char *explicit_key_path,
     return rc;
 }
 
-static int w3c2_rmock_restore_upsert(const struct unisu_app_profile *prof, bool is_manager, void *udata)
+static int w3c2_rmock_restore_upsert(const struct omnisu_app_profile *prof, bool is_manager, void *udata)
 {
     struct w3c2_restore_race_mock *m = (struct w3c2_restore_race_mock *)udata;
     bool should_pause = false;
@@ -7840,17 +7840,17 @@ struct w3c2_restore_thr_arg {
     int action; /* 0=restore, 1=set, 2=delete */
     bool wait_phase1;
     uint32_t iters;
-    struct unisu_app_profile prof;
-    struct unisu_profile_tx_result tx_res;
-    struct unisu_profile_restore_result restore_res;
+    struct omnisu_app_profile prof;
+    struct omnisu_profile_tx_result tx_res;
+    struct omnisu_profile_restore_result restore_res;
     int rc;
 };
 
 static void *w3c2_restore_interleave_worker(void *arg)
 {
     struct w3c2_restore_thr_arg *a = (struct w3c2_restore_thr_arg *)arg;
-    struct unisu_profile_tx_ops set_ops;
-    struct unisu_profile_tx_ops rst_ops;
+    struct omnisu_profile_tx_ops set_ops;
+    struct omnisu_profile_tx_ops rst_ops;
 
     memset(&set_ops, 0, sizeof(set_ops));
     set_ops.get_kernel_fn = w3c2_rmock_get;
@@ -7875,16 +7875,16 @@ static void *w3c2_restore_interleave_worker(void *arg)
     for (uint32_t i = 0U; i < a->iters; i++) {
         int rc = 0;
         if (a->action == 0) {
-            rc = unisu_profile_tx_restore(a->prof_path, a->key_path, &rst_ops, &a->restore_res);
+            rc = omnisu_profile_tx_restore(a->prof_path, a->key_path, &rst_ops, &a->restore_res);
         } else if (a->action == 1) {
-            struct unisu_app_profile p = a->prof;
+            struct omnisu_app_profile p = a->prof;
             if (a->iters > 1U) {
                 p.capabilities = 0x67000ULL | (uint64_t)(i + 1U);
-                snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.w3c2.s%u", i);
+                snprintf(p.bundle_name, sizeof(p.bundle_name), "org.omnisu.w3c2.s%u", i);
             }
-            rc = unisu_profile_tx_set(a->prof_path, a->key_path, &p, false, &set_ops, &a->tx_res);
+            rc = omnisu_profile_tx_set(a->prof_path, a->key_path, &p, false, &set_ops, &a->tx_res);
         } else {
-            rc = unisu_profile_tx_delete(a->prof_path, a->key_path, a->prof.app_uid, &set_ops, &a->tx_res);
+            rc = omnisu_profile_tx_delete(a->prof_path, a->key_path, a->prof.app_uid, &set_ops, &a->tx_res);
         }
         if (rc != 0 && a->rc == 0)
             a->rc = rc;
@@ -7900,7 +7900,7 @@ struct w3c1_daemon_flood_ctx {
     pid_t worker_pids[96];
 };
 
-static int w3c1_flood_on_client(int cfd, struct unisu_sig_reaper *reaper, void *udata)
+static int w3c1_flood_on_client(int cfd, struct omnisu_sig_reaper *reaper, void *udata)
 {
     struct w3c1_daemon_flood_ctx *fctx = (struct w3c1_daemon_flood_ctx *)udata;
     pid_t pid = fork();
@@ -7908,7 +7908,7 @@ static int w3c1_flood_on_client(int cfd, struct unisu_sig_reaper *reaper, void *
     if (pid == 0) {
         char ok = 'K';
         ssize_t ig;
-        unisu_reaper_after_fork_child(reaper);
+        omnisu_reaper_after_fork_child(reaper);
         close(fctx->srv_fd);
         ig = write(cfd, &ok, 1U);
         (void)ig;
@@ -7928,7 +7928,7 @@ static int w3c1_flood_on_client(int cfd, struct unisu_sig_reaper *reaper, void *
     return 0;
 }
 
-static int w3c1_dummy_on_client_close(int cfd, struct unisu_sig_reaper *reaper, void *udata)
+static int w3c1_dummy_on_client_close(int cfd, struct omnisu_sig_reaper *reaper, void *udata)
 {
     size_t *cnt = (size_t *)udata;
     (void)reaper;
@@ -8038,7 +8038,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
     char root_dir[220];
     int fd_before = count_open_fds();
 
-    if (env_tmp && env_tmp[0] == '/' && !unisu_stage_path_is_forbidden_tmp(env_tmp)) {
+    if (env_tmp && env_tmp[0] == '/' && !omnisu_stage_path_is_forbidden_tmp(env_tmp)) {
         safe_base = env_tmp;
     } else {
         CHECK(getcwd(cwd_buf, sizeof(cwd_buf)) != NULL);
@@ -8052,8 +8052,8 @@ static void test_wave3c1_4p1_userspace_closure(void)
     {
         char prof_p[280], key_p[280], lock_p[300];
         struct w3c1_kstore_mock mock;
-        struct unisu_profile_tx_ops ops;
-        struct unisu_app_profile got[16];
+        struct omnisu_profile_tx_ops ops;
+        struct omnisu_app_profile got[16];
         uint32_t out_n = 0U;
 
         snprintf(prof_p, sizeof(prof_p), "%s/p06_mt.conf", root_dir);
@@ -8083,10 +8083,10 @@ static void test_wave3c1_4p1_userspace_closure(void)
             CHECK(mock.kseq_len == 80U && mock.dseq_len == 80U);
             for (size_t k = 0U; k < 80U; k++)
                 CHECK(mock.kseq[k] == mock.dseq[k]);
-            CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0);
+            CHECK(omnisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0);
             CHECK(out_n == 1U);
             CHECK(mock.has_entry);
-            CHECK(memcmp(&mock.entry, &got[0], sizeof(struct unisu_app_profile)) == 0);
+            CHECK(memcmp(&mock.entry, &got[0], sizeof(struct omnisu_app_profile)) == 0);
         }
 
         /* 6.2: Set failure compensation (new UID rollback, existing UID restore, DESYNCED, corrupt fail-closed) */
@@ -8098,8 +8098,8 @@ static void test_wave3c1_4p1_userspace_closure(void)
         ops.save_conf_fn = w3c1_kmock_save;
         ops.udata = &mock;
         {
-            struct unisu_app_profile p1, p2;
-            struct unisu_profile_tx_result tr;
+            struct omnisu_app_profile p1, p2;
+            struct omnisu_profile_tx_result tr;
 
             (void)unlink(prof_p);
             (void)unlink(lock_p);
@@ -8112,45 +8112,45 @@ static void test_wave3c1_4p1_userspace_closure(void)
             mock.inject_delete_rc = 0;
 
             memset(&p1, 0, sizeof(p1));
-            p1.version = UNISU_ABI_VERSION;
+            p1.version = OMNISU_ABI_VERSION;
             p1.app_uid = 61003U;
-            p1.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            p1.flags = OMNISU_PROF_FLAG_ALLOW_SU;
             p1.capabilities = 0x1111ULL;
-            strcpy(p1.bundle_name, "com.uniohos.v1");
-            strcpy(p1.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+            strcpy(p1.bundle_name, "org.omnisu.v1");
+            strcpy(p1.selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN);
 
             /* New UID persist fail -> kernel compensated back via delete */
-            CHECK(unisu_profile_tx_set(prof_p, key_p, &p1, false, &ops, &tr) == -EIO);
+            CHECK(omnisu_profile_tx_set(prof_p, key_p, &p1, false, &ops, &tr) == -EIO);
             CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0);
-            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && !mock.has_entry);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_ROLLED_BACK && !mock.has_entry);
 
             /* Normal v1 commit succeeds */
             mock.inject_save_rc = 0;
-            CHECK(unisu_profile_tx_set(prof_p, key_p, &p1, false, &ops, &tr) == 0);
-            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED && mock.has_entry && mock.entry.capabilities == 0x1111ULL);
+            CHECK(omnisu_profile_tx_set(prof_p, key_p, &p1, false, &ops, &tr) == 0);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_SYNCED && mock.has_entry && mock.entry.capabilities == 0x1111ULL);
 
             /* Update v1->v2 persist fail -> kernel compensated back to v1 */
             p2 = p1;
             p2.capabilities = 0x2222ULL;
-            strcpy(p2.bundle_name, "com.uniohos.v2");
+            strcpy(p2.bundle_name, "org.omnisu.v2");
             mock.inject_save_rc = -EIO;
-            CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EIO);
-            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0 && tr.sync_state == UNISU_PROF_TX_ROLLED_BACK);
+            CHECK(omnisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0 && tr.sync_state == OMNISU_PROF_TX_ROLLED_BACK);
             CHECK(mock.has_entry && mock.entry.capabilities == 0x1111ULL &&
-                  strcmp(mock.entry.bundle_name, "com.uniohos.v1") == 0);
+                  strcmp(mock.entry.bundle_name, "org.omnisu.v1") == 0);
 
             /* Promote existing non-manager UID to first manager, fail persist -> reset manager_uid & restore v1 */
             CHECK(mock.manager_uid == ~0U);
-            CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, true, &ops, &tr) == -EIO);
-            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0 && tr.sync_state == UNISU_PROF_TX_ROLLED_BACK);
+            CHECK(omnisu_profile_tx_set(prof_p, key_p, &p2, true, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == 0 && tr.sync_state == OMNISU_PROF_TX_ROLLED_BACK);
             CHECK(mock.manager_uid == ~0U && mock.has_entry && mock.entry.capabilities == 0x1111ULL);
 
             /* Persist fail AND compensation fail -> honest DESYNCED */
             mock.upsert_calls = 0;
             mock.inject_upsert_fail_after = 1;
             mock.inject_upsert_rc = -EACCES;
-            CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EIO);
-            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == -EACCES && tr.sync_state == UNISU_PROF_TX_DESYNCED);
+            CHECK(omnisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EIO);
+            CHECK(tr.primary_rc == -EIO && tr.rollback_rc == -EACCES && tr.sync_state == OMNISU_PROF_TX_DESYNCED);
             mock.inject_upsert_rc = 0;
             mock.inject_upsert_fail_after = 0;
             mock.inject_save_rc = 0;
@@ -8164,15 +8164,15 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 byte0 ^= 0x55U;
                 CHECK(pwrite(pfd, &byte0, 1U, 50) == 1);
                 close(pfd);
-                CHECK(unisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EBADMSG);
+                CHECK(omnisu_profile_tx_set(prof_p, key_p, &p2, false, &ops, &tr) == -EBADMSG);
                 CHECK(mock.upsert_calls == before_up);
             }
         }
 
         /* 6.3: Delete persist failure compensation + kernel -ENOENT idempotent disk cleanup retry */
         {
-            struct unisu_app_profile p;
-            struct unisu_profile_tx_result tr;
+            struct omnisu_app_profile p;
+            struct omnisu_profile_tx_result tr;
 
             (void)unlink(prof_p);
             (void)unlink(lock_p);
@@ -8184,44 +8184,44 @@ static void test_wave3c1_4p1_userspace_closure(void)
             mock.inject_delete_rc = 0;
 
             memset(&p, 0, sizeof(p));
-            p.version = UNISU_ABI_VERSION;
+            p.version = OMNISU_ABI_VERSION;
             p.app_uid = 61004U;
-            p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            p.flags = OMNISU_PROF_FLAG_ALLOW_SU;
             p.capabilities = 0x4444ULL;
-            strcpy(p.bundle_name, "com.uniohos.del");
-            strcpy(p.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
-            CHECK(unisu_profile_tx_set(prof_p, key_p, &p, false, &ops, &tr) == 0);
+            strcpy(p.bundle_name, "org.omnisu.del");
+            strcpy(p.selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN);
+            CHECK(omnisu_profile_tx_set(prof_p, key_p, &p, false, &ops, &tr) == 0);
 
             /* 6.3a: Delete persist fail with working kernel compensation -> ROLLED_BACK */
             mock.inject_save_rc = -EIO;
-            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
-            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 && mock.has_entry);
+            CHECK(omnisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 && mock.has_entry);
 
             /* 6.3b: Kernel delete succeeds, persist fails AND compensation fails -> DESYNCED (stale on disk!) */
             mock.inject_upsert_rc = -EACCES;
             mock.inject_upsert_fail_after = 0;
-            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
+            CHECK(omnisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
             CHECK(tr.kernel_updated && !mock.has_entry);
-            CHECK(tr.sync_state == UNISU_PROF_TX_DESYNCED && tr.rollback_rc == -EACCES);
-            CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0 && out_n == 1U);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_DESYNCED && tr.rollback_rc == -EACCES);
+            CHECK(omnisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0 && out_n == 1U);
 
             /* 6.3c: Retry delete while disk still fails: kernel returns -ENOENT, MUST NOT exit early */
             mock.inject_upsert_rc = 0;
-            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
+            CHECK(omnisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == -EIO);
             CHECK(tr.kernel_already_absent && tr.disk_had_entry && !tr.disk_updated);
-            CHECK(tr.sync_state == UNISU_PROF_TX_DESYNCED);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_DESYNCED);
 
             /* 6.3d: Disk recovers -> retry delete gets kernel -ENOENT, cleans stale disk entry, returns 0! */
             mock.inject_save_rc = 0;
-            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == 0);
+            CHECK(omnisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == 0);
             CHECK(tr.kernel_already_absent && tr.disk_had_entry && tr.disk_updated);
-            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED);
-            CHECK(unisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0 && out_n == 0U);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_SYNCED);
+            CHECK(omnisu_profiles_conf_load(prof_p, key_p, got, 16U, &out_n) == 0 && out_n == 0U);
 
             /* 6.3e: Both kernel and disk now confirm absence -> idempotent return 0 */
-            CHECK(unisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == 0);
+            CHECK(omnisu_profile_tx_delete(prof_p, key_p, 61004U, &ops, &tr) == 0);
             CHECK(tr.kernel_already_absent && !tr.disk_had_entry && !tr.disk_updated);
-            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_SYNCED);
         }
         pthread_mutex_destroy(&mock.mu);
 
@@ -8229,7 +8229,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
         {
             char mp_prof[280], mp_key[280];
             struct w3c1_mp_shm *shm;
-            struct unisu_profile_tx_ops mops;
+            struct omnisu_profile_tx_ops mops;
             pid_t cpid;
             int wst = 0;
 
@@ -8250,37 +8250,37 @@ static void test_wave3c1_4p1_userspace_closure(void)
             CHECK(cpid >= 0);
             if (cpid == 0) {
                 for (uint32_t i = 0U; i < 20U; i++) {
-                    struct unisu_app_profile p;
-                    struct unisu_profile_tx_result tr;
+                    struct omnisu_app_profile p;
+                    struct omnisu_profile_tx_result tr;
                     memset(&p, 0, sizeof(p));
-                    p.version = UNISU_ABI_VERSION;
+                    p.version = OMNISU_ABI_VERSION;
                     p.app_uid = 61002U;
-                    p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+                    p.flags = OMNISU_PROF_FLAG_ALLOW_SU;
                     p.capabilities = 0x20000ULL | (uint64_t)(i + 1U);
-                    snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.child.%u", i);
-                    snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
-                    if (unisu_profile_tx_set(mp_prof, mp_key, &p, false, &mops, &tr) != 0)
+                    snprintf(p.bundle_name, sizeof(p.bundle_name), "org.omnisu.child.%u", i);
+                    snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
+                    if (omnisu_profile_tx_set(mp_prof, mp_key, &p, false, &mops, &tr) != 0)
                         _exit(2);
                 }
                 _exit(0);
             }
             for (uint32_t i = 0U; i < 20U; i++) {
-                struct unisu_app_profile p;
-                struct unisu_profile_tx_result tr;
+                struct omnisu_app_profile p;
+                struct omnisu_profile_tx_result tr;
                 memset(&p, 0, sizeof(p));
-                p.version = UNISU_ABI_VERSION;
+                p.version = OMNISU_ABI_VERSION;
                 p.app_uid = 61002U;
-                p.flags = UNISU_PROF_FLAG_ALLOW_SU;
+                p.flags = OMNISU_PROF_FLAG_ALLOW_SU;
                 p.capabilities = 0x10000ULL | (uint64_t)(i + 1U);
-                snprintf(p.bundle_name, sizeof(p.bundle_name), "com.uniohos.parent.%u", i);
-                snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
-                CHECK(unisu_profile_tx_set(mp_prof, mp_key, &p, false, &mops, &tr) == 0);
+                snprintf(p.bundle_name, sizeof(p.bundle_name), "org.omnisu.parent.%u", i);
+                snprintf(p.selinux_domain, sizeof(p.selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
+                CHECK(omnisu_profile_tx_set(mp_prof, mp_key, &p, false, &mops, &tr) == 0);
             }
             CHECK(waitpid(cpid, &wst, 0) == cpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
             CHECK(shm->kseq_len == 40U && shm->dseq_len == 40U);
             for (uint32_t k = 0U; k < 40U; k++)
                 CHECK(shm->kseq[k] == shm->dseq[k]);
-            CHECK(unisu_profiles_conf_load(mp_prof, mp_key, got, 16U, &out_n) == 0 && out_n == 1U);
+            CHECK(omnisu_profiles_conf_load(mp_prof, mp_key, got, 16U, &out_n) == 0 && out_n == 1U);
             CHECK(shm->has_entry == 1U && memcmp(&shm->entry, &got[0], sizeof(got[0])) == 0);
             (void)munmap(shm, sizeof(*shm));
         }
@@ -8289,10 +8289,10 @@ static void test_wave3c1_4p1_userspace_closure(void)
         {
             char r_prof[280], r_key[280], r_lock[300];
             struct w3c2_restore_race_mock rmock;
-            struct unisu_profile_tx_ops sops, rops;
-            struct unisu_app_profile p1, p2;
-            struct unisu_profile_tx_result tr;
-            struct unisu_profile_restore_result rr;
+            struct omnisu_profile_tx_ops sops, rops;
+            struct omnisu_app_profile p1, p2;
+            struct omnisu_profile_tx_result tr;
+            struct omnisu_profile_restore_result rr;
 
             snprintf(r_prof, sizeof(r_prof), "%s/p06_rst.conf", root_dir);
             snprintf(r_key, sizeof(r_key), "%s/p06_rst.key", root_dir);
@@ -8315,19 +8315,19 @@ static void test_wave3c1_4p1_userspace_closure(void)
             rops.udata = &rmock;
 
             memset(&p1, 0, sizeof(p1));
-            p1.version = UNISU_ABI_VERSION;
+            p1.version = OMNISU_ABI_VERSION;
             p1.app_uid = 61005U;
-            p1.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            p1.flags = OMNISU_PROF_FLAG_ALLOW_SU;
             p1.capabilities = 0x1111ULL;
-            strcpy(p1.bundle_name, "com.uniohos.rst.v1");
-            strcpy(p1.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+            strcpy(p1.bundle_name, "org.omnisu.rst.v1");
+            strcpy(p1.selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN);
 
             p2 = p1;
             p2.capabilities = 0x2222ULL;
-            strcpy(p2.bundle_name, "com.uniohos.rst.v2");
+            strcpy(p2.bundle_name, "org.omnisu.rst.v2");
 
             /* 6.5a: Deterministic Set (v1->v2) holds flock before disk commit while Restore launches -> Restore waits and sees v2 */
-            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            CHECK(omnisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
             rmock.mode = 1;
             rmock.phase1_reached = false;
             rmock.peer_launching = false;
@@ -8371,13 +8371,13 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 CHECK(rmock.set_kernel_seq > 0ULL && rmock.set_kernel_seq < rmock.set_save_seq &&
                       rmock.set_save_seq < rmock.restore_replay_seq);
                 CHECK(rmock.has_entry && rmock.entry.capabilities == 0x2222ULL);
-                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 &&
+                CHECK(omnisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 &&
                       out_n == 1U && got[0].capabilities == 0x2222ULL);
             }
 
             /* 6.5b: Deterministic Restore holds flock mid-replay (v1) while Set (v1->v2) launches -> Set waits, kernel ends at v2 */
             rmock.mode = 0;
-            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            CHECK(omnisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
             rmock.mode = 2;
             rmock.phase1_reached = false;
             rmock.peer_launching = false;
@@ -8418,13 +8418,13 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 CHECK(rmock.restore_replay_seq > 0ULL && rmock.restore_replay_seq < rmock.set_kernel_seq &&
                       rmock.set_kernel_seq < rmock.set_save_seq);
                 CHECK(rmock.has_entry && rmock.entry.capabilities == 0x2222ULL);
-                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 &&
+                CHECK(omnisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 &&
                       out_n == 1U && got[0].capabilities == 0x2222ULL);
             }
 
             /* 6.6a: Deterministic Delete holds flock after kernel delete & before disk save while Restore launches -> 0 stale resurrection */
             rmock.mode = 0;
-            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            CHECK(omnisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
             rmock.mode = 3;
             rmock.phase1_reached = false;
             rmock.peer_launching = false;
@@ -8465,12 +8465,12 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 CHECK(rmock.restore_upsert_calls == 0 && rmock.stale_restore_overwrites == 0);
                 CHECK(rmock.del_kernel_seq > 0ULL && rmock.del_kernel_seq < rmock.del_save_seq);
                 CHECK(!rmock.has_entry);
-                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 && out_n == 0U);
+                CHECK(omnisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 && out_n == 0U);
             }
 
             /* 6.6b: Deterministic Restore holds flock mid-replay while Delete launches -> Delete runs strictly after Restore */
             rmock.mode = 0;
-            CHECK(unisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
+            CHECK(omnisu_profile_tx_set(r_prof, r_key, &p1, false, &sops, &tr) == 0);
             rmock.mode = 2;
             rmock.phase1_reached = false;
             rmock.peer_launching = false;
@@ -8510,7 +8510,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 CHECK(rmock.restore_replay_seq > 0ULL && rmock.restore_replay_seq < rmock.del_kernel_seq &&
                       rmock.del_kernel_seq < rmock.del_save_seq);
                 CHECK(!rmock.has_entry);
-                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 && out_n == 0U);
+                CHECK(omnisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0 && out_n == 0U);
             }
 
             /* 6.7: 3-thread concurrent Set + Delete + Restore stress on same UID -> 0 stale overwrites & final kernel == disk */
@@ -8527,7 +8527,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
             {
                 pthread_t thrs[3];
                 struct w3c2_restore_thr_arg a[3];
-                struct unisu_app_profile base_p = p1;
+                struct omnisu_app_profile base_p = p1;
                 base_p.app_uid = 61006U;
                 memset(a, 0, sizeof(a));
                 for (int k = 0; k < 3; k++) {
@@ -8545,7 +8545,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
                     CHECK(a[k].rc == 0);
                 }
                 CHECK(rmock.stale_restore_overwrites == 0);
-                CHECK(unisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0);
+                CHECK(omnisu_profiles_conf_load(r_prof, r_key, got, 16U, &out_n) == 0);
                 if (out_n == 0U) {
                     CHECK(!rmock.has_entry);
                 } else {
@@ -8561,24 +8561,24 @@ static void test_wave3c1_4p1_userspace_closure(void)
             (void)unlink(r_prof);
             (void)unlink(r_lock);
             {
-                struct unisu_app_profile pa = p1, pb = p2;
+                struct omnisu_app_profile pa = p1, pb = p2;
                 pa.app_uid = 61007U;
                 pb.app_uid = 61008U;
-                CHECK(unisu_profile_tx_set(r_prof, r_key, &pa, false, &sops, &tr) == 0);
-                CHECK(unisu_profile_tx_set(r_prof, r_key, &pb, false, &sops, &tr) == 0);
+                CHECK(omnisu_profile_tx_set(r_prof, r_key, &pa, false, &sops, &tr) == 0);
+                CHECK(omnisu_profile_tx_set(r_prof, r_key, &pb, false, &sops, &tr) == 0);
 
                 /* Symlink at .lock -> -ELOOP, zero replay calls */
                 rmock.restore_upsert_calls = 0;
                 CHECK(unlink(r_lock) == 0);
                 CHECK(symlink("/nonexistent_w3c2_lock_target", r_lock) == 0);
-                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -ELOOP);
+                CHECK(omnisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -ELOOP);
                 CHECK(!rr.lock_acquired && rr.loaded_count == 0U && rr.applied_count == 0U);
                 CHECK(!rr.failed_during_replay && rmock.restore_upsert_calls == 0);
 
                 /* Directory at .lock -> -EISDIR, zero replay calls */
                 CHECK(unlink(r_lock) == 0);
                 CHECK(mkdir(r_lock, 0700) == 0);
-                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -EISDIR);
+                CHECK(omnisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -EISDIR);
                 CHECK(!rr.lock_acquired && rr.loaded_count == 0U && rr.applied_count == 0U);
                 CHECK(!rr.failed_during_replay && rmock.restore_upsert_calls == 0);
                 CHECK(rmdir(r_lock) == 0);
@@ -8587,14 +8587,14 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 rmock.restore_upsert_calls = 0;
                 rmock.inject_restore_fail_at = 2;
                 rmock.inject_restore_rc = -EACCES;
-                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -EACCES);
+                CHECK(omnisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == -EACCES);
                 CHECK(rr.lock_acquired && rr.loaded_count == 2U && rr.applied_count == 1U);
                 CHECK(rr.failed_during_replay && rr.failed_uid == 61008U);
 
                 rmock.inject_restore_fail_at = 0;
                 rmock.inject_restore_rc = 0;
                 rmock.restore_upsert_calls = 0;
-                CHECK(unisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == 0);
+                CHECK(omnisu_profile_tx_restore(r_prof, r_key, &rops, &rr) == 0);
                 CHECK(rr.lock_acquired && rr.loaded_count == 2U && rr.applied_count == 2U && !rr.failed_during_replay);
             }
 
@@ -8605,12 +8605,12 @@ static void test_wave3c1_4p1_userspace_closure(void)
 
     /* ==================== P1-08: Bounded accept4() batch + flood reaping + timely stop ==================== */
     {
-        struct unisu_sig_reaper reaper;
+        struct omnisu_sig_reaper reaper;
         struct sockaddr_un addr;
         socklen_t addr_len;
         int srv_fd;
 
-        /* 8.1: Verify single poll step caps accept4() at UNISU_DAEMON_ACCEPT_BATCH_MAX (8) */
+        /* 8.1: Verify single poll step caps accept4() at OMNISU_DAEMON_ACCEPT_BATCH_MAX (8) */
         srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         CHECK(srv_fd >= 0);
         memset(&addr, 0, sizeof(addr));
@@ -8618,17 +8618,17 @@ static void test_wave3c1_4p1_userspace_closure(void)
         addr.sun_path[0] = '\0';
         {
             int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1U,
-                             "unisu_w3c1_p108_cap_%d", (int)getpid());
+                             "omnisu_w3c1_p108_cap_%d", (int)getpid());
             CHECK(n > 0);
             addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + (size_t)n);
         }
         CHECK(bind(srv_fd, (struct sockaddr *)&addr, addr_len) == 0);
         CHECK(listen(srv_fd, 64) == 0);
-        CHECK(unisu_reaper_init(&reaper) == 0);
+        CHECK(omnisu_reaper_init(&reaper) == 0);
 
         {
             int cli_fds[20];
-            struct unisu_daemon_loop_stats st;
+            struct omnisu_daemon_loop_stats st;
             size_t accepted_cnt = 0U;
 
             for (int k = 0; k < 20; k++) {
@@ -8637,16 +8637,16 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 CHECK(connect(cli_fds[k], (struct sockaddr *)&addr, addr_len) == 0);
             }
             memset(&st, 0, sizeof(st));
-            CHECK(unisu_daemon_poll_step(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
+            CHECK(omnisu_daemon_poll_step(srv_fd, &reaper, OMNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
                                          w3c1_dummy_on_client_close, &accepted_cnt, &st) == 0);
-            CHECK(accepted_cnt == UNISU_DAEMON_ACCEPT_BATCH_MAX);
-            CHECK(st.accepted_conns == UNISU_DAEMON_ACCEPT_BATCH_MAX && st.batch_capped_rounds == 1U);
+            CHECK(accepted_cnt == OMNISU_DAEMON_ACCEPT_BATCH_MAX);
+            CHECK(st.accepted_conns == OMNISU_DAEMON_ACCEPT_BATCH_MAX && st.batch_capped_rounds == 1U);
 
             /* Second step accepts next 8, third step drains final 4 */
-            CHECK(unisu_daemon_poll_step(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
+            CHECK(omnisu_daemon_poll_step(srv_fd, &reaper, OMNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
                                          w3c1_dummy_on_client_close, &accepted_cnt, &st) == 0);
             CHECK(accepted_cnt == 16U && st.batch_capped_rounds == 2U);
-            CHECK(unisu_daemon_poll_step(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
+            CHECK(omnisu_daemon_poll_step(srv_fd, &reaper, OMNISU_DAEMON_ACCEPT_BATCH_MAX, 500,
                                          w3c1_dummy_on_client_close, &accepted_cnt, &st) == 0);
             CHECK(accepted_cnt == 20U && st.batch_capped_rounds == 2U);
 
@@ -8657,7 +8657,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
         /* 8.2: Sustained concurrent connection flood + rapid worker exits + SIGTERM interruption -> 0 zombies */
         {
             struct w3c1_daemon_flood_ctx fctx;
-            struct unisu_daemon_loop_stats st;
+            struct omnisu_daemon_loop_stats st;
             int ready_pipe[2] = { -1, -1 };
             char ready_ch = 0;
             ssize_t r_ig;
@@ -8667,7 +8667,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
             memset(&st, 0, sizeof(st));
             fctx.srv_fd = srv_fd;
             fctx.stop_at_accepted = 24U;
-            g_unisu_reaper_stop = 0;
+            g_omnisu_reaper_stop = 0;
 
             CHECK(pipe2(ready_pipe, O_CLOEXEC) == 0);
             flood_pid = fork();
@@ -8677,7 +8677,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
                 int nopen = 0;
                 char go = 'G';
                 ssize_t w_ig;
-                unisu_reaper_after_fork_child(&reaper);
+                omnisu_reaper_after_fork_child(&reaper);
                 close(srv_fd);
                 close(ready_pipe[0]);
                 /* Pre-queue 48 concurrent connections so srv_fd stays continuously saturated */
@@ -8707,9 +8707,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
             close(ready_pipe[0]);
             CHECK(r_ig == 1 && ready_ch == 'G');
 
-            CHECK(unisu_daemon_run_loop(srv_fd, &reaper, UNISU_DAEMON_ACCEPT_BATCH_MAX,
+            CHECK(omnisu_daemon_run_loop(srv_fd, &reaper, OMNISU_DAEMON_ACCEPT_BATCH_MAX,
                                         w3c1_flood_on_client, &fctx, &st) == 0);
-            CHECK(g_unisu_reaper_stop == 1);
+            CHECK(g_omnisu_reaper_stop == 1);
             CHECK(st.accepted_conns == 24U);
             CHECK(st.batch_capped_rounds >= 2U);
             /* Must have already reaped exited workers during the sustained flood (no starvation) */
@@ -8720,7 +8720,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
             srv_fd = -1;
             for (int w = 0; w < 200; w++) {
                 bool any_alive = false;
-                (void)unisu_reaper_drain_and_reap(&reaper);
+                (void)omnisu_reaper_drain_and_reap(&reaper);
                 if (kill(flood_pid, 0) == 0 || errno != ESRCH)
                     any_alive = true;
                 for (size_t k = 0U; k < fctx.spawned; k++) {
@@ -8731,8 +8731,8 @@ static void test_wave3c1_4p1_userspace_closure(void)
                     break;
                 usleep(5000);
             }
-            unisu_reaper_destroy(&reaper);
-            g_unisu_reaper_stop = 0;
+            omnisu_reaper_destroy(&reaper);
+            g_omnisu_reaper_stop = 0;
 
             CHECK(kill(flood_pid, 0) != 0 && errno == ESRCH);
             for (size_t k = 0U; k < fctx.spawned; k++)
@@ -8749,19 +8749,19 @@ static void test_wave3c1_4p1_userspace_closure(void)
         int out_fd = 99;
 
         om.ret_val = -ENOENT;
-        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
+        CHECK(p2_open_ctl_checked("/dev/omnisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
         om.ret_val = -ENOSYS;
-        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
+        CHECK(p2_open_ctl_checked("/dev/omnisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
         om.ret_val = -EINVAL;
-        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
+        CHECK(p2_open_ctl_checked("/dev/omnisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == 0 && out_fd == -1);
 
         /* Non-absence system errors MUST fail closed even on default control channel */
         om.ret_val = -EACCES;
-        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EACCES && out_fd == -1);
+        CHECK(p2_open_ctl_checked("/dev/omnisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EACCES && out_fd == -1);
         om.ret_val = -EIO;
-        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EIO && out_fd == -1);
+        CHECK(p2_open_ctl_checked("/dev/omnisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EIO && out_fd == -1);
         om.ret_val = -EMFILE;
-        CHECK(p2_open_ctl_checked("/dev/unisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EMFILE && out_fd == -1);
+        CHECK(p2_open_ctl_checked("/dev/omnisu_ctl", false, w3c1_ctl_open_cb, &om, &out_fd) == -EMFILE && out_fd == -1);
 
         /* Explicit --dev MUST fail on -ENOENT too */
         om.ret_val = -ENOENT;
@@ -8815,9 +8815,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
             fs.stat_fail_substr = "/vendor";
             fs.stat_fail_rc = -EACCES;
             ctx->mod_count = 1U;
-            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
             ctx->ctl_fd = -1;
             ctx->ops = &ops;
             CHECK(p2_apply_part_roots_checked(ctx) == -EACCES);
@@ -8830,9 +8830,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
             fs.stat_fail_substr = "sub_ovl";
             fs.stat_fail_rc = -EACCES;
             ctx->mod_count = 1U;
-            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
             ctx->ctl_fd = -1;
             ctx->ops = &ops;
             CHECK(p2_mount_subtree_checked(ctx, "system") == -EACCES);
@@ -8844,9 +8844,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
             fs.access_fail_substr = "a.conf";
             fs.access_fail_rc = -EACCES;
             ctx->mod_count = 1U;
-            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
             ctx->ctl_fd = -1;
             ctx->ops = &ops;
             CHECK(p2_mount_subtree_checked(ctx, "system") == -EACCES);
@@ -8871,9 +8871,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
             memset(ctx, 0, sizeof(*ctx));
             memset(&fs, 0, sizeof(fs));
             ctx->mod_count = 1U;
-            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
             ctx->ctl_fd = -1;
             ctx->ops = &ops;
             CHECK(p2_mount_subtree_checked(ctx, "system") == 0);
@@ -8915,9 +8915,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
             fs.umount_fail_substr = "/";
             fs.umount_fail_rc = -EPERM;
             ctx->mod_count = 1U;
-            CHECK(unisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
-            CHECK(unisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->mod_paths[0], sizeof(ctx->mod_paths[0]), mod_dir) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->sys_root, sizeof(ctx->sys_root), sys_root) == 0);
+            CHECK(omnisu_copy_cstr_exact(ctx->stage_root, sizeof(ctx->stage_root), stage_root) == 0);
             ctx->ctl_fd = -1;
             ctx->ops = &ops;
             CHECK(p2_mount_subtree_checked(ctx, "system") == -EROFS);
@@ -8935,9 +8935,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
     {
         char img_p[250], man_p[250], mnt_p[250];
         uint8_t img_bytes[8192];
-        struct unisu_stage_manifest_v1 man;
-        struct unisu_stage_test_ops tops;
-        struct unisu_stage_mount_status st;
+        struct omnisu_stage_manifest_v1 man;
+        struct omnisu_stage_test_ops tops;
+        struct omnisu_stage_mount_status st;
 
         snprintf(img_p, sizeof(img_p), "%s/st10.erofs", root_dir);
         snprintf(man_p, sizeof(man_p), "%s/st10.man", root_dir);
@@ -8958,13 +8958,13 @@ static void test_wave3c1_4p1_userspace_closure(void)
             CHECK(chmod(img_p, 0444) == 0);
         }
         memset(&man, 0, sizeof(man));
-        man.magic = UNISU_STAGE_MANIFEST_MAGIC;
-        man.version = UNISU_STAGE_MANIFEST_VERSION;
-        man.flags = UNISU_STAGE_FLAG_STRICT_RO;
+        man.magic = OMNISU_STAGE_MANIFEST_MAGIC;
+        man.version = OMNISU_STAGE_MANIFEST_VERSION;
+        man.flags = OMNISU_STAGE_FLAG_STRICT_RO;
         man.image_size = sizeof(img_bytes);
         man.file_count = 1U;
-        unisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
-        CHECK(unisu_stage_manifest_save(man_p, NULL, &man) == 0);
+        omnisu_sha256(img_bytes, sizeof(img_bytes), man.image_sha256);
+        CHECK(omnisu_stage_manifest_save(man_p, NULL, &man) == 0);
 
         memset(&tops, 0, sizeof(tops));
         tops.flock_fn = w3c_stage_mock_flock;
@@ -8973,7 +8973,7 @@ static void test_wave3c1_4p1_userspace_closure(void)
         tops.umount2_fn = w3c_stage_mock_umount2;
         tops.count_mounts_fn = w3c_stage_mock_count_mounts;
         tops.ctl_reg_fn = w3c_stage_mock_ctl_reg;
-        unisu_stage_test_set_ops(&tops);
+        omnisu_stage_test_set_ops(&tops);
 
         /* 10.1: mcnt < 0 + umount succeeds but post-verify mountinfo still fails -> INDETERMINATE */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -8981,11 +8981,11 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_mounts_seq[1] = -EIO;
         g_w3c_stage_st.count_mounts_seq[2] = -EIO;
         g_w3c_stage_st.count_mounts_len = 3;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
         CHECK(st.primary_rc == -EIO && st.rollback_rc == -EIO);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_MOUNTINFO_READ && st.rollback_umount_attempted);
-        CHECK(strcmp(unisu_stage_rollback_state_name(st.rollback_state), "INDETERMINATE") == 0);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_INDETERMINATE);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_MOUNTINFO_READ && st.rollback_umount_attempted);
+        CHECK(strcmp(omnisu_stage_rollback_state_name(st.rollback_state), "INDETERMINATE") == 0);
 
         /* 10.2: mcnt < 0 + umount FAILS (-EPERM) -> RESIDUAL (rollback error preserved!) */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -8993,9 +8993,9 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_mounts_seq[1] = -EIO;
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.umount0_errno = EPERM;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
         CHECK(st.primary_rc == -EIO && st.rollback_rc == -EPERM);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL && st.rollback_umount_attempted);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_RESIDUAL && st.rollback_umount_attempted);
 
         /* 10.3: mcnt < 0 + umount succeeds AND post-verify mountinfo recovers to 0 -> CLEANED */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9003,19 +9003,19 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_mounts_seq[1] = -EIO;
         g_w3c_stage_st.count_mounts_seq[2] = 0;
         g_w3c_stage_st.count_mounts_len = 3;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
-        CHECK(st.primary_rc == -EIO && st.rollback_rc == 0 && st.rollback_state == UNISU_STAGE_RB_CLEANED);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(st.primary_rc == -EIO && st.rollback_rc == 0 && st.rollback_state == OMNISU_STAGE_RB_CLEANED);
 
         /* 10.4: mcnt == 0 after mount() succeeded -> INDETERMINATE (unobserved, no blind umount) */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
         g_w3c_stage_st.count_mounts_seq[0] = 0;
         g_w3c_stage_st.count_mounts_seq[1] = 0;
         g_w3c_stage_st.count_mounts_len = 2;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
         CHECK(st.primary_rc == -EIO && st.rollback_rc == 0);
         CHECK(st.observed_mount_count == 0 && !st.rollback_umount_attempted && g_w3c_stage_st.umount_calls == 0);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_INDETERMINATE);
 
         /* 10.5: mcnt > 1 with FOREIGN top device -> MUST NOT umount foreign mount, report RESIDUAL */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9024,11 +9024,11 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop_foreign");
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EBUSY);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EBUSY);
         CHECK(g_w3c_stage_st.umount_calls == 0 && !st.rollback_umount_attempted);
         CHECK(st.foreign_top_mount && st.primary_rc == -EBUSY && st.rollback_rc == -EPERM);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_RESIDUAL);
         CHECK(strcmp(st.observed_top_dev, "/dev/loop_foreign") == 0);
 
         /* 10.6: mcnt > 1 with OUR top device -> safely unmounts top mount and verifies depth dropped -> CLEANED */
@@ -9040,10 +9040,10 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev_seq[1], "/dev/loop99");
         strcpy(g_w3c_stage_st.count_dev_seq[2], "/dev/loop_under");
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EBUSY);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EBUSY);
         CHECK(g_w3c_stage_st.umount_calls == 1 && st.rollback_umount_attempted && !st.foreign_top_mount);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP);
-        CHECK(st.rollback_rc == 0 && st.rollback_state == UNISU_STAGE_RB_CLEANED);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP);
+        CHECK(st.rollback_rc == 0 && st.rollback_state == OMNISU_STAGE_RB_CLEANED);
 
         /* 10.7: mcnt == 1 but device mismatch -> MUST NOT blind-umount foreign device, report RESIDUAL */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9052,11 +9052,11 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_mounts_len = 2;
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop_other");
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -EIO);
         CHECK(g_w3c_stage_st.umount_calls == 0 && !st.rollback_umount_attempted);
         CHECK(st.foreign_top_mount && st.primary_rc == -EIO && st.rollback_rc == -EPERM);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_RESIDUAL);
 
         /* 10.8: Kernel registration fails (-ENOSPC) AND rollback umount fails (-EACCES) -> both errors preserved + RESIDUAL */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9067,11 +9067,11 @@ static void test_wave3c1_4p1_userspace_closure(void)
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
         g_w3c_stage_st.umount0_errno = EACCES;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
         CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked && !g_w3c_stage_st.lock_held);
         CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EACCES);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_CTL_REGISTER);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_CTL_REGISTER);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_RESIDUAL);
 
         /* 10.9: Kernel registration fails (-ENOSPC), umount succeeds, post-verify confirms 0 -> CLEANED */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9082,8 +9082,8 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
-        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == 0 && st.rollback_state == UNISU_STAGE_RB_CLEANED);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == 0 && st.rollback_state == OMNISU_STAGE_RB_CLEANED);
 
         /* 10.10: Kernel registration fails (-ENOSPC), umount returns 0 but mount still present -> RESIDUAL */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9094,8 +9094,8 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.count_ro_erofs = true;
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
-        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EBUSY && st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EBUSY && st.rollback_state == OMNISU_STAGE_RB_RESIDUAL);
 
         /* 10.11: Kernel registration fails (-ENOSPC) + rollback umount returns -EINVAL + recheck mcnt==0 -> preserve BOTH errors & INDETERMINATE (never CLEANED) */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9107,13 +9107,13 @@ static void test_wave3c1_4p1_userspace_closure(void)
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
         g_w3c_stage_st.umount0_errno = EINVAL;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
         CHECK(g_w3c_stage_st.umount_calls == 1 && g_w3c_stage_st.umount_while_locked && !g_w3c_stage_st.lock_held);
         CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL);
-        CHECK(st.fail_reason == UNISU_STAGE_FAIL_CTL_REGISTER && st.rollback_umount_attempted);
-        CHECK(st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
-        CHECK(st.rollback_state != UNISU_STAGE_RB_CLEANED);
-        CHECK(strcmp(unisu_stage_rollback_state_name(st.rollback_state), "INDETERMINATE") == 0);
+        CHECK(st.fail_reason == OMNISU_STAGE_FAIL_CTL_REGISTER && st.rollback_umount_attempted);
+        CHECK(st.rollback_state == OMNISU_STAGE_RB_INDETERMINATE);
+        CHECK(st.rollback_state != OMNISU_STAGE_RB_CLEANED);
+        CHECK(strcmp(omnisu_stage_rollback_state_name(st.rollback_state), "INDETERMINATE") == 0);
 
         /* 10.11b: Registration fails (-ENOSPC) + umount -EINVAL + recheck mcnt==1 -> preserve -EINVAL & RESIDUAL */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9125,8 +9125,8 @@ static void test_wave3c1_4p1_userspace_closure(void)
         strcpy(g_w3c_stage_st.count_dev, "/dev/loop99");
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
         g_w3c_stage_st.umount0_errno = EINVAL;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
-        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL && st.rollback_state == UNISU_STAGE_RB_RESIDUAL);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL && st.rollback_state == OMNISU_STAGE_RB_RESIDUAL);
 
         /* 10.11c: Registration fails (-ENOSPC) + umount(0) -EBUSY + umount(MNT_DETACH) -EINVAL + recheck mcnt==0 -> preserve -EINVAL & INDETERMINATE */
         memset(&g_w3c_stage_st, 0, sizeof(g_w3c_stage_st));
@@ -9139,11 +9139,11 @@ static void test_wave3c1_4p1_userspace_closure(void)
         g_w3c_stage_st.ctl_reg_rc = -ENOSPC;
         g_w3c_stage_st.umount0_errno = EBUSY;
         g_w3c_stage_st.umount_detach_errno = EINVAL;
-        CHECK(unisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
+        CHECK(omnisu_stage_erofs_mount_ex(img_p, man_p, NULL, mnt_p, NULL, true, &st) == -ENOSPC);
         CHECK(g_w3c_stage_st.umount_calls == 2);
-        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL && st.rollback_state == UNISU_STAGE_RB_INDETERMINATE);
+        CHECK(st.primary_rc == -ENOSPC && st.rollback_rc == -EINVAL && st.rollback_state == OMNISU_STAGE_RB_INDETERMINATE);
 
-        unisu_stage_test_set_ops(NULL);
+        omnisu_stage_test_set_ops(NULL);
         (void)chmod(img_p, 0644);
         (void)chmod(man_p, 0644);
     }
@@ -9525,7 +9525,7 @@ static void test_wave3c2_p1_12_13_arkposed_identity_and_tramp_gen(void)
             .record_name = "&src/main/ets/SharedSvc&",
             .method_name = "compute",
             .base_fn     = w3c2_base_mod_a,
-            .bundle_name = "com.uniohos.app",
+            .bundle_name = "org.omnisu.app",
             .class_name  = "WalletService",
             .signature   = "(number)=>number",
         };
@@ -9551,7 +9551,7 @@ static void test_wave3c2_p1_12_13_arkposed_identity_and_tramp_gen(void)
 
         /* Different bundle_name, class_name, or signature MUST each get distinct target_id */
         arkposed_method_desc_t d_pkg = d_a;
-        d_pkg.bundle_name = "com.uniohos.other";
+        d_pkg.bundle_name = "org.omnisu.other";
         d_pkg.base_fn = w3c2_base_mod_b;
         CHECK(arkposed_register_target(&d_pkg, &tid_pkg) == 0);
         CHECK(tid_pkg != tid_a && tid_pkg != tid_b);
@@ -11068,14 +11068,14 @@ static int w3c2_mock_ioctl_ctl(int fd, unsigned long req, void *arg, void *udata
     struct w3c2_ctl_mock_ctx *c = (struct w3c2_ctl_mock_ctx *)udata;
 
     CHECK(fd == 777);
-    if (req == (unsigned long)UNISU_IOC_GET_INFO) {
-        struct unisu_info_resp *info = (struct unisu_info_resp *)arg;
+    if (req == (unsigned long)OMNISU_IOC_GET_INFO) {
+        struct omnisu_info_resp *info = (struct omnisu_info_resp *)arg;
         if (c->info_err != 0) {
             errno = c->info_err;
             return -1;
         }
         memset(info, 0, sizeof(*info));
-        info->abi_version = UNISU_ABI_VERSION;
+        info->abi_version = OMNISU_ABI_VERSION;
         info->kmod_flags = 0x0FU;
         info->active_profile_count = 4U;
         info->hdc_mode = c->hdc_mode;
@@ -11084,8 +11084,8 @@ static int w3c2_mock_ioctl_ctl(int fd, unsigned long req, void *arg, void *udata
         info->audit_entry_count = 9U;
         return 0;
     }
-    if (req == (unsigned long)UNISU_IOC_GET_MOUNT_AT) {
-        struct unisu_mount_entry_req *mreq = (struct unisu_mount_entry_req *)arg;
+    if (req == (unsigned long)OMNISU_IOC_GET_MOUNT_AT) {
+        struct omnisu_mount_entry_req *mreq = (struct omnisu_mount_entry_req *)arg;
         if (c->mount_err != 0) {
             errno = c->mount_err;
             return -1;
@@ -11122,9 +11122,9 @@ static void *w3c21_scope_conc_worker(void *arg)
         snprintf(add_line, sizeof(add_line), "com.conc.t%u.i%u\ncom.conc.tmp.%u.%u\n",
                  a->tid, i, a->tid, i);
         snprintf(tmp_line, sizeof(tmp_line), "com.conc.tmp.%u.%u\n", a->tid, i);
-        if (unisu_mgr_merge_module_scope(a->mods_dir, "arkposed_core", add_line, NULL) != 0)
+        if (omnisu_mgr_merge_module_scope(a->mods_dir, "arkposed_core", add_line, NULL) != 0)
             atomic_fetch_add_explicit(a->errs, 1, memory_order_relaxed);
-        if (unisu_mgr_merge_module_scope(a->mods_dir, "arkposed_core", NULL, tmp_line) != 0)
+        if (omnisu_mgr_merge_module_scope(a->mods_dir, "arkposed_core", NULL, tmp_line) != 0)
             atomic_fetch_add_explicit(a->errs, 1, memory_order_relaxed);
     }
     return NULL;
@@ -11140,7 +11140,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
     char buf[2050];
 
     CHECK(base_d != NULL);
-    snprintf(root_d, sizeof(root_d), "%s/.unisu_w3c2_mgr_%d", base_d, (int)getpid());
+    snprintf(root_d, sizeof(root_d), "%s/.omnisu_w3c2_mgr_%d", base_d, (int)getpid());
     snprintf(mods_d, sizeof(mods_d), "%s/mods", root_d);
     snprintf(mod_d, sizeof(mod_d), "%s/arkposed_core", mods_d);
     snprintf(spw_d, sizeof(spw_d), "%s/spawnisk", mod_d);
@@ -11155,10 +11155,10 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         const char *new_scope = "bundle:com.new.target\n";
         const size_t new_scope_len = strlen(new_scope);
         struct w3c2_io_fault_ctx fctx;
-        struct unisu_cfg_io_ops iops;
-        struct unisu_cfg_write_result wres;
+        struct omnisu_cfg_io_ops iops;
+        struct omnisu_cfg_write_result wres;
 
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", orig_scope) == 0);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", orig_scope) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
 
         memset(&iops, 0, sizeof(iops));
@@ -11168,18 +11168,18 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         iops.rename_fn = w3c2_fault_rename;
         iops.close_dir_fn = w3c2_fault_close_dir;
         iops.udata = &fctx;
-        unisu_mgr_test_set_io_ops(&iops);
+        omnisu_mgr_test_set_io_ops(&iops);
 
         /* 14a: write() returning 0 MUST fail immediately with -EIO, published==false, clean temp, exact old bytes */
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 1;
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
         CHECK(fctx.write_calls == 1 && fctx.rename_calls == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 1;
-        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(omnisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
         CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
@@ -11187,13 +11187,13 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 14b: file fsync() failure MUST set published==false, clean temp, never rename, exact old bytes */
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 3;
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
         CHECK(fctx.file_fsync_calls == 1 && fctx.rename_calls == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 3;
-        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(omnisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
         CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
@@ -11201,13 +11201,13 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 14c: pre-rename parent dir fsync() failure MUST set published==false, clean temp, exact old bytes */
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 4;
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
         CHECK(fctx.file_fsync_calls == 1 && fctx.dir_fsync_calls == 1 && fctx.rename_calls == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 4;
-        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(omnisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
         CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
@@ -11215,13 +11215,13 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 14d: close() failure MUST set published==false, clean temp, never rename, exact old bytes */
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 5;
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EIO);
         CHECK(fctx.close_calls == 1 && fctx.rename_calls == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 5;
-        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+        CHECK(omnisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
         CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
@@ -11229,13 +11229,13 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 14e: rename() failure MUST set published==false, clean temp, preserve exact old bytes */
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 6;
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EXDEV);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == -EXDEV);
         CHECK(fctx.rename_calls == 1);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 6;
-        CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EXDEV);
+        CHECK(omnisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EXDEV);
         CHECK(!wres.published && wres.rc == -EXDEV && wres.durability_rc == 0);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
         CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
@@ -11243,7 +11243,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 14f: short write + EINTR retries cleanly, fsyncs file + dir pre/post, publishes atomically */
         memset(&fctx, 0, sizeof(fctx));
         fctx.mode = 2;
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == 0);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", new_scope) == 0);
         CHECK(fctx.write_calls > 2 && fctx.file_fsync_calls == 1 &&
               fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1);
         CHECK(w3c2_count_tmp_files(spw_d) == 0);
@@ -11252,10 +11252,10 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 14g: post-rename dir fsync() & dir close() failures MUST report published==true + durability_rc
          *      while target file ALREADY carries exact new published bytes (never conflated with pre-rename) */
         {
-            /* Pre-rename failure via unisu_cfg_write_atomic_ex reports published==false & preserves exact new_scope */
+            /* Pre-rename failure via omnisu_cfg_write_atomic_ex reports published==false & preserves exact new_scope */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 4;
-            CHECK(unisu_cfg_write_atomic_ex(scope_p, orig_scope, orig_scope_len, 0644, &iops, &wres) == -EIO);
+            CHECK(omnisu_cfg_write_atomic_ex(scope_p, orig_scope, orig_scope_len, 0644, &iops, &wres) == -EIO);
             CHECK(!wres.published && wres.rc == -EIO && wres.durability_rc == 0);
             CHECK(w3c2_count_tmp_files(spw_d) == 0);
             CHECK(w3c2_file_equals_exact(scope_p, new_scope, new_scope_len));
@@ -11263,7 +11263,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             /* Post-rename dir fsync() fail -> published==true, durability_rc==-EIO, target now == orig_scope */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 7;
-            CHECK(unisu_cfg_write_atomic_ex(scope_p, orig_scope, orig_scope_len, 0644, &iops, &wres) == -EIO);
+            CHECK(omnisu_cfg_write_atomic_ex(scope_p, orig_scope, orig_scope_len, 0644, &iops, &wres) == -EIO);
             CHECK(wres.published && wres.rc == -EIO && wres.durability_rc == -EIO);
             CHECK(fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1);
             CHECK(w3c2_count_tmp_files(spw_d) == 0);
@@ -11272,7 +11272,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             /* Post-rename dir close() fail -> published==true, durability_rc==-EIO, target now == new_scope */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 8;
-            CHECK(unisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
+            CHECK(omnisu_cfg_write_atomic_ex(scope_p, new_scope, new_scope_len, 0644, &iops, &wres) == -EIO);
             CHECK(wres.published && wres.rc == -EIO && wres.durability_rc == -EIO);
             CHECK(fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1 && fctx.dir_close_calls == 1);
             CHECK(w3c2_count_tmp_files(spw_d) == 0);
@@ -11281,22 +11281,22 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             /* Manager wrapper also surfaces -EIO and target reflects exact published content */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 7;
-            CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", orig_scope) == -EIO);
+            CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", orig_scope) == -EIO);
             CHECK(fctx.dir_fsync_calls == 2 && fctx.rename_calls == 1);
             CHECK(w3c2_count_tmp_files(spw_d) == 0);
             CHECK(w3c2_file_equals_exact(scope_p, orig_scope, orig_scope_len));
         }
 
-        unisu_mgr_test_set_io_ops(NULL);
+        omnisu_mgr_test_set_io_ops(NULL);
 
-        /* 14h: Profile transactions (unisu_profile_tx_set & unisu_profile_tx_delete) MUST roll back kernel
+        /* 14h: Profile transactions (omnisu_profile_tx_set & omnisu_profile_tx_delete) MUST roll back kernel
          *      ONLY on pre-rename failures, and NEVER trigger reverse rollback on post-rename dir fsync/close */
         {
             char tx_prof[360], tx_key[360];
             struct w3c1_kstore_mock kmock;
-            struct unisu_profile_tx_ops tx_ops;
-            struct unisu_profile_tx_result tr;
-            struct unisu_app_profile pv1, pv2, pv3, loaded[8];
+            struct omnisu_profile_tx_ops tx_ops;
+            struct omnisu_profile_tx_result tr;
+            struct omnisu_app_profile pv1, pv2, pv3, loaded[8];
             uint32_t loaded_n = 0U;
 
             snprintf(tx_prof, sizeof(tx_prof), "%s/profiles_p14.conf", root_d);
@@ -11314,33 +11314,33 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             tx_ops.io_ops = &iops;
 
             memset(&pv1, 0, sizeof(pv1));
-            pv1.version = UNISU_ABI_VERSION;
+            pv1.version = OMNISU_ABI_VERSION;
             pv1.app_uid = 61014U;
-            pv1.flags = UNISU_PROF_FLAG_ALLOW_SU;
+            pv1.flags = OMNISU_PROF_FLAG_ALLOW_SU;
             pv1.capabilities = 0x1111ULL;
-            strcpy(pv1.bundle_name, "com.uniohos.p14.v1");
-            strcpy(pv1.selinux_domain, UNISU_DEFAULT_ROOT_DOMAIN);
+            strcpy(pv1.bundle_name, "org.omnisu.p14.v1");
+            strcpy(pv1.selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN);
             pv2 = pv1;
             pv2.capabilities = 0x2222ULL;
-            strcpy(pv2.bundle_name, "com.uniohos.p14.v2");
+            strcpy(pv2.bundle_name, "org.omnisu.p14.v2");
             pv3 = pv1;
             pv3.capabilities = 0x3333ULL;
-            strcpy(pv3.bundle_name, "com.uniohos.p14.v3");
+            strcpy(pv3.bundle_name, "org.omnisu.p14.v3");
 
             /* Baseline v1 commit */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 0;
-            CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv1, false, &tx_ops, &tr) == 0);
-            CHECK(tr.sync_state == UNISU_PROF_TX_SYNCED && tr.disk_updated && !tr.disk_durability_unconfirmed);
+            CHECK(omnisu_profile_tx_set(tx_prof, tx_key, &pv1, false, &tx_ops, &tr) == 0);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_SYNCED && tr.disk_updated && !tr.disk_durability_unconfirmed);
 
             /* Pre-rename dir fsync fail on v1->v2 -> MUST roll back kernel to v1 & keep disk at v1 */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 4;
-            CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv2, false, &tx_ops, &tr) == -EIO);
-            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 &&
+            CHECK(omnisu_profile_tx_set(tx_prof, tx_key, &pv2, false, &tx_ops, &tr) == -EIO);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 &&
                   !tr.disk_updated && !tr.disk_durability_unconfirmed && tr.durability_rc == 0);
             CHECK(kmock.has_entry && kmock.entry.capabilities == 0x1111ULL);
-            CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+            CHECK(omnisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
                   loaded_n == 1U && loaded[0].capabilities == 0x1111ULL);
 
             /* Post-rename dir fsync fail on v1->v2 -> MUST NOT roll back kernel; kernel & disk stay aligned at v2 */
@@ -11349,13 +11349,13 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
                 int del_before = kmock.delete_calls;
                 memset(&fctx, 0, sizeof(fctx));
                 fctx.mode = 7;
-                CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv2, false, &tx_ops, &tr) == -EIO);
-                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(omnisu_profile_tx_set(tx_prof, tx_key, &pv2, false, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
                 CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
                       tr.durability_rc == -EIO && tr.rollback_rc == 0);
                 CHECK(kmock.upsert_calls == up_before + 1 && kmock.delete_calls == del_before);
                 CHECK(kmock.has_entry && kmock.entry.capabilities == 0x2222ULL);
-                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+                CHECK(omnisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
                       loaded_n == 1U && loaded[0].capabilities == 0x2222ULL);
             }
 
@@ -11364,24 +11364,24 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
                 int up_before = kmock.upsert_calls;
                 memset(&fctx, 0, sizeof(fctx));
                 fctx.mode = 8;
-                CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv3, false, &tx_ops, &tr) == -EIO);
-                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(omnisu_profile_tx_set(tx_prof, tx_key, &pv3, false, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
                 CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
                       tr.durability_rc == -EIO && tr.rollback_rc == 0);
                 CHECK(kmock.upsert_calls == up_before + 1);
                 CHECK(kmock.has_entry && kmock.entry.capabilities == 0x3333ULL);
-                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+                CHECK(omnisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
                       loaded_n == 1U && loaded[0].capabilities == 0x3333ULL);
             }
 
             /* Pre-rename file fsync fail on delete -> MUST restore kernel to v3 & keep disk at v3 */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 3;
-            CHECK(unisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
-            CHECK(tr.sync_state == UNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 &&
+            CHECK(omnisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
+            CHECK(tr.sync_state == OMNISU_PROF_TX_ROLLED_BACK && tr.rollback_rc == 0 &&
                   !tr.disk_updated && !tr.disk_durability_unconfirmed);
             CHECK(kmock.has_entry && kmock.entry.capabilities == 0x3333ULL);
-            CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
+            CHECK(omnisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 &&
                   loaded_n == 1U && loaded[0].capabilities == 0x3333ULL);
 
             /* Post-rename dir fsync fail on delete -> MUST NOT re-insert into kernel; both deleted! */
@@ -11389,28 +11389,28 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
                 int up_before = kmock.upsert_calls;
                 memset(&fctx, 0, sizeof(fctx));
                 fctx.mode = 7;
-                CHECK(unisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
-                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(omnisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
                 CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
                       tr.durability_rc == -EIO && tr.rollback_rc == 0);
                 CHECK(kmock.upsert_calls == up_before && !kmock.has_entry);
-                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 && loaded_n == 0U);
+                CHECK(omnisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 && loaded_n == 0U);
             }
 
             /* Re-insert v3 and verify post-rename dir close fail on delete also avoids rollback */
             memset(&fctx, 0, sizeof(fctx));
             fctx.mode = 0;
-            CHECK(unisu_profile_tx_set(tx_prof, tx_key, &pv3, false, &tx_ops, &tr) == 0);
+            CHECK(omnisu_profile_tx_set(tx_prof, tx_key, &pv3, false, &tx_ops, &tr) == 0);
             {
                 int up_before = kmock.upsert_calls;
                 memset(&fctx, 0, sizeof(fctx));
                 fctx.mode = 8;
-                CHECK(unisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
-                CHECK(tr.sync_state == UNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
+                CHECK(omnisu_profile_tx_delete(tx_prof, tx_key, 61014U, &tx_ops, &tr) == -EIO);
+                CHECK(tr.sync_state == OMNISU_PROF_TX_PUBLISHED_DURABILITY_UNCONFIRMED);
                 CHECK(tr.disk_updated && tr.disk_durability_unconfirmed &&
                       tr.durability_rc == -EIO && tr.rollback_rc == 0);
                 CHECK(kmock.upsert_calls == up_before && !kmock.has_entry);
-                CHECK(unisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 && loaded_n == 0U);
+                CHECK(omnisu_profiles_conf_load(tx_prof, tx_key, loaded, 8U, &loaded_n) == 0 && loaded_n == 0U);
             }
             pthread_mutex_destroy(&kmock.mu);
         }
@@ -11419,7 +11419,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
     /* === P1-15: Status query explicit error vs partial GET_MOUNT_AT failure vs truthful 0 === */
     {
         struct w3c2_ctl_mock_ctx cctx;
-        unisu_mgr_ctl_ops_t cops;
+        omnisu_mgr_ctl_ops_t cops;
         char jbuf[768];
 
         memset(&cops, 0, sizeof(cops));
@@ -11427,12 +11427,12 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         cops.ioctl_fn = w3c2_mock_ioctl_ctl;
         cops.close_fn = w3c2_mock_close_ctl;
         cops.udata = &cctx;
-        unisu_mgr_test_set_ctl_ops(&cops);
+        omnisu_mgr_test_set_ctl_ops(&cops);
 
         /* 15a: open_ctl failure -> -EACCES + explicit error JSON */
         memset(&cctx, 0, sizeof(cctx));
         cctx.open_err = EACCES;
-        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EACCES);
+        CHECK(omnisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EACCES);
         CHECK(strstr(jbuf, "\"ok\":false") != NULL &&
               strstr(jbuf, "\"status\":\"error\"") != NULL &&
               strstr(jbuf, "\"error_code\":-13") != NULL &&
@@ -11441,7 +11441,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 15b: GET_INFO failure -> -EPERM + explicit error JSON */
         memset(&cctx, 0, sizeof(cctx));
         cctx.info_err = EPERM;
-        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EPERM);
+        CHECK(omnisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EPERM);
         CHECK(cctx.close_calls == 1);
         CHECK(strstr(jbuf, "\"ok\":false") != NULL &&
               strstr(jbuf, "\"error_code\":-1") != NULL &&
@@ -11450,8 +11450,8 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 15c: GET_MOUNT_AT failure MUST NOT fabricate active_mounts=0 */
         memset(&cctx, 0, sizeof(cctx));
         cctx.mount_err = EIO;
-        cctx.hdc_mode = UNISU_HDC_MODE_TTL;
-        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EIO);
+        cctx.hdc_mode = OMNISU_HDC_MODE_TTL;
+        CHECK(omnisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == -EIO);
         CHECK(cctx.close_calls == 1);
         CHECK(strstr(jbuf, "\"ok\":false") != NULL &&
               strstr(jbuf, "\"status\":\"error\"") != NULL &&
@@ -11464,8 +11464,8 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
         /* 15d: Truthful success with genuine 0 mounts & non-zero mounts */
         memset(&cctx, 0, sizeof(cctx));
         cctx.mount_count = 0U;
-        cctx.hdc_mode = UNISU_HDC_MODE_OFF;
-        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == 0);
+        cctx.hdc_mode = OMNISU_HDC_MODE_OFF;
+        CHECK(omnisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == 0);
         CHECK(strstr(jbuf, "\"ok\":true") != NULL &&
               strstr(jbuf, "\"status\":\"ok\"") != NULL &&
               strstr(jbuf, "\"error_code\":0") != NULL &&
@@ -11474,8 +11474,8 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
 
         memset(&cctx, 0, sizeof(cctx));
         cctx.mount_count = 5U;
-        cctx.hdc_mode = UNISU_HDC_MODE_BOOT;
-        CHECK(unisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == 0);
+        cctx.hdc_mode = OMNISU_HDC_MODE_BOOT;
+        CHECK(omnisu_mgr_get_status_json(NULL, jbuf, sizeof(jbuf)) == 0);
         CHECK(strstr(jbuf, "\"ok\":true") != NULL &&
               strstr(jbuf, "\"active_mounts\":5") != NULL &&
               strstr(jbuf, "\"hdc_mode\":\"boot\"") != NULL);
@@ -11486,7 +11486,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             CHECK(fn_stat != NULL);
             memset(&cctx, 0, sizeof(cctx));
             cctx.mount_err = EPERM;
-            cctx.hdc_mode = UNISU_HDC_MODE_TTL;
+            cctx.hdc_mode = OMNISU_HDC_MODE_TTL;
             g_host_napi_last_str[0] = '\0';
             (void)fn_stat(NULL, NULL);
             CHECK(strstr(g_host_napi_last_str, "\"ok\":false") != NULL &&
@@ -11494,7 +11494,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
                   strstr(g_host_napi_last_str, "\"active_mounts\":null") != NULL);
         }
 
-        unisu_mgr_test_set_ctl_ops(NULL);
+        omnisu_mgr_test_set_ctl_ops(NULL);
     }
 
     /* === P1-16: Persisted scope load & differential merge preserving unedited entries === */
@@ -11505,32 +11505,32 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             "uid:20020999\n"
             "deny_bundle:com.vendor.bank\n"
             "com.custom.keep.app\n"
-            "com.uniohos.demo.target\n";
+            "org.omnisu.demo.target\n";
         char read_back[2050];
 
         (void)unlink(scope_p);
-        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == -ENOENT);
+        CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == -ENOENT);
 
-        CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", rich_scope) == 0);
-        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+        CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", rich_scope) == 0);
+        CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
         CHECK(strcmp(read_back, rich_scope) == 0);
 
-        /* Single UI edit: enable com.example.cleanapp, disable com.uniohos.demo.target */
-        CHECK(unisu_mgr_merge_module_scope(mods_d, "arkposed_core",
+        /* Single UI edit: enable com.example.cleanapp, disable org.omnisu.demo.target */
+        CHECK(omnisu_mgr_merge_module_scope(mods_d, "arkposed_core",
                                            "com.example.cleanapp\n",
-                                           "com.uniohos.demo.target\n") == 0);
-        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+                                           "org.omnisu.demo.target\n") == 0);
+        CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
         CHECK(strstr(read_back, "# user custom scope\n") != NULL);
         CHECK(strstr(read_back, "bundle:com.vendor.extra\n") != NULL);
         CHECK(strstr(read_back, "uid:20020999\n") != NULL);
         CHECK(strstr(read_back, "deny_bundle:com.vendor.bank\n") != NULL);
         CHECK(strstr(read_back, "com.custom.keep.app\n") != NULL);
         CHECK(strstr(read_back, "com.example.cleanapp\n") != NULL);
-        CHECK(strstr(read_back, "com.uniohos.demo.target") == NULL);
+        CHECK(strstr(read_back, "org.omnisu.demo.target") == NULL);
 
         /* Reject hard-excluded system service without touching persisted scope */
-        CHECK(unisu_mgr_merge_module_scope(mods_d, "arkposed_core", "samgr\n", NULL) == -EINVAL);
-        CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", buf, sizeof(buf)) == 0);
+        CHECK(omnisu_mgr_merge_module_scope(mods_d, "arkposed_core", "samgr\n", NULL) == -EINVAL);
+        CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", buf, sizeof(buf)) == 0);
         CHECK(strcmp(buf, read_back) == 0);
 
         /* Corrupted embedded-NUL scope file MUST fail-closed on both get and merge */
@@ -11539,11 +11539,11 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             int bfd = open(scope_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             CHECK(bfd >= 0 && write(bfd, bad_nul, sizeof(bad_nul) - 1U) == (ssize_t)(sizeof(bad_nul) - 1U));
             close(bfd);
-            CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", buf, sizeof(buf)) == -EBADMSG);
-            CHECK(unisu_mgr_merge_module_scope(mods_d, "arkposed_core", "com.example.cleanapp\n", NULL) == -EBADMSG);
+            CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", buf, sizeof(buf)) == -EBADMSG);
+            CHECK(omnisu_mgr_merge_module_scope(mods_d, "arkposed_core", "com.example.cleanapp\n", NULL) == -EBADMSG);
         }
 
-        /* 16b: 4-thread concurrent unisu_mgr_merge_module_scope preserves ALL disjoint edits & metadata */
+        /* 16b: 4-thread concurrent omnisu_mgr_merge_module_scope preserves ALL disjoint edits & metadata */
         {
             const char *conc_cert =
                 "cert_sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
@@ -11558,7 +11558,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             atomic_int conc_errs;
 
             atomic_init(&conc_errs, 0);
-            CHECK(unisu_mgr_set_module_scope(mods_d, "arkposed_core", conc_base) == 0);
+            CHECK(omnisu_mgr_set_module_scope(mods_d, "arkposed_core", conc_base) == 0);
             for (uint32_t t = 0U; t < 4U; t++) {
                 cargs[t].mods_dir = mods_d;
                 cargs[t].tid = t;
@@ -11569,7 +11569,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
                 CHECK(pthread_join(thrs[t], NULL) == 0);
             CHECK(atomic_load(&conc_errs) == 0);
 
-            CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+            CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
             CHECK(strstr(read_back, "# concurrent base\n") != NULL);
             CHECK(strstr(read_back, "bundle:com.vendor.fixed\n") != NULL);
             CHECK(strstr(read_back, "uid:20020999\n") != NULL);
@@ -11595,8 +11595,8 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
                 "com.base.keep\n";
 
             CHECK(fn_mscope != NULL && fn_gscope != NULL);
-            unisu_mgr_test_set_modules_dir(mods_d);
-            CHECK(unisu_mgr_set_module_scope(NULL, "arkposed_core", seed) == 0);
+            omnisu_mgr_test_set_modules_dir(mods_d);
+            CHECK(omnisu_mgr_set_module_scope(NULL, "arkposed_core", seed) == 0);
 
             /* Client A & Client B both observe T0 snapshot, then commit disjoint deltas via NAPI */
             struct napi_value__ av_a[3] = {
@@ -11631,7 +11631,7 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             (void)fn_mscope(NULL, &ci_bad);
             CHECK(g_host_napi_last_i32 == -EINVAL);
 
-            CHECK(unisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
+            CHECK(omnisu_mgr_get_module_scope(mods_d, "arkposed_core", read_back, sizeof(read_back)) == 0);
             CHECK(strstr(read_back, "# client race\n") != NULL);
             CHECK(strstr(read_back, "uid:20020888\n") != NULL);
             CHECK(strstr(read_back, "com.base.keep\n") != NULL);
@@ -11639,11 +11639,337 @@ static void test_wave3c2_p1_14_15_16_mgr_atomic_status_scope(void)
             CHECK(strstr(read_back, "com.client.beta\n") != NULL);
             CHECK(strstr(read_back, "samgr") == NULL);
 
-            unisu_mgr_test_set_modules_dir(NULL);
+            omnisu_mgr_test_set_modules_dir(NULL);
         }
     }
 
     CHECK(p2_remove_tree_safe_checked(root_d) == 0);
+    CHECK(count_open_fds() == fd_before);
+    g_tests_passed++;
+}
+
+static void test_r10_p1_5_container_ns_isolation_and_reserved_whitelist(void)
+{
+    int fd_before = count_open_fds();
+    struct omnisu_caller_identity host_cid;
+    struct omnisu_caller_identity app_sandbox_cid;
+    struct omnisu_caller_identity container_cid;
+    struct omnisu_prctl_req preq;
+    struct omnisu_fd_binding fd_bind;
+    struct omnisu_app_profile prof;
+    struct omnisu_ns_policy_req nreq;
+    struct omnisu_peer_ns_ids self_ns, peer_ns;
+    const char *reason = NULL;
+    uint32_t granted = 0U;
+
+    /* 1. Compile-time ABI sizes & capability bit invariants */
+    CHECK(sizeof(struct omnisu_ns_whitelist_entry) == 64U);
+    CHECK(sizeof(struct omnisu_ns_policy_req) == 104U);
+    CHECK(sizeof(struct omnisu_app_profile) == 400U);
+    CHECK(OMNISU_NS_FEATURE_DISABLED == 0U);
+    CHECK((OMNISU_PROF_VALID_FLAGS_MASK & OMNISU_PROF_FLAG_CONTAINER_NS_ALLOW) == 0U);
+
+    /* 2. Host identity (level 0 user_ns & pid_ns) allowed even inside HarmonyOS AppSandbox mnt_ns */
+    memset(&host_cid, 0, sizeof(host_cid));
+    host_cid.uid = 0U;
+    host_cid.euid = 0U;
+    host_cid.tgid = 4001U;
+    host_cid.pid = 4001U;
+    host_cid.secid = 77U;
+    host_cid.user_ns_level = 0U;
+    host_cid.user_ns_inum = 0xEFFFFFFDU;
+    host_cid.pid_ns_level = 0U;
+    host_cid.pid_ns_inum = 0xEFFFFFFCU;
+    host_cid.mnt_ns_cookie = 0x1122334455667788ULL;
+    strcpy(host_cid.secontext, OMNISU_DEFAULT_ROOT_DOMAIN);
+    CHECK(omnisu_caller_is_host_ns(&host_cid));
+    CHECK(omnisu_caller_allowed_roles(&host_cid, 20020111U) ==
+          (OMNISU_ROLE_ROOT_CLI | OMNISU_ROLE_SPAWN_DAEMON | OMNISU_ROLE_MANAGER_APP));
+
+    app_sandbox_cid = host_cid;
+    app_sandbox_cid.uid = 20020111U;
+    app_sandbox_cid.euid = 20020111U;
+    app_sandbox_cid.ns_flags = OMNISU_CALLER_NS_NON_INIT_MNT;
+    app_sandbox_cid.mnt_ns_cookie = 0xAABBCCDDEEFF0011ULL;
+    strcpy(app_sandbox_cid.secontext, "u:r:system_basic_hap:s0");
+    CHECK(omnisu_caller_is_host_ns(&app_sandbox_cid));
+    CHECK(omnisu_caller_allowed_roles(&app_sandbox_cid, 20020111U) == OMNISU_ROLE_MANAGER_APP);
+
+    /* 3. Non-host namespaces (Android container container pid_ns / user_ns / unshared child pid_ns) 100% Fail-Closed */
+    memset(&preq, 0, sizeof(preq));
+    preq.abi_version = OMNISU_ABI_VERSION;
+    preq.cmd = OMNISU_CMD_GET_CTL_FD;
+    preq.requested_role = OMNISU_ROLE_ROOT_CLI;
+
+    /* 3a. Non-host PID namespace (even uid=0 + omnisu_root domain) */
+    container_cid = host_cid;
+    container_cid.pid_ns_level = 1U;
+    container_cid.pid_ns_inum = 0xF0001234U;
+    CHECK(!omnisu_caller_is_host_ns(&container_cid));
+    CHECK(omnisu_caller_allowed_roles(&container_cid, 20020111U) == OMNISU_ROLE_NONE);
+    CHECK(omnisu_prctl_validate_and_authorize(&preq, &container_cid, 20020111U, &granted) == -EPERM);
+    CHECK(granted == OMNISU_ROLE_NONE);
+
+    /* 3b. Non-host User namespace (rootless user_ns container, uid=0 inside ns) */
+    container_cid = host_cid;
+    container_cid.user_ns_level = 1U;
+    container_cid.user_ns_inum = 0xF0005678U;
+    CHECK(!omnisu_caller_is_host_ns(&container_cid));
+    CHECK(omnisu_caller_allowed_roles(&container_cid, 20020111U) == OMNISU_ROLE_NONE);
+    CHECK(omnisu_prctl_validate_and_authorize(&preq, &container_cid, 20020111U, &granted) == -EPERM);
+
+    /* 3c. Process that called unshare(CLONE_NEWPID) so pid_ns_for_children != active pid_ns */
+    container_cid = host_cid;
+    container_cid.ns_flags = OMNISU_CALLER_NS_CHILD_PID_DIFF;
+    CHECK(!omnisu_caller_is_host_ns(&container_cid));
+    CHECK(omnisu_caller_allowed_roles(&container_cid, 20020111U) == OMNISU_ROLE_NONE);
+    CHECK(omnisu_prctl_validate_and_authorize(&preq, &container_cid, 20020111U, &granted) == -EPERM);
+    CHECK(!omnisu_caller_is_host_ns(NULL));
+
+    /* 4. Anon FD binding strictly pins user_ns_inum, pid_ns_inum, and mnt_ns_cookie */
+    omnisu_fd_binding_init(&fd_bind, &host_cid, OMNISU_ROLE_ROOT_CLI,
+                           (uint32_t)(O_RDWR | O_CLOEXEC), 12345ULL);
+    CHECK(omnisu_fd_binding_verify(&fd_bind, &host_cid, OMNISU_IOC_NS_POLICY_OP, &reason) == 0);
+
+    /* 4a. Non-host ns caller attempting ioctl on leaked FD -> -EPERM fd-ns-nonhost */
+    container_cid = host_cid;
+    container_cid.pid_ns_level = 1U;
+    CHECK(omnisu_fd_binding_verify(&fd_bind, &container_cid, OMNISU_IOC_GET_INFO, &reason) == -EPERM);
+    CHECK(strcmp(reason, "fd-ns-nonhost") == 0);
+
+    /* 4b. Mount namespace mutated after FD acquisition (unshare(CLONE_NEWNS)) -> -EACCES fd-ns-mismatch */
+    container_cid = host_cid;
+    container_cid.mnt_ns_cookie ^= 1ULL;
+    CHECK(omnisu_fd_binding_verify(&fd_bind, &container_cid, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(strcmp(reason, "fd-ns-mismatch") == 0);
+
+    /* 4c. user_ns_inum / pid_ns_inum drift -> -EACCES fd-ns-mismatch */
+    container_cid = host_cid;
+    container_cid.user_ns_inum += 1U;
+    CHECK(omnisu_fd_binding_verify(&fd_bind, &container_cid, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(strcmp(reason, "fd-ns-mismatch") == 0);
+
+    container_cid = host_cid;
+    container_cid.pid_ns_inum += 1U;
+    CHECK(omnisu_fd_binding_verify(&fd_bind, &container_cid, OMNISU_IOC_GET_INFO, &reason) == -EACCES);
+    CHECK(strcmp(reason, "fd-ns-mismatch") == 0);
+
+    /* 5. AppProfile container ns extension fields strictly fail closed (-EOPNOTSUPP) */
+    memset(&prof, 0, sizeof(prof));
+    prof.version = OMNISU_ABI_VERSION;
+    prof.app_uid = 20020111U;
+    prof.flags = OMNISU_PROF_FLAG_ALLOW_SU;
+    strcpy(prof.bundle_name, "org.omnisu.manager");
+    strcpy(prof.selinux_domain, OMNISU_DEFAULT_ROOT_DOMAIN);
+    CHECK(omnisu_validate_profile(&prof) == 0);
+
+    prof.flags |= OMNISU_PROF_FLAG_CONTAINER_NS_ALLOW;
+    CHECK(omnisu_validate_profile(&prof) == -EOPNOTSUPP);
+    prof.flags = OMNISU_PROF_FLAG_ALLOW_SU;
+    prof.ns_scope_id = 1U;
+    CHECK(omnisu_validate_profile(&prof) == -EOPNOTSUPP);
+    prof.ns_scope_id = 0U;
+    prof.flags = OMNISU_PROF_FLAG_ALLOW_SU | (1U << 16);
+    CHECK(omnisu_validate_profile(&prof) == -EINVAL);
+
+    /* 6. OMNISU_IOC_NS_POLICY_OP RBAC, whitelist validation, and default -EOPNOTSUPP */
+    CHECK(omnisu_ioctl_required_roles(OMNISU_IOC_NS_POLICY_OP) ==
+          (OMNISU_ROLE_ROOT_CLI | OMNISU_ROLE_MANAGER_APP));
+
+    memset(&nreq, 0, sizeof(nreq));
+    nreq.abi_version = OMNISU_ABI_VERSION;
+    nreq.cmd = OMNISU_NS_CMD_GET_STATUS;
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_ROOT_CLI) == 0);
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_MANAGER_APP) == 0);
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_SPAWN_DAEMON) == -EPERM);
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_NONE) == -EPERM);
+
+    /* Valid reserved Android container whitelist entry validates structurally, then fails closed -EOPNOTSUPP */
+    memset(&nreq, 0, sizeof(nreq));
+    nreq.abi_version = OMNISU_ABI_VERSION;
+    nreq.cmd = OMNISU_NS_CMD_ADD_RULE;
+    nreq.entry.version = OMNISU_NS_WHITELIST_ABI_V1;
+    nreq.entry.flags = OMNISU_NS_FLAG_MATCH_USER_NS | OMNISU_NS_FLAG_MATCH_PID_NS |
+                       OMNISU_NS_FLAG_MATCH_MNT_NS | OMNISU_NS_FLAG_MATCH_CONTAINER_UID;
+    nreq.entry.user_ns_inum = 0xF0001001U;
+    nreq.entry.pid_ns_inum = 0xF0001002U;
+    nreq.entry.mnt_ns_inum = 0xF0001003U;
+    nreq.entry.container_uid = 10200U;
+    nreq.entry.host_mapped_uid = 20010200U;
+    strcpy(nreq.entry.container_tag, "android-container");
+    CHECK(omnisu_validate_ns_whitelist_entry(&nreq.entry) == 0);
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_MANAGER_APP) == -EPERM);
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_SPAWN_DAEMON) == -EPERM);
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_ROOT_CLI) == -EOPNOTSUPP);
+
+    nreq.cmd = OMNISU_NS_CMD_DEL_RULE;
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_ROOT_CLI) == -EOPNOTSUPP);
+    nreq.cmd = OMNISU_NS_CMD_QUERY_RULE;
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_ROOT_CLI) == -EOPNOTSUPP);
+    nreq.cmd = OMNISU_NS_CMD_CLEAR_RULES;
+    CHECK(omnisu_validate_ns_policy_req(&nreq, OMNISU_ROLE_ROOT_CLI) == -EOPNOTSUPP);
+
+    /* Negative malformed whitelist entry vectors rejected with -EINVAL */
+    nreq.cmd = OMNISU_NS_CMD_ADD_RULE;
+    {
+        struct omnisu_ns_policy_req bad;
+
+        /* UID-only without any namespace match bit forbidden */
+        bad = nreq;
+        bad.entry.flags = OMNISU_NS_FLAG_MATCH_CONTAINER_UID;
+        bad.entry.user_ns_inum = 0U;
+        bad.entry.pid_ns_inum = 0U;
+        bad.entry.mnt_ns_inum = 0U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+
+        /* Match flag set with zero inum forbidden */
+        bad = nreq;
+        bad.entry.pid_ns_inum = 0U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+
+        /* Match flag clear with non-zero stale inum forbidden */
+        bad = nreq;
+        bad.entry.flags &= ~OMNISU_NS_FLAG_MATCH_MNT_NS;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+
+        /* Container UID flag clear with non-zero stale container_uid or host_mapped_uid forbidden */
+        bad = nreq;
+        bad.entry.flags &= ~OMNISU_NS_FLAG_MATCH_CONTAINER_UID;
+        bad.entry.host_mapped_uid = 0U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        bad.entry.container_uid = 0U;
+        bad.entry.host_mapped_uid = 20010200U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        bad.entry.host_mapped_uid = 0U;
+        CHECK(omnisu_validate_ns_whitelist_entry(&bad.entry) == 0);
+
+        /* Bad container_tag (empty, path traversal, leading dot, slash) */
+        bad = nreq;
+        bad.entry.container_tag[0] = '\0';
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        strcpy(bad.entry.container_tag, "../android-container");
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        strcpy(bad.entry.container_tag, ".android-container");
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        strcpy(bad.entry.container_tag, "android-container/0");
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+
+        /* Reserved fields / bad version / bad cmd */
+        bad = nreq;
+        bad.entry.reserved0 = 1U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        bad = nreq;
+        bad.entry.version = 99U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        bad = nreq;
+        bad.flags = 1U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+        bad = nreq;
+        bad.cmd = OMNISU_NS_CMD_MAX + 1U;
+        CHECK(omnisu_validate_ns_policy_req(&bad, OMNISU_ROLE_ROOT_CLI) == -EINVAL);
+    }
+
+    /* 7. omnisud userspace defense-in-depth peer namespace matcher */
+    memset(&self_ns, 0, sizeof(self_ns));
+    self_ns.user_ns_dev = 4ULL;
+    self_ns.user_ns_ino = 0xEFFFFFFDULL;
+    self_ns.pid_ns_dev = 4ULL;
+    self_ns.pid_ns_ino = 0xEFFFFFFCULL;
+    self_ns.has_user_ns = true;
+    self_ns.has_pid_ns = true;
+    peer_ns = self_ns;
+    CHECK(omnisu_peer_ns_matches_host(&self_ns, &peer_ns));
+
+    peer_ns.pid_ns_ino = 0xF0001234ULL;
+    CHECK(!omnisu_peer_ns_matches_host(&self_ns, &peer_ns));
+    peer_ns = self_ns;
+    peer_ns.user_ns_ino = 0xF0005678ULL;
+    CHECK(!omnisu_peer_ns_matches_host(&self_ns, &peer_ns));
+    peer_ns = self_ns;
+    peer_ns.has_user_ns = false;
+    CHECK(!omnisu_peer_ns_matches_host(&self_ns, &peer_ns));
+    peer_ns = self_ns;
+    peer_ns.has_pid_ns = false;
+    CHECK(!omnisu_peer_ns_matches_host(&self_ns, &peer_ns));
+    CHECK(!omnisu_peer_ns_matches_host(NULL, &self_ns));
+    CHECK(!omnisu_peer_ns_matches_host(&self_ns, NULL));
+
+    /* 8. Zero-AVC broker peer guard (SO_PEERCRED + SO_PEERPIDFD liveness & exit detection) */
+    {
+        int sp[2];
+        struct omnisu_broker_peer_guard pg;
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+        CHECK(omnisu_broker_peer_acquire(sp[0], &pg) == 0);
+        CHECK(pg.cred.pid == getpid() && pg.cred.uid == geteuid());
+        CHECK(omnisu_broker_peer_is_alive(&pg, sp[0]));
+        /* Peer closing its end must immediately fail liveness check */
+        close(sp[1]);
+        CHECK(!omnisu_broker_peer_is_alive(&pg, sp[0]));
+        omnisu_broker_peer_release(&pg);
+        close(sp[0]);
+        CHECK(omnisu_broker_peer_acquire(-1, &pg) == -EINVAL);
+        CHECK(!omnisu_broker_peer_is_alive(NULL, 0));
+
+        /* Separate child peer connect(): verify SO_PEERCRED + SO_PEERPIDFD detects exact peer exit */
+        {
+            struct sockaddr_un srv_addr;
+            socklen_t addr_len;
+            int srv_fd, cfd;
+            int sync_p[2];
+            pid_t cpid;
+            int cst = 0;
+            char ch = 0;
+
+            srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            CHECK(srv_fd >= 0);
+            memset(&srv_addr, 0, sizeof(srv_addr));
+            srv_addr.sun_family = AF_UNIX;
+            {
+                int n = snprintf(srv_addr.sun_path + 1, sizeof(srv_addr.sun_path) - 1U,
+                                 "omnisu_ut_peer_%ld", (long)getpid());
+                CHECK(n > 0);
+                addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + (size_t)n);
+            }
+            CHECK(bind(srv_fd, (struct sockaddr *)&srv_addr, addr_len) == 0);
+            CHECK(listen(srv_fd, 2) == 0);
+            CHECK(pipe2(sync_p, O_CLOEXEC) == 0);
+
+            cpid = fork();
+            CHECK(cpid >= 0);
+            if (cpid == 0) {
+                int cli_fd;
+                close(srv_fd);
+                close(sync_p[1]);
+                cli_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                if (cli_fd < 0 || connect(cli_fd, (struct sockaddr *)&srv_addr, addr_len) != 0)
+                    _exit(2);
+                ssize_t r = read(sync_p[0], &ch, 1);
+                (void)r;
+                close(sync_p[0]);
+                close(cli_fd);
+                _exit(0);
+            }
+            close(sync_p[0]);
+            cfd = accept4(srv_fd, NULL, NULL, SOCK_CLOEXEC);
+            CHECK(cfd >= 0);
+            CHECK(omnisu_broker_peer_acquire(cfd, &pg) == 0);
+            CHECK(pg.cred.pid == cpid && pg.cred.uid == geteuid());
+            CHECK(omnisu_broker_peer_is_alive(&pg, cfd));
+            /* Release child to exit and reap; both pidfd and broker liveness MUST turn false */
+            CHECK(write(sync_p[1], "G", 1) == 1);
+            close(sync_p[1]);
+            CHECK(waitpid(cpid, &cst, 0) == cpid && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+            CHECK(!omnisu_broker_peer_is_alive(&pg, cfd));
+            if (pg.has_pidfd) {
+                struct pollfd pf = { .fd = pg.pidfd, .events = POLLIN, .revents = 0 };
+                CHECK(poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN) != 0);
+            }
+            omnisu_broker_peer_release(&pg);
+            close(cfd);
+            close(srv_fd);
+        }
+    }
+
     CHECK(count_open_fds() == fd_before);
     g_tests_passed++;
 }
@@ -11702,9 +12028,10 @@ int main(void)
     test_wave3c1_4p1_userspace_closure();
     test_wave3c2_p1_12_13_arkposed_identity_and_tramp_gen();
     test_wave3c2_p1_14_15_16_mgr_atomic_status_scope();
+    test_r10_p1_5_container_ns_isolation_and_reserved_whitelist();
 
     fd_end = count_open_fds();
     CHECK(fd_end == fd_start);
-    printf("UNISU_HOST_SUITE_PASS: suites=%d fd_delta=%d\n", g_tests_passed, fd_end - fd_start);
+    printf("OMNISU_HOST_SUITE_PASS: suites=%d fd_delta=%d\n", g_tests_passed, fd_end - fd_start);
     return 0;
 }

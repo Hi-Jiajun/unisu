@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Automated verification suite for real es2abc + restool UniSUManager.hap build,
+"""Automated verification suite for real es2abc + restool OmniSUManager.hap build,
 R1==R2 determinism, Panda .abc disassembly closure, HarmonyOS bm install & HAP v3.2
-CodeSign (0x20000003) structure, unisu hap-verify --require-root-ca, tamper rejection,
+CodeSign (0x20000003) structure, omnisu hap-verify --require-root-ca, tamper rejection,
 and missing-es2abc / missing-restool / stub-abc fail-closed enforcement.
 """
 from __future__ import annotations
@@ -54,11 +54,11 @@ def run_cmd(
     return proc
 
 
-def build_host_unisu(repo_root: Path, out_bin: Path, cc: str) -> None:
+def build_host_omnisu(repo_root: Path, out_bin: Path, cc: str) -> None:
     srcs = [
-        repo_root / "userspace/unisu_stage_erofs.c",
-        repo_root / "userspace/unisu_phase2.c",
-        repo_root / "userspace/unisu.c",
+        repo_root / "userspace/omnisu_stage_erofs.c",
+        repo_root / "userspace/omnisu_phase2.c",
+        repo_root / "userspace/omnisu.c",
     ]
     run_cmd([
         cc, "-std=c11", "-O2", "-D_FORTIFY_SOURCE=3", "-Wall", "-Wextra", "-Werror",
@@ -163,7 +163,7 @@ def verify_all_4_cms_with_openssl(
         raise AssertionError('Check failed: set(subs.keys()) == {0x20000003, 0x20000002, 0x20000000}')
 
     with zipfile.ZipFile(hap_path, "r") as zf:
-        so_raw = zf.read("libs/arm64-v8a/libunisu_mgr_napi.so")
+        so_raw = zf.read("libs/arm64-v8a/libomnisu_mgr_napi.so")
 
     prof_p = scratch / "cms_profile.der"
     prof_out = scratch / "cms_profile.json"
@@ -215,11 +215,11 @@ def verify_all_4_cms_with_openssl(
         raise AssertionError('Check failed: (ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)')
 
     hap_cs_cms, libs_cs_cms = extract_codesign_cms_blobs(subs[0x20000003])
-    if not ("libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms):
-        raise AssertionError('Check failed: "libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms')
+    if not ("libs/arm64-v8a/libomnisu_mgr_napi.so" in libs_cs_cms):
+        raise AssertionError('Check failed: "libs/arm64-v8a/libomnisu_mgr_napi.so" in libs_cs_cms')
     owner_oid_der = bytes.fromhex("2b060104018f5b028278010401")
-    if not (owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"]):
-        raise AssertionError('Check failed: owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_nap...')
+    if not (owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libomnisu_mgr_napi.so"]):
+        raise AssertionError('Check failed: owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libomnisu_mgr_nap...')
 
     hap_fsv_p = scratch / "hap_fsv.bin"
     hap_fsv_p.write_bytes(compute_fsverity_44(hap_bytes[:sb_start]))
@@ -234,7 +234,7 @@ def verify_all_4_cms_with_openssl(
     so_fsv_p = scratch / "so_fsv.bin"
     so_fsv_p.write_bytes(compute_fsverity_44(so_raw))
     so_cs_p = scratch / "cs_so.der"
-    so_cs_p.write_bytes(libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"])
+    so_cs_p.write_bytes(libs_cs_cms["libs/arm64-v8a/libomnisu_mgr_napi.so"])
     run_cmd([
         openssl_bin, "cms", "-verify", "-binary",
         "-inform", "DER", "-in", so_cs_p, "-content", so_fsv_p,
@@ -371,9 +371,9 @@ def generate_ephemeral_p256_chain(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify real es2abc UniSUManager.hap build and fail-closed gates.")
-    ap.add_argument("--repo-root", help="Path to UniSU repository root.")
-    ap.add_argument("--napi-so", required=True, help="Path to compiled ARM64 libunisu_mgr_napi.so.")
+    ap = argparse.ArgumentParser(description="Verify real es2abc OmniSUManager.hap build and fail-closed gates.")
+    ap.add_argument("--repo-root", help="Path to OmniSU repository root.")
+    ap.add_argument("--napi-so", required=True, help="Path to compiled ARM64 libomnisu_mgr_napi.so.")
     ap.add_argument("--es2abc", required=True, help="Path to real es2abc binary.")
     ap.add_argument("--restool", required=True, help="Path to real restool binary.")
     ap.add_argument("--ark-disasm", help="Optional path to real ark_disasm binary.")
@@ -383,7 +383,7 @@ def main() -> int:
     ap.add_argument("--device-trusted-key-dir", help="Optional external trusted key/cert dir for E2E device-trusted test.")
     ap.add_argument("--device-trusted-root-json", help="Optional device trusted_root_ca.json for E2E test.")
     ap.add_argument("--device-trusted-sources-json", help="Optional device trusted_apps_sources.json for E2E test.")
-    ap.add_argument("--host-unisu", help="Optional prebuilt host unisu binary for hap-verify.")
+    ap.add_argument("--host-omnisu", help="Optional prebuilt host omnisu binary for hap-verify.")
     ap.add_argument("--work-dir", required=True, help="NVMe scratch directory (never /tmp).")
     ap.add_argument("--out-json", help="Optional JSON summary output path.")
     args = ap.parse_args()
@@ -401,26 +401,26 @@ def main() -> int:
             raise ValueError(f"--work-dir must not reside under {bad}: {work_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    td = Path(tempfile.mkdtemp(prefix="unisu_hap_ut_", dir=str(work_dir)))
+    td = Path(tempfile.mkdtemp(prefix="omnisu_hap_ut_", dir=str(work_dir)))
     builder_py = repo_root / "scripts/build_manager_hap.py"
     summary: dict[str, object] = {}
 
     try:
-        # 1. Host unisu binary for real hap-verify --require-root-ca verification
-        if args.host_unisu:
-            host_unisu = Path(args.host_unisu).resolve()
+        # 1. Host omnisu binary for real hap-verify --require-root-ca verification
+        if args.host_omnisu:
+            host_omnisu = Path(args.host_omnisu).resolve()
         else:
             cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
             if not (cc):
                 raise AssertionError("Host C compiler not found")
-            host_unisu = td / "host_unisu"
-            build_host_unisu(repo_root, host_unisu, cc)
+            host_omnisu = td / "host_omnisu"
+            build_host_omnisu(repo_root, host_omnisu, cc)
 
-        # 2. Build real UniSUManager.hap twice independently (R1 & R2)
+        # 2. Build real OmniSUManager.hap twice independently (R1 & R2)
         def invoke_build(tag: str) -> tuple[Path, Path, dict]:
             bd = td / f"build_{tag}"
-            hap_p = bd / "UniSUManager.hap"
-            ca_p = bd / "unisu_root_ca.der"
+            hap_p = bd / "OmniSUManager.hap"
+            ca_p = bd / "omnisu_root_ca.der"
             rep_p = bd / "report.json"
             cmd: list[str | Path] = [
                 sys.executable, "-B", builder_py,
@@ -466,7 +466,7 @@ def main() -> int:
             names = set(zf.namelist())
             for req in (
                 "ets/modules.abc",
-                "libs/arm64-v8a/libunisu_mgr_napi.so",
+                "libs/arm64-v8a/libomnisu_mgr_napi.so",
                 "module.json",
                 "pack.info",
                 "resources.index",
@@ -478,7 +478,7 @@ def main() -> int:
                     raise AssertionError(f"Missing required entry: {req}")
 
             abc_raw = zf.read("ets/modules.abc")
-            so_raw = zf.read("libs/arm64-v8a/libunisu_mgr_napi.so")
+            so_raw = zf.read("libs/arm64-v8a/libomnisu_mgr_napi.so")
             if not (len(abc_raw) >= 4096):
                 raise AssertionError(f"ets/modules.abc unexpectedly small ({len(abc_raw)} B)")
             if not (abc_raw[:8] == b"PANDA\x00\x00\x00"):
@@ -504,8 +504,8 @@ def main() -> int:
                 raise AssertionError('Check failed: b"libace_napi.z.so\\x00" in so_raw and b"napi_module_register\\x00" in so_raw')
 
             mod_j = json.loads(zf.read("module.json").decode("utf-8"))
-            if not (mod_j["app"]["bundleName"] == "com.uniohos.unisu"):
-                raise AssertionError('Check failed: mod_j["app"]["bundleName"] == "com.uniohos.unisu"')
+            if not (mod_j["app"]["bundleName"] == "org.omnisu.manager"):
+                raise AssertionError('Check failed: mod_j["app"]["bundleName"] == "org.omnisu.manager"')
             if not (mod_j["module"]["mainElement"] == "EntryAbility"):
                 raise AssertionError('Check failed: mod_j["module"]["mainElement"] == "EntryAbility"')
             if not (mod_j["module"]["compileMode"] == "esmodule"):
@@ -529,8 +529,8 @@ def main() -> int:
                 raise AssertionError('Check failed: isinstance(mod_j["module"]["requestPermissions"][0].get("reasonId"), int)')
 
             pi_j = json.loads(zf.read("pack.info").decode("utf-8"))
-            if not (pi_j["summary"]["app"]["bundleName"] == "com.uniohos.unisu"):
-                raise AssertionError('Check failed: pi_j["summary"]["app"]["bundleName"] == "com.uniohos.unisu"')
+            if not (pi_j["summary"]["app"]["bundleName"] == "org.omnisu.manager"):
+                raise AssertionError('Check failed: pi_j["summary"]["app"]["bundleName"] == "org.omnisu.manager"')
             if not (pi_j["summary"]["modules"][0]["abilities"][0]["visible"] is True):
                 raise AssertionError('Check failed: pi_j["summary"]["modules"][0]["abilities"][0]["visible"] is True')
 
@@ -539,8 +539,8 @@ def main() -> int:
         rd_env["LD_LIBRARY_PATH"] = str(restool.parent)
         r_dump = run_cmd([restool, "dump", hap1], env=rd_env)
         dump_j = json.loads(r_dump.stdout)
-        if not (dump_j["bundleName"] == "com.uniohos.unisu" and len(dump_j["resource"]) >= 9):
-            raise AssertionError('Check failed: dump_j["bundleName"] == "com.uniohos.unisu" and len(dump_j["resource"]) >= 9')
+        if not (dump_j["bundleName"] == "org.omnisu.manager" and len(dump_j["resource"]) >= 9):
+            raise AssertionError('Check failed: dump_j["bundleName"] == "org.omnisu.manager" and len(dump_j["resource"]) >= 9')
 
         # Verify 3-block HAP v3.2 signing block & mandatory Profile tags
         sb_start, subs = parse_hap_subblocks(hap_bytes)
@@ -560,9 +560,9 @@ def main() -> int:
             f"restool dump resources={len(dump_j['resource'])}, blocks=3)"
         )
 
-        # 4. unisu hap-verify --require-root-ca positive & negative checks
+        # 4. omnisu hap-verify --require-root-ca positive & negative checks
         ok_v = run_cmd([
-            host_unisu, "hap-verify",
+            host_omnisu, "hap-verify",
             "--file", hap1,
             "--require-root-ca",
             "--root-ca", ca1,
@@ -570,7 +570,7 @@ def main() -> int:
             "--now-epoch", "1796515200",
         ]).stdout.strip()
         if not (
-            "UNISU_HAP_VERIFY=OK" in ok_v
+            "OMNISU_HAP_VERIFY=OK" in ok_v
             and "chain_depth=3" in ok_v
             and "merkle=ok" in ok_v
             and "anchor=ok" in ok_v
@@ -580,9 +580,9 @@ def main() -> int:
 
         # Missing root CA with --require-root-ca -> fail-closed
         no_ca_env = dict(os.environ)
-        no_ca_env["UNISU_DEFAULT_ROOT_CA_DER"] = str(td / "nonexistent_ca.der")
+        no_ca_env["OMNISU_DEFAULT_ROOT_CA_DER"] = str(td / "nonexistent_ca.der")
         r_noca = run_cmd(
-            [host_unisu, "hap-verify", "--file", hap1, "--require-root-ca"],
+            [host_omnisu, "hap-verify", "--file", hap1, "--require-root-ca"],
             env=no_ca_env,
             allow_rc=tuple(range(1, 256)),
         )
@@ -592,7 +592,7 @@ def main() -> int:
         # Expired wall-clock -> fail-closed
         r_exp = run_cmd(
             [
-                host_unisu, "hap-verify",
+                host_omnisu, "hap-verify",
                 "--file", hap1,
                 "--require-root-ca", "--root-ca", ca1,
                 "--check-time", "--now-epoch", "2200000000",
@@ -617,7 +617,7 @@ def main() -> int:
         ])
         r_wca = run_cmd(
             [
-                host_unisu, "hap-verify",
+                host_omnisu, "hap-verify",
                 "--file", hap1,
                 "--require-root-ca", "--root-ca", wrong_bd / "wrong_ca.der",
             ],
@@ -625,12 +625,12 @@ def main() -> int:
         )
         if not (r_wca.returncode != 0):
             raise AssertionError('Check failed: r_wca.returncode != 0')
-        print("[PASS] Case 3: unisu hap-verify --require-root-ca positive + missing/expired/wrong-CA reject")
+        print("[PASS] Case 3: omnisu hap-verify --require-root-ca positive + missing/expired/wrong-CA reject")
 
         # 5. Anti-tamper rejection (5 vectors: modules.abc, .so, module.json, CodeSign 0x20000003, trailing bytes)
         tamper_count = 0
         with zipfile.ZipFile(hap1, "r") as zf:
-            for entry_name in ("ets/modules.abc", "libs/arm64-v8a/libunisu_mgr_napi.so", "module.json"):
+            for entry_name in ("ets/modules.abc", "libs/arm64-v8a/libomnisu_mgr_napi.so", "module.json"):
                 zi = zf.getinfo(entry_name)
                 fn_len, ex_len = struct.unpack_from("<HH", hap_bytes, zi.header_offset + 26)
                 data_pos = zi.header_offset + 30 + fn_len + ex_len + 8
@@ -640,7 +640,7 @@ def main() -> int:
                 tp.write_bytes(mut)
                 rt = run_cmd(
                     [
-                        host_unisu, "hap-verify",
+                        host_omnisu, "hap-verify",
                         "--file", tp,
                         "--require-root-ca", "--root-ca", ca1,
                     ],
@@ -656,7 +656,7 @@ def main() -> int:
         tp_cs = td / "tamper_codesign.hap"
         tp_cs.write_bytes(mut_cs)
         rt_cs = run_cmd(
-            [host_unisu, "hap-verify", "--file", tp_cs, "--require-root-ca", "--root-ca", ca1],
+            [host_omnisu, "hap-verify", "--file", tp_cs, "--require-root-ca", "--root-ca", ca1],
             allow_rc=tuple(range(1, 256)),
         )
         if not (rt_cs.returncode != 0):
@@ -666,7 +666,7 @@ def main() -> int:
         tp_trail = td / "tamper_trailing.hap"
         tp_trail.write_bytes(hap_bytes + b"JUNK")
         rt_trail = run_cmd(
-            [host_unisu, "hap-verify", "--file", tp_trail, "--require-root-ca", "--root-ca", ca1],
+            [host_omnisu, "hap-verify", "--file", tp_trail, "--require-root-ca", "--root-ca", ca1],
             allow_rc=tuple(range(1, 256)),
         )
         if not (rt_trail.returncode != 0):
@@ -695,9 +695,9 @@ def main() -> int:
             raise AssertionError('Check failed: r_fc1.returncode != 0 and not (fc_dir / "should_not_exist.hap").exists()')
         fc_count += 1
 
-        # 6b. Environment override UNISU_ES2ABC pointing to nonexistent path
+        # 6b. Environment override OMNISU_ES2ABC pointing to nonexistent path
         fc_env = dict(os.environ)
-        fc_env["UNISU_ES2ABC"] = str(td / "missing_env_es2abc")
+        fc_env["OMNISU_ES2ABC"] = str(td / "missing_env_es2abc")
         fc_dir2 = td / "failclosed_env"
         r_fc2 = run_cmd(
             [
@@ -726,7 +726,7 @@ def main() -> int:
             "LC_ALL": "C",
             "LANG": "C",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "UNISU_NO_AUTO_TOOL_SEARCH": "1",
+            "OMNISU_NO_AUTO_TOOL_SEARCH": "1",
         }
         nonexec_fake = td / "nonexec_es2abc"
         nonexec_fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -981,12 +981,12 @@ def main() -> int:
             raise AssertionError(r_fc13.stdout)
         fc_count += 1
 
-        # 6n. --resign-in-hap carrying a legacy libunisu_mgr_napi.so without libace_napi.z.so MUST fail-closed
+        # 6n. --resign-in-hap carrying a legacy libomnisu_mgr_napi.so without libace_napi.z.so MUST fail-closed
         bad_legacy_hap = td / "bad_legacy_resign.hap"
         with zipfile.ZipFile(hap1, "r") as zin, zipfile.ZipFile(bad_legacy_hap, "w") as zout:
             for info in zin.infolist():
                 payload = zin.read(info.filename)
-                if info.filename == "libs/arm64-v8a/libunisu_mgr_napi.so":
+                if info.filename == "libs/arm64-v8a/libomnisu_mgr_napi.so":
                     payload = patched_missing
                 zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                 zi.compress_type = info.compress_type
@@ -1107,7 +1107,7 @@ def main() -> int:
             if not (len(mblob) == len(good_so_bytes)):
                 raise AssertionError(mname)
             try:
-                _bmh_gate.validate_ohos_napi_so(mblob, "libs/arm64-v8a/libunisu_mgr_napi.so")
+                _bmh_gate.validate_ohos_napi_so(mblob, "libs/arm64-v8a/libomnisu_mgr_napi.so")
                 raise AssertionError(f"Expected validate_ohos_napi_so to reject {mname}")
             except ValueError as ve:
                 if not (mneedle in str(ve)):
@@ -1135,7 +1135,7 @@ def main() -> int:
             raise AssertionError(r_fc_wx.stdout)
         print(f"[PASS] Case 5: Fail-closed compiler/stub/restool/collision/napi-elf gates ({fc_count}/28 rejected, 0 stubs)")
 
-        # 7. Cross-validate real es2abc modules.abc with in-repo C arkposed_abc_validate() + unisu_mgr_verify_hap_opts_json()
+        # 7. Cross-validate real es2abc modules.abc with in-repo C arkposed_abc_validate() + omnisu_mgr_verify_hap_opts_json()
         cc_bin = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
         c_cross_ok = False
         if cc_bin:
@@ -1148,7 +1148,7 @@ def main() -> int:
                 "#include <stdint.h>\n"
                 "#include <string.h>\n"
                 "#include \"arkposed_api.h\"\n"
-                "#include \"unisu_mgr_napi.h\"\n"
+                "#include \"omnisu_mgr_napi.h\"\n"
                 "int main(int argc, char **argv) {\n"
                 "    if (argc < 4) return 1;\n"
                 "    FILE *f = fopen(argv[1], \"rb\");\n"
@@ -1164,7 +1164,7 @@ def main() -> int:
                 "    free(buf);\n"
                 "    if (rc_abc != 0 || hdr.num_classes < 4U) return 4;\n"
                 "    char jbuf[512];\n"
-                "    int rc_hap = unisu_mgr_verify_hap_opts_json(argv[2], argv[3], true, 1796515200LL, jbuf, sizeof(jbuf));\n"
+                "    int rc_hap = omnisu_mgr_verify_hap_opts_json(argv[2], argv[3], true, 1796515200LL, jbuf, sizeof(jbuf));\n"
                 "    if (rc_hap != 0 || !strstr(jbuf, \"\\\"ok\\\":true\") || !strstr(jbuf, \"\\\"anchor_verified\\\":true\")) return 5;\n"
                 "    printf(\"C_CROSS_VERIFY_OK classes=%u indexes=%u ver=%u.%u.%u.%u\\n\", hdr.num_classes, hdr.num_indexes, hdr.version[0], hdr.version[1], hdr.version[2], hdr.version[3]);\n"
                 "    return 0;\n"
@@ -1178,14 +1178,14 @@ def main() -> int:
                 f"-I{repo_root / 'manager-app/entry/src/main/cpp'}",
                 c_chk_src,
                 repo_root / "arkposed/arkposed_dual_track.c",
-                repo_root / "manager-app/entry/src/main/cpp/unisu_mgr_napi.c",
+                repo_root / "manager-app/entry/src/main/cpp/omnisu_mgr_napi.c",
                 "-pthread", "-ldl", "-o", c_chk_bin,
             ])
             r_cx = run_cmd([c_chk_bin, abc_file, hap1, ca1]).stdout.strip()
             if not ("C_CROSS_VERIFY_OK" in r_cx):
                 raise AssertionError(r_cx)
             c_cross_ok = True
-            print(f"[PASS] Case 6: In-repo C arkposed_abc_validate() + unisu_mgr_verify_hap_opts_json() ({r_cx})")
+            print(f"[PASS] Case 6: In-repo C arkposed_abc_validate() + omnisu_mgr_verify_hap_opts_json() ({r_cx})")
 
         # 8. External OpenSSL CMS cross-verification on ALL 4 CMS blobs (Profile + AppSig + 2 detached CodeSign)
         openssl_bin = shutil.which("openssl")
@@ -1233,13 +1233,13 @@ def main() -> int:
             if not ((ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)):
                 raise AssertionError('Check failed: (ec_ver, ec_cnt, ec_sz, ec_alg, ec_dlen) == (2, 1, 40, 0x0201, 32)')
 
-            # 8c. CodeSign (0x20000003) detached CMS signatures for HAP + libunisu_mgr_napi.so
+            # 8c. CodeSign (0x20000003) detached CMS signatures for HAP + libomnisu_mgr_napi.so
             hap_cs_cms, libs_cs_cms = extract_codesign_cms_blobs(subs[0x20000003])
-            if not ("libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms):
-                raise AssertionError('Check failed: "libs/arm64-v8a/libunisu_mgr_napi.so" in libs_cs_cms')
+            if not ("libs/arm64-v8a/libomnisu_mgr_napi.so" in libs_cs_cms):
+                raise AssertionError('Check failed: "libs/arm64-v8a/libomnisu_mgr_napi.so" in libs_cs_cms')
             owner_oid_der = bytes.fromhex("2b060104018f5b028278010401")
-            if not (owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"]):
-                raise AssertionError('Check failed: owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libunisu_mgr_nap...')
+            if not (owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libomnisu_mgr_napi.so"]):
+                raise AssertionError('Check failed: owner_oid_der in hap_cs_cms and owner_oid_der in libs_cs_cms["libs/arm64-v8a/libomnisu_mgr_nap...')
 
             hap_fsv_p = td / "hap_fsv.bin"
             hap_fsv_p.write_bytes(compute_fsverity_44(hap_bytes[:sb_start]))
@@ -1254,7 +1254,7 @@ def main() -> int:
             so_fsv_p = td / "so_fsv.bin"
             so_fsv_p.write_bytes(compute_fsverity_44(so_raw))
             so_cs_p = td / "cs_so.der"
-            so_cs_p.write_bytes(libs_cs_cms["libs/arm64-v8a/libunisu_mgr_napi.so"])
+            so_cs_p.write_bytes(libs_cs_cms["libs/arm64-v8a/libomnisu_mgr_napi.so"])
             run_cmd([
                 openssl_bin, "cms", "-verify", "-binary",
                 "-inform", "DER", "-in", so_cs_p, "-content", so_fsv_p,
@@ -1290,22 +1290,22 @@ def main() -> int:
         onebit_tamper_rejected = 0
         if openssl_bin:
             now_ep = int(time.time()) + 120
-            chain_a = generate_ephemeral_p256_chain(openssl_bin, td / "ext_chain_a", "device", "UniOHOS Test", "A")
-            chain_b = generate_ephemeral_p256_chain(openssl_bin, td / "ext_chain_b", "device", "UniOHOS Other", "B")
+            chain_a = generate_ephemeral_p256_chain(openssl_bin, td / "ext_chain_a", "device", "OmniSU Test", "A")
+            chain_b = generate_ephemeral_p256_chain(openssl_bin, td / "ext_chain_b", "device", "OmniSU Other", "B")
             chain_sec1 = generate_ephemeral_p256_chain(
-                openssl_bin, td / "ext_chain_sec1", "", "UniOHOS SEC1", "S1", use_sec1=True
+                openssl_bin, td / "ext_chain_sec1", "", "OmniSU SEC1", "S1", use_sec1=True
             )
 
             # 9a. Build twice independently via env-var + CLI device-trusted mode
-            dt_r1_hap = td / "dt_r1/UniSUManager_trusted.hap"
+            dt_r1_hap = td / "dt_r1/OmniSUManager_trusted.hap"
             dt_r1_ca = td / "dt_r1/root.der"
             dt_r1_pre = td / "dt_r1/preinstall.json"
             dt_r1_rep = td / "dt_r1/report.json"
             env_dt = dict(os.environ)
-            env_dt["UNISU_SIGNING_MODE"] = "device-trusted"
-            env_dt["UNISU_SIGNING_KEY_DIR"] = str(chain_a["dir"])
-            env_dt["UNISU_TRUSTED_ROOT_CA_JSON"] = str(chain_a["trusted_root_ca_json"])
-            env_dt["UNISU_TRUSTED_APPS_SOURCES_JSON"] = str(chain_a["trusted_apps_sources_json"])
+            env_dt["OMNISU_SIGNING_MODE"] = "device-trusted"
+            env_dt["OMNISU_SIGNING_KEY_DIR"] = str(chain_a["dir"])
+            env_dt["OMNISU_TRUSTED_ROOT_CA_JSON"] = str(chain_a["trusted_root_ca_json"])
+            env_dt["OMNISU_TRUSTED_APPS_SOURCES_JSON"] = str(chain_a["trusted_apps_sources_json"])
             run_cmd([
                 sys.executable, "-B", builder_py,
                 "--manager-app-dir", repo_root / "manager-app",
@@ -1320,7 +1320,7 @@ def main() -> int:
                 *(["--ark-disasm", ark_disasm] if ark_disasm is not None else []),
             ], env=env_dt)
 
-            dt_r2_hap = td / "dt_r2/UniSUManager_trusted.hap"
+            dt_r2_hap = td / "dt_r2/OmniSUManager_trusted.hap"
             dt_r2_ca = td / "dt_r2/root.der"
             run_cmd([
                 sys.executable, "-B", builder_py,
@@ -1353,7 +1353,7 @@ def main() -> int:
                 raise AssertionError('Check failed: dt_rep["signing"]["trust_store_checks"]["trusted_apps_sources_json"]["verified"] is True')
 
             # 9b. --resign-in-hap from dev-ca HAP MUST be byte-identical to from-scratch device-trusted build
-            dt_rs_hap = td / "dt_resign/UniSUManager_trusted.hap"
+            dt_rs_hap = td / "dt_resign/OmniSUManager_trusted.hap"
             dt_rs_ca = td / "dt_resign/root.der"
             run_cmd([
                 sys.executable, "-B", builder_py,
@@ -1369,17 +1369,17 @@ def main() -> int:
             if not (sha256_file(dt_rs_hap) == dt_h1):
                 raise AssertionError("resign-in-hap output differs from clean device-trusted build")
 
-            # 9c. host_unisu hap-verify --require-root-ca positive + cross-anchor reject (dev-ca root MUST reject!)
+            # 9c. host_omnisu hap-verify --require-root-ca positive + cross-anchor reject (dev-ca root MUST reject!)
             dt_ok_v = run_cmd([
-                host_unisu, "hap-verify",
+                host_omnisu, "hap-verify",
                 "--file", dt_r1_hap,
                 "--require-root-ca", "--root-ca", dt_r1_ca,
                 "--check-time", "--now-epoch", str(now_ep),
             ]).stdout.strip()
-            if not ("UNISU_HAP_VERIFY=OK" in dt_ok_v and "anchor=ok" in dt_ok_v and "time=ok" in dt_ok_v):
+            if not ("OMNISU_HAP_VERIFY=OK" in dt_ok_v and "anchor=ok" in dt_ok_v and "time=ok" in dt_ok_v):
                 raise AssertionError(dt_ok_v)
             r_xca = run_cmd(
-                [host_unisu, "hap-verify", "--file", dt_r1_hap, "--require-root-ca", "--root-ca", ca1],
+                [host_omnisu, "hap-verify", "--file", dt_r1_hap, "--require-root-ca", "--root-ca", ca1],
                 allow_rc=tuple(range(1, 256)),
             )
             if not (r_xca.returncode != 0):
@@ -1391,10 +1391,10 @@ def main() -> int:
                 str(dt_rep["signing"]["app_identifier"]), now_ep, td / "dt_ossl",
             )
             pre_j = json.loads(dt_r1_pre.read_text(encoding="utf-8"))
-            if not (pre_j["target_hap_path"] == "/system/app/UniSUManager/UniSUManager.hap"):
-                raise AssertionError('Check failed: pre_j["target_hap_path"] == "/system/app/UniSUManager/UniSUManager.hap"')
-            if not (pre_j["install_list_entry"] == {"app_dir": "/system/app/UniSUManager", "removable": False}):
-                raise AssertionError('Check failed: pre_j["install_list_entry"] == {"app_dir": "/system/app/UniSUManager", "removable": False}')
+            if not (pre_j["target_hap_path"] == "/system/app/OmniSUManager/OmniSUManager.hap"):
+                raise AssertionError('Check failed: pre_j["target_hap_path"] == "/system/app/OmniSUManager/OmniSUManager.hap"')
+            if not (pre_j["install_list_entry"] == {"app_dir": "/system/app/OmniSUManager", "removable": False}):
+                raise AssertionError('Check failed: pre_j["install_list_entry"] == {"app_dir": "/system/app/OmniSUManager", "removable": False}')
             if not (pre_j["target_files"]["install_list_entry"]["json_root_type"] == "object"):
                 raise AssertionError('Check failed: pre_j["target_files"]["install_list_entry"]["json_root_type"] == "object"')
             if not (pre_j["target_files"]["install_list_capability_entry"]["json_root_type"] == "object"):
@@ -1407,7 +1407,7 @@ def main() -> int:
             spki_der_p = subprocess.check_output([openssl_bin, "pkey", "-pubin", "-outform", "DER"], input=spki_raw)
             leaf_der_p = subprocess.check_output([openssl_bin, "x509", "-in", chain_a["app_cert"], "-outform", "DER"])
             exp_sig = [
-                f"com.uniohos.unisu_{base64.b64encode(spki_der_p).decode('ascii')}",
+                f"org.omnisu.manager_{base64.b64encode(spki_der_p).decode('ascii')}",
                 hashlib.sha256(leaf_der_p).hexdigest().upper(),
                 str(dt_rep["signing"]["app_identifier"]),
             ]
@@ -1439,7 +1439,7 @@ def main() -> int:
             dt_bytes = dt_r1_hap.read_bytes()
             dt_sb_start, _ = parse_hap_subblocks(dt_bytes)
             with zipfile.ZipFile(dt_r1_hap, "r") as zf:
-                for entry_name in ("ets/modules.abc", "libs/arm64-v8a/libunisu_mgr_napi.so", "module.json"):
+                for entry_name in ("ets/modules.abc", "libs/arm64-v8a/libomnisu_mgr_napi.so", "module.json"):
                     zi = zf.getinfo(entry_name)
                     fn_len, ex_len = struct.unpack_from("<HH", dt_bytes, zi.header_offset + 26)
                     data_pos = zi.header_offset + 30 + fn_len + ex_len + 12
@@ -1448,7 +1448,7 @@ def main() -> int:
                     tp = td / f"dt_1bit_{Path(entry_name).name}.hap"
                     tp.write_bytes(mut)
                     rt = run_cmd(
-                        [host_unisu, "hap-verify", "--file", tp, "--require-root-ca", "--root-ca", dt_r1_ca],
+                        [host_omnisu, "hap-verify", "--file", tp, "--require-root-ca", "--root-ca", dt_r1_ca],
                         allow_rc=tuple(range(1, 256)),
                     )
                     if not (rt.returncode != 0):
@@ -1467,11 +1467,11 @@ def main() -> int:
             tp_cs1.write_bytes(mut_cs1)
             if not (
                 run_cmd(
-                [host_unisu, "hap-verify", "--file", tp_cs1, "--require-root-ca", "--root-ca", dt_r1_ca],
+                [host_omnisu, "hap-verify", "--file", tp_cs1, "--require-root-ca", "--root-ca", dt_r1_ca],
                 allow_rc=tuple(range(1, 256)),
             ).returncode != 0
             ):
-                raise AssertionError('Check failed: run_cmd( [host_unisu, "hap-verify", "--file", tp_cs1, "--require-root-ca", "--root-ca", dt_r1...')
+                raise AssertionError('Check failed: run_cmd( [host_omnisu, "hap-verify", "--file", tp_cs1, "--require-root-ca", "--root-ca", dt_r1...')
             if signer_v32 is not None:
                 if not (
                     run_cmd(
@@ -1483,7 +1483,7 @@ def main() -> int:
             onebit_tamper_rejected += 1
 
             # 9f. SEC1 key format + debug profile mode under device-trusted
-            sec1_hap = td / "dt_sec1/UniSUManager_sec1.hap"
+            sec1_hap = td / "dt_sec1/OmniSUManager_sec1.hap"
             sec1_ca = td / "dt_sec1/root.der"
             run_cmd([
                 sys.executable, "-B", builder_py,
@@ -1503,28 +1503,28 @@ def main() -> int:
                 str(dt_rep["signing"]["app_identifier"]), now_ep, td / "dt_sec1_ossl", expect_debug=True,
             )
             if not (
-                "UNISU_HAP_VERIFY=OK" in run_cmd([
-                host_unisu, "hap-verify", "--file", sec1_hap,
+                "OMNISU_HAP_VERIFY=OK" in run_cmd([
+                host_omnisu, "hap-verify", "--file", sec1_hap,
                 "--require-root-ca", "--root-ca", sec1_ca,
                 "--check-time", "--now-epoch", str(now_ep),
             ]).stdout
             ):
-                raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", sec1_hap, "--require-r...')
+                raise AssertionError('Check failed: "OMNISU_HAP_VERIFY=OK" in run_cmd([ host_omnisu, "hap-verify", "--file", sec1_hap, "--require-r...')
 
-            # 9g. Explicit --signing-mode dev-ca ignores ambient UNISU_SIGNING_KEY_DIR (zero mixing)
+            # 9g. Explicit --signing-mode dev-ca ignores ambient OMNISU_SIGNING_KEY_DIR (zero mixing)
             #     + --out-preinstall-config in dev-ca mode + 2050+ GeneralizedTime E2E
             clean_env_9g = {
                 k: v for k, v in os.environ.items()
                 if k not in (
-                    "UNISU_SIGNING_MODE", "UNISU_SIGNING_KEY_DIR", "UNISU_TRUSTED_CERT_DIR",
-                    "UNISU_SIGNING_CERT_PREFIX", "UNISU_TRUSTED_ROOT_CA_JSON",
-                    "UNISU_TRUSTED_APPS_SOURCES_JSON", "UNISU_EXTERNAL_HAP_SIGNER",
+                    "OMNISU_SIGNING_MODE", "OMNISU_SIGNING_KEY_DIR", "OMNISU_TRUSTED_CERT_DIR",
+                    "OMNISU_SIGNING_CERT_PREFIX", "OMNISU_TRUSTED_ROOT_CA_JSON",
+                    "OMNISU_TRUSTED_APPS_SOURCES_JSON", "OMNISU_EXTERNAL_HAP_SIGNER",
                 )
             }
             amb_devca_env = dict(clean_env_9g)
-            amb_devca_env["UNISU_SIGNING_KEY_DIR"] = str(chain_a["dir"])
-            amb_devca_env["UNISU_EXTERNAL_HAP_SIGNER"] = "/nonexistent/should_not_be_used"
-            devca_iso_hap = td / "devca_iso/UniSUManager.hap"
+            amb_devca_env["OMNISU_SIGNING_KEY_DIR"] = str(chain_a["dir"])
+            amb_devca_env["OMNISU_EXTERNAL_HAP_SIGNER"] = "/nonexistent/should_not_be_used"
+            devca_iso_hap = td / "devca_iso/OmniSUManager.hap"
             devca_iso_ca = td / "devca_iso/root.der"
             devca_iso_pre = td / "devca_iso/pre.json"
             run_cmd([
@@ -1542,7 +1542,7 @@ def main() -> int:
             if not (devca_pre_j["trust_chain_summary"]["signing_mode"] == "dev-ca"):
                 raise AssertionError('Check failed: devca_pre_j["trust_chain_summary"]["signing_mode"] == "dev-ca"')
 
-            y2050_hap = td / "y2050/UniSUManager.hap"
+            y2050_hap = td / "y2050/OmniSUManager.hap"
             y2050_ca = td / "y2050/root.der"
             run_cmd([
                 sys.executable, "-B", builder_py,
@@ -1556,13 +1556,13 @@ def main() -> int:
                 "--work-dir", td / "y2050/scratch",
             ], env=clean_env_9g)
             if not (
-                "UNISU_HAP_VERIFY=OK" in run_cmd([
-                host_unisu, "hap-verify", "--file", y2050_hap,
+                "OMNISU_HAP_VERIFY=OK" in run_cmd([
+                host_omnisu, "hap-verify", "--file", y2050_hap,
                 "--require-root-ca", "--root-ca", y2050_ca,
                 "--check-time", "--now-epoch", "2695464000",
             ]).stdout
             ):
-                raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", y2050_hap, "--require-...')
+                raise AssertionError('Check failed: "OMNISU_HAP_VERIFY=OK" in run_cmd([ host_omnisu, "hap-verify", "--file", y2050_hap, "--require-...')
 
             print(
                 f"[PASS] Case 9: device-trusted external PEM chain (R1==R2, resign parity, preinstall config, "
@@ -1573,9 +1573,9 @@ def main() -> int:
             clean_env = {
                 k: v for k, v in os.environ.items()
                 if k not in (
-                    "UNISU_SIGNING_MODE", "UNISU_SIGNING_KEY_DIR", "UNISU_TRUSTED_CERT_DIR",
-                    "UNISU_SIGNING_CERT_PREFIX", "UNISU_TRUSTED_ROOT_CA_JSON",
-                    "UNISU_TRUSTED_APPS_SOURCES_JSON", "UNISU_EXTERNAL_HAP_SIGNER",
+                    "OMNISU_SIGNING_MODE", "OMNISU_SIGNING_KEY_DIR", "OMNISU_TRUSTED_CERT_DIR",
+                    "OMNISU_SIGNING_CERT_PREFIX", "OMNISU_TRUSTED_ROOT_CA_JSON",
+                    "OMNISU_TRUSTED_APPS_SOURCES_JSON", "OMNISU_EXTERNAL_HAP_SIGNER",
                 )
             }
 
@@ -1651,7 +1651,7 @@ def main() -> int:
             # 10.11 Encrypted/corrupt key PEM (and verify stderr leaks zero secret tokens)
             enc_dir = td / "bad_encrypted_key"
             shutil.copytree(chain_a["dir"], enc_dir)
-            secret_canary = "UNISU_NEVER_LEAK_CANARY_9981"
+            secret_canary = "OMNISU_NEVER_LEAK_CANARY_9981"
             enc_hdr = "-----" + "BEGIN ENCRYPTED " + "PRIVATE KEY-----"
             enc_ftr = "-----" + "END ENCRYPTED " + "PRIVATE KEY-----"
             (enc_dir / "device_app_signing.key.pem").write_text(
@@ -1667,7 +1667,7 @@ def main() -> int:
             assert_fc("ambiguous_prefix", ["--signing-mode", "device-trusted", "--signing-key-dir", amb_dir])
 
             # 10.13 Confused-deputy --external-signer emitting chain_b HAP while builder validated chain_a
-            chain_b_hap = td / "dt_chain_b/UniSUManager_b.hap"
+            chain_b_hap = td / "dt_chain_b/OmniSUManager_b.hap"
             chain_b_ca = td / "dt_chain_b/root.der"
             run_cmd([
                 sys.executable, "-B", builder_py,
@@ -1712,9 +1712,9 @@ def main() -> int:
                 "--napi-so", napi_so,
             ])
 
-            # 10.16 Ambient UNISU_SIGNING_KEY_DIR without --signing-mode MUST fail-closed (no silent downgrade)
+            # 10.16 Ambient OMNISU_SIGNING_KEY_DIR without --signing-mode MUST fail-closed (no silent downgrade)
             env_ambient = dict(clean_env)
-            env_ambient["UNISU_SIGNING_KEY_DIR"] = str(chain_a["dir"])
+            env_ambient["OMNISU_SIGNING_KEY_DIR"] = str(chain_a["dir"])
             assert_fc("ambient_key_dir_without_mode", [], env_ov=env_ambient)
 
             # 10.17..10.24 Direct strict X.509 / DER / PKCS#8 / DN / strip_hap_signing_block hardening gates
@@ -1725,9 +1725,9 @@ def main() -> int:
             d_r = bmh._derive_scalar(b"ut_der_fc", b"root")
             d_s = bmh._derive_scalar(b"ut_der_fc", b"sub")
             d_l = bmh._derive_scalar(b"ut_der_fc", b"leaf")
-            dn_r = bmh.build_x509_name("UniOHOS UT", "DER Root")
-            dn_s = bmh.build_x509_name("UniOHOS UT", "DER Sub")
-            dn_l = bmh.build_x509_name("UniOHOS UT", "DER Leaf")
+            dn_r = bmh.build_x509_name("OmniSU UT", "DER Root")
+            dn_s = bmh.build_x509_name("OmniSU UT", "DER Sub")
+            dn_l = bmh.build_x509_name("OmniSU UT", "DER Leaf")
             sa_ok = bmh.der_tlv(0x30, bmh.der_oid(bmh.OID_ECDSA_SHA256))
 
             def mk_raw_cert(ser_tlv: bytes, sa_tlv: bytes, val_tlv: bytes, exts_tlv: bytes,
@@ -1786,10 +1786,10 @@ def main() -> int:
             nc_ts = nc_dir / "ts.json"
             nc_ts.write_text(json.dumps({"trust-app-source": [{
                 "name": "CritKU",
-                "root-ca": "O=UniOHOS UT, CN=DER Root",
-                "issuer-ca": "O=UniOHOS UT, CN=DER Sub",
-                "app-signing-cert": "O=UniOHOS UT, CN=DER Leaf",
-                "profile-signing-certificate": "O=UniOHOS UT, CN=DER Leaf",
+                "root-ca": "O=OmniSU UT, CN=DER Root",
+                "issuer-ca": "O=OmniSU UT, CN=DER Sub",
+                "app-signing-cert": "O=OmniSU UT, CN=DER Leaf",
+                "profile-signing-certificate": "O=OmniSU UT, CN=DER Leaf",
                 "max-certs-path": 3,
                 "critialcal-cert-extension": ["keyusage"],
             }]}), encoding="utf-8")
@@ -1887,7 +1887,7 @@ def main() -> int:
                 if args.device_trusted_sources_json:
                     real_extra.extend(["--trusted-apps-sources-json", Path(args.device_trusted_sources_json).resolve()])
 
-                real_nat_hap = td / "real_dt_native/UniSUManager_trusted.hap"
+                real_nat_hap = td / "real_dt_native/OmniSUManager_trusted.hap"
                 real_nat_ca = td / "real_dt_native/root.der"
                 real_nat_rep = td / "real_dt_native/report.json"
                 run_cmd([
@@ -1911,13 +1911,13 @@ def main() -> int:
                     str(real_nat_j["signing"]["app_identifier"]), 1796572800, td / "real_nat_ossl",
                 )
                 if not (
-                    "UNISU_HAP_VERIFY=OK" in run_cmd([
-                    host_unisu, "hap-verify", "--file", real_nat_hap,
+                    "OMNISU_HAP_VERIFY=OK" in run_cmd([
+                    host_omnisu, "hap-verify", "--file", real_nat_hap,
                     "--require-root-ca", "--root-ca", real_nat_ca,
                     "--check-time", "--now-epoch", "1796572800",
                 ]).stdout
                 ):
-                    raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", real_nat_hap, "--requi...')
+                    raise AssertionError('Check failed: "OMNISU_HAP_VERIFY=OK" in run_cmd([ host_omnisu, "hap-verify", "--file", real_nat_hap, "--requi...')
 
                 real_ext_sha = ""
                 if signer_v32 is not None:
@@ -1927,7 +1927,7 @@ def main() -> int:
                     ]).stdout.strip()
                     if not ("VERIFY_OK ver=3 blocks=3" in r_rn_v32):
                         raise AssertionError('Check failed: "VERIFY_OK ver=3 blocks=3" in r_rn_v32')
-                    real_ext_hap = td / "real_dt_ext/UniSUManager_trusted.hap"
+                    real_ext_hap = td / "real_dt_ext/OmniSUManager_trusted.hap"
                     real_ext_ca = td / "real_dt_ext/root.der"
                     run_cmd([
                         sys.executable, "-B", builder_py,
@@ -1947,13 +1947,13 @@ def main() -> int:
                         str(real_nat_j["signing"]["app_identifier"]), 1796572800, td / "real_ext_ossl",
                     )
                     if not (
-                        "UNISU_HAP_VERIFY=OK" in run_cmd([
-                        host_unisu, "hap-verify", "--file", real_ext_hap,
+                        "OMNISU_HAP_VERIFY=OK" in run_cmd([
+                        host_omnisu, "hap-verify", "--file", real_ext_hap,
                         "--require-root-ca", "--root-ca", real_ext_ca,
                         "--check-time", "--now-epoch", "1796572800",
                     ]).stdout
                     ):
-                        raise AssertionError('Check failed: "UNISU_HAP_VERIFY=OK" in run_cmd([ host_unisu, "hap-verify", "--file", real_ext_hap, "--requi...')
+                        raise AssertionError('Check failed: "OMNISU_HAP_VERIFY=OK" in run_cmd([ host_omnisu, "hap-verify", "--file", real_ext_hap, "--requi...')
                     real_ext_sha = sha256_file(real_ext_hap)
 
                     # Real external signer confused-deputy test (multi-prefix dir with --cert-prefix custom)
@@ -2003,7 +2003,7 @@ def main() -> int:
             "restool_dump_resources": len(dump_j["resource"]),
             "signing": rep1["signing"],
             "ark_disasm_closure": rep1["ark_disasm_closure"],
-            "host_unisu_verify": ok_v,
+            "host_omnisu_verify": ok_v,
             "signer_v32_verify": v32_line,
             "tamper_rejected": f"{tamper_count}/5",
             "fail_closed_gates": f"{fc_count}/28",
@@ -2015,7 +2015,7 @@ def main() -> int:
             op = Path(args.out_json).resolve()
             op.parent.mkdir(parents=True, exist_ok=True)
             op.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        print("UNISU_MANAGER_HAP_BUILD_TEST_ALL_PASS=1")
+        print("OMNISU_MANAGER_HAP_BUILD_TEST_ALL_PASS=1")
         return 0
     finally:
         if td.exists():

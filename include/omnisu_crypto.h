@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * unisu_crypto.h - Dependency-Free FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
- * with Constant-Time Verification for Persisted UniSU Config & Profile Integrity.
+ * omnisu_crypto.h - Dependency-Free FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
+ * with Constant-Time Verification for Persisted OmniSU Config & Profile Integrity.
  */
-#ifndef UNISU_PUB_CRYPTO_H
-#define UNISU_PUB_CRYPTO_H
+#ifndef OMNISU_CRYPTO_H
+#define OMNISU_CRYPTO_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -15,28 +15,28 @@
 extern "C" {
 #endif
 
-#define UNISU_HMAC_KEY_BYTES 32U
-#define UNISU_HMAC_TAG_BYTES 32U
+#define OMNISU_HMAC_KEY_BYTES 32U
+#define OMNISU_HMAC_TAG_BYTES 32U
 
-struct unisu_sha256_ctx {
+struct omnisu_sha256_ctx {
     uint32_t state[8];
     uint64_t bitcount;
     uint8_t  buf[64];
     size_t   buflen;
 };
 
-static inline uint32_t unisu_rotr32(uint32_t x, uint32_t n)
+static inline uint32_t omnisu_rotr32(uint32_t x, uint32_t n)
 {
     return (x >> n) | (x << (32U - n));
 }
 
-static inline uint32_t unisu_load_be32(const uint8_t *p)
+static inline uint32_t omnisu_load_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
-static inline void unisu_store_be32(uint8_t *p, uint32_t v)
+static inline void omnisu_store_be32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v >> 24);
     p[1] = (uint8_t)(v >> 16);
@@ -44,7 +44,7 @@ static inline void unisu_store_be32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v & 0xFFU);
 }
 
-static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const uint8_t *blk)
+static inline void omnisu_sha256_transform(struct omnisu_sha256_ctx *ctx, const uint8_t *blk)
 {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -68,10 +68,10 @@ static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const ui
     uint32_t a, b, c, d, e, f, g, h;
 
     for (size_t i = 0U; i < 16U; i++)
-        w[i] = unisu_load_be32(blk + i * 4U);
+        w[i] = omnisu_load_be32(blk + i * 4U);
     for (size_t i = 16U; i < 64U; i++) {
-        uint32_t s0 = unisu_rotr32(w[i - 15U], 7U) ^ unisu_rotr32(w[i - 15U], 18U) ^ (w[i - 15U] >> 3U);
-        uint32_t s1 = unisu_rotr32(w[i - 2U], 17U) ^ unisu_rotr32(w[i - 2U], 19U) ^ (w[i - 2U] >> 10U);
+        uint32_t s0 = omnisu_rotr32(w[i - 15U], 7U) ^ omnisu_rotr32(w[i - 15U], 18U) ^ (w[i - 15U] >> 3U);
+        uint32_t s1 = omnisu_rotr32(w[i - 2U], 17U) ^ omnisu_rotr32(w[i - 2U], 19U) ^ (w[i - 2U] >> 10U);
         w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
     }
 
@@ -79,10 +79,10 @@ static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const ui
     e = ctx->state[4]; f = ctx->state[5]; g = ctx->state[6]; h = ctx->state[7];
 
     for (size_t i = 0U; i < 64U; i++) {
-        uint32_t S1 = unisu_rotr32(e, 6U) ^ unisu_rotr32(e, 11U) ^ unisu_rotr32(e, 25U);
+        uint32_t S1 = omnisu_rotr32(e, 6U) ^ omnisu_rotr32(e, 11U) ^ omnisu_rotr32(e, 25U);
         uint32_t ch = (e & f) ^ ((~e) & g);
         uint32_t temp1 = h + S1 + ch + k[i] + w[i];
-        uint32_t S0 = unisu_rotr32(a, 2U) ^ unisu_rotr32(a, 13U) ^ unisu_rotr32(a, 22U);
+        uint32_t S0 = omnisu_rotr32(a, 2U) ^ omnisu_rotr32(a, 13U) ^ omnisu_rotr32(a, 22U);
         uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t temp2 = S0 + maj;
 
@@ -94,7 +94,7 @@ static inline void unisu_sha256_transform(struct unisu_sha256_ctx *ctx, const ui
     ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
 }
 
-static inline void unisu_sha256_init(struct unisu_sha256_ctx *ctx)
+static inline void omnisu_sha256_init(struct omnisu_sha256_ctx *ctx)
 {
     ctx->state[0] = 0x6a09e667U; ctx->state[1] = 0xbb67ae85U;
     ctx->state[2] = 0x3c6ef372U; ctx->state[3] = 0xa54ff53aU;
@@ -104,7 +104,7 @@ static inline void unisu_sha256_init(struct unisu_sha256_ctx *ctx)
     ctx->buflen = 0U;
 }
 
-static inline void unisu_sha256_update(struct unisu_sha256_ctx *ctx, const void *data, size_t len)
+static inline void omnisu_sha256_update(struct omnisu_sha256_ctx *ctx, const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;
     size_t i = 0U;
@@ -120,12 +120,12 @@ static inline void unisu_sha256_update(struct unisu_sha256_ctx *ctx, const void 
         ctx->buflen += take;
         i += take;
         if (ctx->buflen == 64U) {
-            unisu_sha256_transform(ctx, ctx->buf);
+            omnisu_sha256_transform(ctx, ctx->buf);
             ctx->buflen = 0U;
         }
     }
     while (i + 64U <= len) {
-        unisu_sha256_transform(ctx, p + i);
+        omnisu_sha256_transform(ctx, p + i);
         i += 64U;
     }
     if (i < len) {
@@ -135,31 +135,31 @@ static inline void unisu_sha256_update(struct unisu_sha256_ctx *ctx, const void 
     }
 }
 
-static inline void unisu_sha256_final(struct unisu_sha256_ctx *ctx, uint8_t out[32])
+static inline void omnisu_sha256_final(struct omnisu_sha256_ctx *ctx, uint8_t out[32])
 {
     ctx->buf[ctx->buflen++] = 0x80U;
     if (ctx->buflen > 56U) {
         memset(ctx->buf + ctx->buflen, 0, 64U - ctx->buflen);
-        unisu_sha256_transform(ctx, ctx->buf);
+        omnisu_sha256_transform(ctx, ctx->buf);
         ctx->buflen = 0U;
     }
     memset(ctx->buf + ctx->buflen, 0, 56U - ctx->buflen);
-    unisu_store_be32(ctx->buf + 56U, (uint32_t)(ctx->bitcount >> 32));
-    unisu_store_be32(ctx->buf + 60U, (uint32_t)(ctx->bitcount & 0xFFFFFFFFULL));
-    unisu_sha256_transform(ctx, ctx->buf);
+    omnisu_store_be32(ctx->buf + 56U, (uint32_t)(ctx->bitcount >> 32));
+    omnisu_store_be32(ctx->buf + 60U, (uint32_t)(ctx->bitcount & 0xFFFFFFFFULL));
+    omnisu_sha256_transform(ctx, ctx->buf);
     for (size_t i = 0U; i < 8U; i++)
-        unisu_store_be32(out + i * 4U, ctx->state[i]);
+        omnisu_store_be32(out + i * 4U, ctx->state[i]);
 }
 
-static inline void unisu_sha256(const void *data, size_t len, uint8_t out[32])
+static inline void omnisu_sha256(const void *data, size_t len, uint8_t out[32])
 {
-    struct unisu_sha256_ctx ctx;
-    unisu_sha256_init(&ctx);
-    unisu_sha256_update(&ctx, data, len);
-    unisu_sha256_final(&ctx, out);
+    struct omnisu_sha256_ctx ctx;
+    omnisu_sha256_init(&ctx);
+    omnisu_sha256_update(&ctx, data, len);
+    omnisu_sha256_final(&ctx, out);
 }
 
-static inline void unisu_memzero_explicit(void *buf, size_t len)
+static inline void omnisu_memzero_explicit(void *buf, size_t len)
 {
     volatile uint8_t *p = (volatile uint8_t *)buf;
 
@@ -170,7 +170,7 @@ static inline void unisu_memzero_explicit(void *buf, size_t len)
     __asm__ __volatile__("" : : "r"(p) : "memory");
 }
 
-static inline bool unisu_ct_is_all_zero(const void *buf, size_t len)
+static inline bool omnisu_ct_is_all_zero(const void *buf, size_t len)
 {
     const volatile uint8_t *p = (const volatile uint8_t *)buf;
     uint8_t acc = 0U;
@@ -182,43 +182,43 @@ static inline bool unisu_ct_is_all_zero(const void *buf, size_t len)
     return acc == 0U;
 }
 
-static inline void unisu_hmac_sha256(const void *key, size_t key_len,
+static inline void omnisu_hmac_sha256(const void *key, size_t key_len,
                                      const void *data, size_t data_len,
                                      uint8_t out[32])
 {
     uint8_t kblock[64];
     uint8_t pad[64];
     uint8_t inner_hash[32];
-    struct unisu_sha256_ctx ctx;
+    struct omnisu_sha256_ctx ctx;
 
     memset(kblock, 0, sizeof(kblock));
     if (key && key_len > 64U) {
-        unisu_sha256(key, key_len, kblock);
+        omnisu_sha256(key, key_len, kblock);
     } else if (key && key_len > 0U) {
         memcpy(kblock, key, key_len);
     }
 
     for (size_t i = 0U; i < 64U; i++)
         pad[i] = kblock[i] ^ 0x36U;
-    unisu_sha256_init(&ctx);
-    unisu_sha256_update(&ctx, pad, sizeof(pad));
-    unisu_sha256_update(&ctx, data, data_len);
-    unisu_sha256_final(&ctx, inner_hash);
+    omnisu_sha256_init(&ctx);
+    omnisu_sha256_update(&ctx, pad, sizeof(pad));
+    omnisu_sha256_update(&ctx, data, data_len);
+    omnisu_sha256_final(&ctx, inner_hash);
 
     for (size_t i = 0U; i < 64U; i++)
         pad[i] = kblock[i] ^ 0x5CU;
-    unisu_sha256_init(&ctx);
-    unisu_sha256_update(&ctx, pad, sizeof(pad));
-    unisu_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
-    unisu_sha256_final(&ctx, out);
+    omnisu_sha256_init(&ctx);
+    omnisu_sha256_update(&ctx, pad, sizeof(pad));
+    omnisu_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
+    omnisu_sha256_final(&ctx, out);
 
-    unisu_memzero_explicit(kblock, sizeof(kblock));
-    unisu_memzero_explicit(pad, sizeof(pad));
-    unisu_memzero_explicit(inner_hash, sizeof(inner_hash));
-    unisu_memzero_explicit(&ctx, sizeof(ctx));
+    omnisu_memzero_explicit(kblock, sizeof(kblock));
+    omnisu_memzero_explicit(pad, sizeof(pad));
+    omnisu_memzero_explicit(inner_hash, sizeof(inner_hash));
+    omnisu_memzero_explicit(&ctx, sizeof(ctx));
 }
 
-static inline bool unisu_ct_memeq(const void *a, const void *b, size_t len)
+static inline bool omnisu_ct_memeq(const void *a, const void *b, size_t len)
 {
     const volatile uint8_t *pa = (const volatile uint8_t *)a;
     const volatile uint8_t *pb = (const volatile uint8_t *)b;
@@ -233,4 +233,4 @@ static inline bool unisu_ct_memeq(const void *a, const void *b, size_t len)
 }
 #endif
 
-#endif /* UNISU_PUB_CRYPTO_H */
+#endif /* OMNISU_CRYPTO_H */

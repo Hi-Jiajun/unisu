@@ -3,8 +3,8 @@
  * spawnisk_api.h - Standard C ABI v1 for HarmonyOS NEXT / OpenHarmony
  * AppSpawn & NWebSpawn Runtime Extension Modules (Spawnisk).
  */
-#ifndef UNISU_PUB_SPAWNISK_API_H
-#define UNISU_PUB_SPAWNISK_API_H
+#ifndef OMNISU_SPAWNISK_API_H
+#define OMNISU_SPAWNISK_API_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -363,4 +363,4 @@ static inline bool spawnisk_scope_matches(const char *scope_text, const char *bu
 }
 #endif
 
-#endif /* UNISU_PUB_SPAWNISK_API_H */
+#endif /* OMNISU_SPAWNISK_API_H */

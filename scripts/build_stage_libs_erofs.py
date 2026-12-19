@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-STAGE_MANIFEST_MAGIC = 0x554E535447455231  # "UNSTGER1"
+STAGE_MANIFEST_MAGIC = 0x4F4D535447455231  # "OMSTGER1"
 STAGE_MANIFEST_VERSION = 1
 STAGE_FLAG_HMAC_PRESENT = 1 << 0
 STAGE_FLAG_STRICT_RO = 1 << 1
@@ -134,7 +134,7 @@ def build_once(
             "-b4096",
             f"-T{FIXED_EPOCH}",
             f"-U{fs_uuid}",
-            "-Lunisu_stage",
+            "-Lomnisu_stage",
             "--all-root",
             "--quiet",
             str(img_out),

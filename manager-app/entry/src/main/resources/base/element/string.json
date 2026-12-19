@@ -2,19 +2,19 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "UniSU Native Kernel Governance and ArkPosed Manager"
+      "value": "OmniSU 原生内核治理与 ArkPosed 管理器"
     },
     {
       "name": "EntryAbility_label",
-      "value": "UniSU"
+      "value": "OmniSU"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "UniSU Stage API 26 Privilege Manager"
+      "value": "OmniSU 原生特权管理器（API 26）"
     },
     {
       "name": "biometric_reason",
-      "value": "Authenticate privileged kernel policy and HDC root mode updates"
+      "value": "验证身份以修改内核策略或 HDC 直通 Root 模式"
     }
   ]
 }

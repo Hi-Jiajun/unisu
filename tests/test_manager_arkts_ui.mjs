@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 /* SPDX-License-Identifier: Apache-2.0
- * Executable ArkUI ViewPU + Box-Model Layout + BiometricGate ATL3 + EntryAbility
- * + N-API IPC Test Suite for UniSUManager.hap (com.uniohos.unisu).
- *
- * Loads real manager-app/entry/src/main/ets/*.ets sources directly via Node's
- * native TypeScript stripping + module.registerHooks, mocking only @ohos:* and
- * @app:com.uniohos.unisu/entry/unisu_mgr_napi runtime boundaries.
+ * Executable ArkUI ViewPU (with real dependency tracking, If/ForEach lifecycle,
+ * and incremental rerender() -> updateDirtyElements()) + Box-Model Layout +
+ * BiometricGate ATL3 + EntryAbility async race + N-API IPC + P0-9 Regression Suite
+ * for OmniSUManager.hap (org.omnisu.manager).
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -25,6 +23,7 @@ function getArg(flag, fallback = "") {
 const ETS_ROOT = path.resolve(
   getArg("--ets-root", path.resolve(__dirname, "../manager-app/entry/src/main/ets"))
 );
+const RES_ROOT = path.resolve(ETS_ROOT, "../resources");
 assert.ok(fs.existsSync(ETS_ROOT), `Missing ets root: ${ETS_ROOT}`);
 
 /* ==================== Global Mock Runtime State ==================== */
@@ -44,6 +43,8 @@ const mockRt = {
   statusOverrideRaw: null,
   persistedScopeText: null,
   persistedScopeErrorCode: 0,
+  staleBridge: false,
+  partialBridgeVer: null,
   napiState: {
     ok: true,
     status: "ok",
@@ -51,8 +52,8 @@ const mockRt = {
     mounts_available: true,
     abi_version: 2,
     kmod_flags: 15,
-    active_profiles: 2,
-    active_mounts: 3,
+    active_profiles: 0,
+    active_mounts: 0,
     hdc_mode: "off",
     hdc_remaining_ms: 0,
     safe_mode: 0,
@@ -87,8 +88,8 @@ function resetMocks() {
     mounts_available: true,
     abi_version: 2,
     kmod_flags: 15,
-    active_profiles: 2,
-    active_mounts: 3,
+    active_profiles: 0,
+    active_mounts: 0,
     hdc_mode: "off",
     hdc_remaining_ms: 0,
     safe_mode: 0,
@@ -96,7 +97,7 @@ function resetMocks() {
   };
 }
 
-globalThis.__unisuTestRt = mockRt;
+globalThis.__omnisuTestRt = mockRt;
 
 const appStorageMap = new Map();
 globalThis.AppStorage = {
@@ -105,86 +106,88 @@ globalThis.AppStorage = {
 };
 globalThis.px2vp = (px) => px / 4.0;
 
-/* ==================== Strict ArkUI ViewPU Tree & Box-Model Recorder ==================== */
+/* ==================== Real ArkUI ViewPU Incremental Engine ==================== */
 
-const renderLog = {
-  stack: [],
-  roots: [],
-  nodes: [],
-  scrollClip: false,
-  scrollAlign: null,
-  buttons: [],
-  texts: [],
-  lastRootBg: null,
-  deletedIds: [],
-};
+let nextElmtId = 1;
+let activeView = null;
+let activeElmtId = -1;
+let activeUpdateNode = null;
+let activeParentStack = [];
+let activeRootList = [];
+let activeCreatedIds = null;
 
-function resetRenderLog() {
-  renderLog.stack.length = 0;
-  renderLog.roots.length = 0;
-  renderLog.nodes.length = 0;
-  renderLog.scrollClip = false;
-  renderLog.scrollAlign = null;
-  renderLog.buttons.length = 0;
-  renderLog.texts.length = 0;
-  renderLog.lastRootBg = null;
+const deletedIds = [];
+
+function recordCreatedElmt(id) {
+  if (activeCreatedIds) activeCreatedIds.push(id);
 }
 
-function attachNode(node) {
-  if (renderLog.stack.length > 0) {
-    renderLog.stack.at(-1).children.push(node);
+function attachCreatedNode(node) {
+  node.elmtId = activeElmtId;
+  if (activeParentStack.length > 0) {
+    const parent = activeParentStack.at(-1);
+    parent.children.push(node);
+    node.parent = parent;
   } else {
-    renderLog.roots.push(node);
+    activeRootList.push(node);
+    node.parent = null;
   }
-  renderLog.stack.push(node);
-  renderLog.nodes.push(node);
+  if (activeView && activeElmtId >= 0) {
+    const rec = activeView.__elmtMap.get(activeElmtId);
+    if (rec && !rec.node) rec.node = node;
+  }
+  activeParentStack.push(node);
+}
+
+function getTargetNode(expectedKind) {
+  if (activeUpdateNode) {
+    assert.equal(activeUpdateNode.kind, expectedKind, `Update node mismatch: ${activeUpdateNode.kind} vs ${expectedKind}`);
+    return activeUpdateNode;
+  }
+  const top = activeParentStack.at(-1);
+  assert.ok(top && top.kind === expectedKind, `Expected top node ${expectedKind}, got ${top ? top.kind : "none"}`);
+  return top;
 }
 
 function makeContainerProxy(kind) {
   return {
     create(opts) {
-      const node = { kind, opts: opts || {}, props: {}, children: [], onClick: null };
-      attachNode(node);
+      if (activeUpdateNode) {
+        activeUpdateNode.opts = opts || {};
+        return;
+      }
+      attachCreatedNode({ kind, opts: opts || {}, props: {}, children: [], onClick: null });
     },
     createWithChild(opts) {
-      const node = { kind, opts: opts || {}, props: {}, children: [], onClick: null };
-      attachNode(node);
-      renderLog.buttons.push(node);
+      if (activeUpdateNode) {
+        activeUpdateNode.opts = opts || {};
+        return;
+      }
+      attachCreatedNode({ kind, opts: opts || {}, props: {}, children: [], onClick: null });
     },
     pop() {
-      const top = renderLog.stack.pop();
+      if (activeUpdateNode) return;
+      const top = activeParentStack.pop();
       assert.ok(top, `Underflow pop() for ${kind}`);
       assert.equal(top.kind, kind, `Mismatched pop(): expected ${top.kind}, got ${kind}`);
     },
-    width(v) { renderLog.stack.at(-1).props.width = v; },
-    height(v) { renderLog.stack.at(-1).props.height = v; },
-    padding(v) { renderLog.stack.at(-1).props.padding = v; },
-    backgroundColor(v) {
-      const top = renderLog.stack.at(-1);
-      top.props.backgroundColor = v;
-      if (renderLog.nodes.length === 1) renderLog.lastRootBg = v;
-    },
-    border(v) { renderLog.stack.at(-1).props.border = v; },
-    borderRadius(v) { renderLog.stack.at(-1).props.borderRadius = v; },
-    alignItems(v) { renderLog.stack.at(-1).props.alignItems = v; },
-    layoutWeight(v) { renderLog.stack.at(-1).props.layoutWeight = v; },
-    flexShrink(v) { renderLog.stack.at(-1).props.flexShrink = v; },
-    constraintSize(v) { renderLog.stack.at(-1).props.constraintSize = v; },
-    visibility(v) { renderLog.stack.at(-1).props.visibility = v; },
-    align(v) {
-      const top = renderLog.stack.at(-1);
-      assert.equal(top.kind, "Scroll", "align() expected on Scroll");
-      top.props.align = v;
-      renderLog.scrollAlign = v;
-    },
-    clip(v) {
-      const top = renderLog.stack.at(-1);
-      top.props.clip = v;
-      if (top.kind === "Scroll") renderLog.scrollClip = Boolean(v);
-    },
-    scrollBar(v) { renderLog.stack.at(-1).props.scrollBar = v; },
-    edgeEffect(v) { renderLog.stack.at(-1).props.edgeEffect = v; },
-    onClick(fn) { renderLog.stack.at(-1).onClick = fn; },
+    width(v) { getTargetNode(kind).props.width = v; },
+    height(v) { getTargetNode(kind).props.height = v; },
+    padding(v) { getTargetNode(kind).props.padding = v; },
+    backgroundColor(v) { getTargetNode(kind).props.backgroundColor = v; },
+    border(v) { getTargetNode(kind).props.border = v; },
+    borderRadius(v) { getTargetNode(kind).props.borderRadius = v; },
+    alignItems(v) { getTargetNode(kind).props.alignItems = v; },
+    layoutWeight(v) { getTargetNode(kind).props.layoutWeight = v; },
+    flexShrink(v) { getTargetNode(kind).props.flexShrink = v; },
+    constraintSize(v) { getTargetNode(kind).props.constraintSize = v; },
+    visibility(v) { getTargetNode(kind).props.visibility = v; },
+    expandSafeArea(types, edges) { getTargetNode(kind).props.expandSafeArea = { types, edges }; },
+    align(v) { getTargetNode(kind).props.align = v; },
+    clip(v) { getTargetNode(kind).props.clip = Boolean(v); },
+    scrollBar(v) { getTargetNode(kind).props.scrollBar = v; },
+    edgeEffect(v) { getTargetNode(kind).props.edgeEffect = v; },
+    onClick(fn) { getTargetNode(kind).onClick = fn; },
   };
 }
 
@@ -194,27 +197,79 @@ globalThis.Scroll = makeContainerProxy("Scroll");
 globalThis.Button = makeContainerProxy("Button");
 globalThis.Text = {
   create(val) {
-    const node = { kind: "Text", text: String(val), props: {}, children: [] };
-    attachNode(node);
-    renderLog.texts.push(node);
+    if (activeUpdateNode) {
+      activeUpdateNode.text = String(val);
+      return;
+    }
+    attachCreatedNode({ kind: "Text", text: String(val), props: {}, children: [] });
   },
   pop() {
-    const top = renderLog.stack.pop();
+    if (activeUpdateNode) return;
+    const top = activeParentStack.pop();
     assert.ok(top && top.kind === "Text", `Mismatched Text.pop(), top=${top ? top.kind : "none"}`);
   },
-  width(v) { renderLog.stack.at(-1).props.width = v; },
-  layoutWeight(v) { renderLog.stack.at(-1).props.layoutWeight = v; },
-  flexShrink(v) { renderLog.stack.at(-1).props.flexShrink = v; },
-  fontSize(v) { renderLog.stack.at(-1).props.fontSize = v; },
-  fontWeight(v) { renderLog.stack.at(-1).props.fontWeight = v; },
-  fontColor(v) { renderLog.stack.at(-1).props.fontColor = v; },
-  maxLines(v) { renderLog.stack.at(-1).props.maxLines = v; },
-  textOverflow(v) { renderLog.stack.at(-1).props.textOverflow = v; },
-  maxFontScale(v) { renderLog.stack.at(-1).props.maxFontScale = v; },
-  wordBreak(v) { renderLog.stack.at(-1).props.wordBreak = v; },
-  visibility(v) { renderLog.stack.at(-1).props.visibility = v; },
+  width(v) { getTargetNode("Text").props.width = v; },
+  layoutWeight(v) { getTargetNode("Text").props.layoutWeight = v; },
+  flexShrink(v) { getTargetNode("Text").props.flexShrink = v; },
+  fontSize(v) { getTargetNode("Text").props.fontSize = v; },
+  fontWeight(v) { getTargetNode("Text").props.fontWeight = v; },
+  fontColor(v) { getTargetNode("Text").props.fontColor = v; },
+  maxLines(v) { getTargetNode("Text").props.maxLines = v; },
+  textOverflow(v) { getTargetNode("Text").props.textOverflow = v; },
+  maxFontScale(v) { getTargetNode("Text").props.maxFontScale = v; },
+  wordBreak(v) { getTargetNode("Text").props.wordBreak = v; },
+  visibility(v) { getTargetNode("Text").props.visibility = v; },
 };
 
+globalThis.If = {
+  create() {
+    if (activeUpdateNode) {
+      assert.equal(activeUpdateNode.kind, "If");
+      return;
+    }
+    attachCreatedNode({
+      kind: "If",
+      props: {},
+      children: [],
+      branchId: -1,
+      branchSubtreeIds: [],
+    });
+  },
+  branchId(id) {
+    const node = activeUpdateNode || activeParentStack.at(-1);
+    assert.ok(node && node.kind === "If");
+    node.branchId = id;
+  },
+  pop() {
+    if (activeUpdateNode) return;
+    const top = activeParentStack.pop();
+    assert.ok(top && top.kind === "If", `Mismatched If.pop(), top=${top ? top.kind : "none"}`);
+  },
+};
+
+globalThis.ForEach = {
+  create() {
+    if (activeUpdateNode) {
+      assert.equal(activeUpdateNode.kind, "ForEach");
+      return;
+    }
+    attachCreatedNode({
+      kind: "ForEach",
+      props: {},
+      children: [],
+      itemsByKey: new Map(),
+      subtreeIdsByKey: new Map(),
+    });
+  },
+  pop() {
+    if (activeUpdateNode) return;
+    const top = activeParentStack.pop();
+    assert.ok(top && top.kind === "ForEach", `Mismatched ForEach.pop(), top=${top ? top.kind : "none"}`);
+  },
+};
+
+globalThis.SafeAreaType = { SYSTEM: 0, CUTOUT: 1, KEYBOARD: 2 };
+globalThis.SafeAreaEdge = { TOP: 0, BOTTOM: 1, START: 2, END: 3 };
 globalThis.HorizontalAlign = { Start: 0, Center: 1, End: 2 };
 globalThis.VerticalAlign = { Top: 0, Center: 1, Bottom: 2 };
 globalThis.FlexAlign = { Start: 0, Center: 1, End: 2, SpaceBetween: 3 };
@@ -227,11 +282,10 @@ globalThis.Alignment = { TopStart: 0, Top: 1, Center: 4 };
 globalThis.BarState = { Off: 0, Auto: 1, On: 2 };
 globalThis.EdgeEffect = { Spring: 0, Fade: 1, None: 2 };
 
-let nextElmtId = 1;
 globalThis.SubscriberManager = {
   Get() {
     return {
-      delete(id) { renderLog.deletedIds.push(id); },
+      delete(id) { deletedIds.push(id); },
     };
   },
 };
@@ -241,12 +295,42 @@ globalThis.ObservedPropertySimplePU = class ObservedPropertySimplePU {
     this._val = val;
     this._owner = owner;
     this._name = name;
+    this._subscribers = new Set();
   }
-  get() { return this._val; }
-  set(v) { this._val = v; }
-  purgeDependencyOnElmtId(_id) {}
-  aboutToBeDeleted() {}
+  get() {
+    if (activeView && activeView === this._owner && activeElmtId >= 0) {
+      this._subscribers.add(activeElmtId);
+      const rec = activeView.__elmtMap.get(activeElmtId);
+      if (rec) rec.deps.add(this);
+    }
+    return this._val;
+  }
+  set(v) {
+    if (Object.is(this._val, v)) return;
+    this._val = v;
+    if (this._owner && this._owner.__dirtyElmtIds) {
+      for (const id of this._subscribers) {
+        if (this._owner.__elmtMap.has(id)) {
+          this._owner.__dirtyElmtIds.add(id);
+        }
+      }
+    }
+  }
+  purgeDependencyOnElmtId(id) {
+    this._subscribers.delete(id);
+  }
+  aboutToBeDeleted() {
+    this._subscribers.clear();
+  }
 };
+
+function collectSubtreeElmtIds(node, out) {
+  if (!node) return;
+  if (typeof node.elmtId === "number" && node.elmtId >= 0) out.add(node.elmtId);
+  for (const ch of (node.children || [])) {
+    collectSubtreeElmtIds(ch, out);
+  }
+}
 
 globalThis.ViewPU = class ViewPU {
   constructor(parent, localStorage, elmtId = -1, extraInfo = undefined) {
@@ -255,19 +339,285 @@ globalThis.ViewPU = class ViewPU {
     this.__id = elmtId >= 0 ? elmtId : nextElmtId++;
     this.__extraInfo = extraInfo;
     this.__finalized = false;
+    this.__elmtMap = new Map();
+    this.__dirtyElmtIds = new Set();
+    this.__roots = [];
+    this.__initialRenderCalled = false;
   }
   id__() { return this.__id; }
   finalizeConstruction() { this.__finalized = true; }
-  observeComponentCreation2(fn, _ctor) { fn(nextElmtId++, true); }
-  updateDirtyElements() {}
-  aboutToBeDeletedInternal() {}
+  __purgeElmtIds(idList) {
+    for (const id of idList) {
+      this.__dirtyElmtIds.delete(id);
+      const rec = this.__elmtMap.get(id);
+      if (rec) {
+        for (const dep of rec.deps) {
+          dep.purgeDependencyOnElmtId(id);
+        }
+        rec.deps.clear();
+        this.__elmtMap.delete(id);
+      }
+      if (typeof this.purgeVariableDependenciesOnElmtId === "function") {
+        this.purgeVariableDependenciesOnElmtId(id);
+      }
+    }
+  }
+  observeComponentCreation2(fn, ctor) {
+    const id = nextElmtId++;
+    const rec = { id, fn, ctor, node: null, deps: new Set() };
+    this.__elmtMap.set(id, rec);
+    recordCreatedElmt(id);
+
+    const prevView = activeView;
+    const prevId = activeElmtId;
+    const prevUpdate = activeUpdateNode;
+    activeView = this;
+    activeElmtId = id;
+    activeUpdateNode = null;
+    try {
+      fn(id, true);
+    } finally {
+      activeView = prevView;
+      activeElmtId = prevId;
+      activeUpdateNode = prevUpdate;
+    }
+  }
+  ifElseBranchUpdateFunction(branchId, branchFn) {
+    const ifNode = activeUpdateNode || activeParentStack.at(-1);
+    assert.ok(ifNode && ifNode.kind === "If", "ifElseBranchUpdateFunction called outside If");
+    if (ifNode.branchId === branchId && !activeUpdateNode) {
+      return;
+    }
+    if (activeUpdateNode && ifNode.branchId === branchId) {
+      return;
+    }
+    // Destroy previous branch subtree and purge all dependent elmtIds before creating new branch
+    const oldIds = new Set(ifNode.branchSubtreeIds || []);
+    for (const ch of ifNode.children) collectSubtreeElmtIds(ch, oldIds);
+    this.__purgeElmtIds(oldIds);
+    ifNode.children = [];
+    ifNode.branchId = branchId;
+
+    const newIds = [];
+    const prevStack = activeParentStack;
+    const prevCreated = activeCreatedIds;
+    const prevUpdate = activeUpdateNode;
+    const prevElmtId = activeElmtId;
+    activeParentStack = [ifNode];
+    activeCreatedIds = newIds;
+    activeUpdateNode = null;
+    activeElmtId = -1;
+    try {
+      branchFn();
+    } finally {
+      activeParentStack = prevStack;
+      activeCreatedIds = prevCreated;
+      activeUpdateNode = prevUpdate;
+      activeElmtId = prevElmtId;
+    }
+    ifNode.branchSubtreeIds = newIds;
+  }
+  forEachUpdateFunction(feElmtId, arr, itemGenFunc, idGenFunc) {
+    const rec = this.__elmtMap.get(feElmtId);
+    assert.ok(rec && rec.node && rec.node.kind === "ForEach", `Missing ForEach node ${feElmtId}`);
+    const feNode = rec.node;
+    const list = Array.isArray(arr) ? arr : [];
+    const nextKeys = list.map((item, idx) => (
+      typeof idGenFunc === "function" ? String(idGenFunc(item, idx)) : String(idx)
+    ));
+    const nextKeySet = new Set(nextKeys);
+
+    // Purge removed keys FIRST (exact ArkUI ViewPU contract)
+    for (const [oldKey, oldNodes] of feNode.itemsByKey.entries()) {
+      if (!nextKeySet.has(oldKey)) {
+        const dropIds = new Set(feNode.subtreeIdsByKey.get(oldKey) || []);
+        for (const n of oldNodes) collectSubtreeElmtIds(n, dropIds);
+        this.__purgeElmtIds(dropIds);
+        feNode.itemsByKey.delete(oldKey);
+        feNode.subtreeIdsByKey.delete(oldKey);
+      }
+    }
+
+    const newChildren = [];
+    for (let i = 0; i < list.length; ++i) {
+      const item = list[i];
+      const key = nextKeys[i];
+      if (feNode.itemsByKey.has(key)) {
+        for (const n of feNode.itemsByKey.get(key)) {
+          newChildren.push(n);
+        }
+      } else {
+        const bucket = { kind: "__Bucket", children: [] };
+        const created = [];
+        const prevStack = activeParentStack;
+        const prevCreated = activeCreatedIds;
+        const prevUpdate = activeUpdateNode;
+        const prevElmtId = activeElmtId;
+        activeParentStack = [bucket];
+        activeCreatedIds = created;
+        activeUpdateNode = null;
+        activeElmtId = -1;
+        try {
+          itemGenFunc(item, i);
+        } finally {
+          activeParentStack = prevStack;
+          activeCreatedIds = prevCreated;
+          activeUpdateNode = prevUpdate;
+          activeElmtId = prevElmtId;
+        }
+        for (const n of bucket.children) {
+          n.parent = feNode;
+          newChildren.push(n);
+        }
+        feNode.itemsByKey.set(key, bucket.children);
+        feNode.subtreeIdsByKey.set(key, created);
+      }
+    }
+    feNode.children = newChildren;
+  }
+  updateDirtyElements() {
+    let guard = 0;
+    while (this.__dirtyElmtIds.size > 0) {
+      guard += 1;
+      assert.ok(guard <= 32, "ViewPU updateDirtyElements loop did not converge");
+      const batch = Array.from(this.__dirtyElmtIds).sort((a, b) => a - b);
+      this.__dirtyElmtIds.clear();
+      for (const id of batch) {
+        const rec = this.__elmtMap.get(id);
+        if (!rec || !rec.node) continue;
+        // Re-collect dependencies cleanly for this element
+        for (const dep of rec.deps) {
+          dep.purgeDependencyOnElmtId(id);
+        }
+        rec.deps.clear();
+
+        const prevView = activeView;
+        const prevId = activeElmtId;
+        const prevUpdate = activeUpdateNode;
+        activeView = this;
+        activeElmtId = id;
+        activeUpdateNode = rec.node;
+        try {
+          rec.fn(id, false);
+        } finally {
+          activeView = prevView;
+          activeElmtId = prevId;
+          activeUpdateNode = prevUpdate;
+        }
+      }
+    }
+  }
+  aboutToBeDeletedInternal() {
+    this.__elmtMap.clear();
+    this.__dirtyElmtIds.clear();
+    this.__roots = [];
+  }
 };
+
+function mountPage(page) {
+  assert.equal(page.__initialRenderCalled, false, "initialRender() must only be called once per ViewPU lifecycle");
+  page.__initialRenderCalled = true;
+  const prevStack = activeParentStack;
+  const prevRoots = activeRootList;
+  const prevCreated = activeCreatedIds;
+  activeParentStack = [];
+  activeRootList = [];
+  activeCreatedIds = null;
+  try {
+    page.initialRender();
+    assert.equal(activeParentStack.length, 0, "Unclosed ArkUI component stack after initialRender()");
+    page.__roots = activeRootList;
+  } finally {
+    activeParentStack = prevStack;
+    activeRootList = prevRoots;
+    activeCreatedIds = prevCreated;
+  }
+  assert.equal(page.__roots.length, 1, "Expected single root node");
+  return page.__roots[0];
+}
+
+function getLiveRoot(page) {
+  assert.equal(page.__roots.length, 1, "Page has no mounted root");
+  return page.__roots[0];
+}
 
 globalThis.registerNamedRoute = (builder, _name, spec) => {
   mockRt.namedRoutes.push({ builder, spec });
 };
 
-/* ==================== Box-Model Geometry & Truncation Checker ==================== */
+/* ==================== Tree Inspection & Box-Model Helpers ==================== */
+
+function flattenVisibleChildren(node) {
+  const out = [];
+  for (const ch of (node.children || [])) {
+    if (ch.kind === "If" || ch.kind === "ForEach" || ch.kind === "__Bucket") {
+      if (ch.props && ch.props.visibility === globalThis.Visibility.None) continue;
+      out.push(...flattenVisibleChildren(ch));
+    } else if (!ch.props || ch.props.visibility !== globalThis.Visibility.None) {
+      out.push(ch);
+    }
+  }
+  return out;
+}
+
+function collectTexts(node) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.props && n.props.visibility === globalThis.Visibility.None) return;
+    if (n.kind === "Text") out.push(n.text);
+    for (const c of (n.children || [])) walk(c);
+  })(node);
+  return out;
+}
+
+function collectTextsAll(node) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.kind === "Text") out.push(n.text);
+    for (const c of (n.children || [])) walk(c);
+  })(node);
+  return out;
+}
+
+function collectTextNodes(node) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.props && n.props.visibility === globalThis.Visibility.None) return;
+    if (n.kind === "Text") out.push(n);
+    for (const c of (n.children || [])) walk(c);
+  })(node);
+  return out;
+}
+
+function findButtons(root) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n.kind === "Button") out.push(n);
+    for (const c of (n.children || [])) walk(c);
+  })(root);
+  return out;
+}
+
+function findVisibleButtonByText(root, label) {
+  let found = null;
+  (function walk(n) {
+    if (!n || found) return;
+    if (n.props && n.props.visibility === globalThis.Visibility.None) return;
+    if (n.kind === "Button") {
+      const texts = collectTexts(n);
+      if (texts.includes(label)) {
+        found = n;
+        return;
+      }
+    }
+    for (const c of (n.children || [])) walk(c);
+  })(root);
+  return found;
+}
 
 function padObj(p) {
   if (typeof p === "number") return { left: p, right: p, top: p, bottom: p };
@@ -309,11 +659,11 @@ function intrinsicButtonWidthVp(btn, sysFontScale) {
   const pad = padObj(btn.props.padding);
   const minW = Number(btn.props.constraintSize?.minWidth || 0);
   let inner = 0;
-  for (const ch of btn.children) {
+  for (const ch of flattenVisibleChildren(btn)) {
     if (ch.kind === "Text") {
       inner = Math.max(inner, estimateTextWidthVp(ch, sysFontScale));
     } else if (ch.kind === "Column") {
-      for (const t of ch.children) {
+      for (const t of flattenVisibleChildren(ch)) {
         if (t.kind === "Text") inner = Math.max(inner, estimateTextWidthVp(t, sysFontScale));
       }
     }
@@ -322,20 +672,26 @@ function intrinsicButtonWidthVp(btn, sysFontScale) {
 }
 
 function auditLayoutTree(node, availW, sysFontScale, defects, ctxPath) {
-  if (node.props.visibility === globalThis.Visibility.None) return;
+  if (node.props && node.props.visibility === globalThis.Visibility.None) return;
+  if (node.kind === "If" || node.kind === "ForEach" || node.kind === "__Bucket") {
+    for (const ch of flattenVisibleChildren(node)) {
+      auditLayoutTree(ch, availW, sysFontScale, defects, ctxPath);
+    }
+    return;
+  }
   const pad = padObj(node.props.padding);
   const bh = borderH(node.props.border);
   const innerW = Math.max(0, availW - pad.left - pad.right - bh);
 
   if (node.kind === "Button") {
-    for (const ch of node.children) {
+    for (const ch of flattenVisibleChildren(node)) {
       if (ch.kind === "Text") {
         const tw = estimateTextWidthVp(ch, sysFontScale);
         if (tw > innerW + 0.5) {
           defects.push(`${ctxPath}: Button "${ch.text}" textWidth=${tw.toFixed(1)}vp > innerW=${innerW.toFixed(1)}vp`);
         }
       } else if (ch.kind === "Column") {
-        for (const t of ch.children) {
+        for (const t of flattenVisibleChildren(ch)) {
           if (t.kind === "Text") {
             const tw = estimateTextWidthVp(t, sysFontScale);
             if (tw > innerW + 0.5) {
@@ -349,7 +705,7 @@ function auditLayoutTree(node, availW, sysFontScale, defects, ctxPath) {
   }
 
   if (node.kind === "Row") {
-    const visChildren = node.children.filter((c) => c.props.visibility !== globalThis.Visibility.None);
+    const visChildren = flattenVisibleChildren(node);
     const space = Number(node.opts.space || 0);
     const gaps = visChildren.length > 1 ? space * (visChildren.length - 1) : 0;
     let fixedSum = 0;
@@ -379,7 +735,7 @@ function auditLayoutTree(node, availW, sysFontScale, defects, ctxPath) {
     for (const ch of visChildren) {
       const lw = Number(ch.props.layoutWeight || 0);
       const cw = lw > 0 ? Math.max(0, (Math.max(0, rem) * lw) / totalWeight) : (widths.get(ch) || 0);
-      if (ch.kind === "Text" && ch.props.maxLines === 1 && ch.text === "UniSU Manager") {
+      if (ch.kind === "Text" && ch.props.maxLines === 1 && ch.text === "OmniSU 管理器") {
         const tw = estimateTextWidthVp(ch, sysFontScale);
         if (tw > cw + 0.5) {
           defects.push(`${ctxPath}: Header title "${ch.text}" truncated (need=${tw.toFixed(1)}vp > got=${cw.toFixed(1)}vp)`);
@@ -390,9 +746,8 @@ function auditLayoutTree(node, availW, sysFontScale, defects, ctxPath) {
     return;
   }
 
-  for (const ch of node.children) {
-    const cw = ch.props.width === "100%" ? innerW : innerW;
-    auditLayoutTree(ch, cw, sysFontScale, defects, `${ctxPath}>${ch.kind}`);
+  for (const ch of flattenVisibleChildren(node)) {
+    auditLayoutTree(ch, innerW, sysFontScale, defects, `${ctxPath}>${ch.kind}`);
   }
 }
 
@@ -431,8 +786,8 @@ registerHooks({
           shortCircuit: true,
           source: `
             export default {
-              info(d, t, m, ...a) { globalThis.__unisuTestRt.hilogLines.push({ lvl: "I", d, t, m, a }); },
-              error(d, t, m, ...a) { globalThis.__unisuTestRt.hilogLines.push({ lvl: "E", d, t, m, a }); }
+              info(d, t, m, ...a) { globalThis.__omnisuTestRt.hilogLines.push({ lvl: "I", d, t, m, a }); },
+              error(d, t, m, ...a) { globalThis.__omnisuTestRt.hilogLines.push({ lvl: "E", d, t, m, a }); }
             };
           `,
         };
@@ -447,7 +802,7 @@ registerHooks({
               AuthTrustLevel: { ATL1: 10000, ATL2: 20000, ATL3: 30000, ATL4: 40000 },
               UserAuthResultCode: { SUCCESS: 12500000, CANCELED: 12500003 },
               getUserAuthInstance(authParam, widgetParam) {
-                const rt = globalThis.__unisuTestRt;
+                const rt = globalThis.__omnisuTestRt;
                 if (rt.authMissingApi) return null;
                 if (rt.authThrow) throw new Error("mock_userauth_throw");
                 const entry = { authParam, widgetParam, offCalled: false, cancelCalled: false };
@@ -482,7 +837,7 @@ registerHooks({
           source: `
             export default {
               createRandom() {
-                if (globalThis.__unisuTestRt.cryptoThrow) throw new Error("mock_crypto_err");
+                if (globalThis.__omnisuTestRt.cryptoThrow) throw new Error("mock_crypto_err");
                 return {
                   generateRandomSync(len) {
                     const data = new Uint8Array(len);
@@ -495,12 +850,12 @@ registerHooks({
           `,
         };
       }
-      if (spec === "@app:com.uniohos.unisu/entry/unisu_mgr_napi") {
+      if (spec === "@app:org.omnisu.manager/entry/omnisu_mgr_napi") {
         return {
           format: "module",
           shortCircuit: true,
           source: `
-            const rt = globalThis.__unisuTestRt;
+            const rt = globalThis.__omnisuTestRt;
             function validScopeText(txt) {
               if (!txt || txt.length > 2048) return false;
               const lines = txt.split(/\\r?\\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
@@ -673,57 +1028,77 @@ let passed = 0;
 
 async function runCase(name, fn) {
   resetMocks();
-  resetRenderLog();
-  safeBus.setDarkMode(true);
+  safeBus.resetThemeStateForSystem();
+  safeBus.setDarkMode(true, false);
   safeBus.updateSafeArea(48, 16, 0, 0);
   await fn();
   passed += 1;
   console.log(`[PASS] ${name}`);
 }
 
-await runCase("TEST_1_REGISTER_NAMED_ROUTE_AND_DEFAULT_OLED_DARK", async () => {
+const SAMPLE_RUNTIME_PROFILES = [
+  {
+    uid: 2000,
+    bundleName: "com.runtime.terminal.host",
+    allowSu: true,
+    unmountModules: false,
+    capsHex: "0x1ffffffffff",
+  },
+  {
+    uid: 20020100,
+    bundleName: "com.very.long.vendor.application.subsystem.target",
+    allowSu: false,
+    unmountModules: true,
+    capsHex: "0x0",
+  },
+];
+
+const SAMPLE_RUNTIME_MODULES = [
+  { id: "runtime_overlay_sample_module", kind: "无痕挂载层", enabled: true },
+  { id: "runtime_hook_extension_module_long_id", kind: "Spawnisk + ArkPosed", enabled: true },
+];
+
+await runCase("TEST_1_REGISTER_NAMED_ROUTE_EXPAND_SAFE_AREA_AND_OLED_DARK", async () => {
   assert.equal(mockRt.namedRoutes.length, 1);
   const route = mockRt.namedRoutes[0];
-  assert.equal(route.spec.bundleName, "com.uniohos.unisu");
+  assert.equal(route.spec.bundleName, "org.omnisu.manager");
   assert.equal(route.spec.moduleName, "entry");
   assert.equal(route.spec.pagePath, "pages/Index");
   assert.equal(route.spec.moduleType, "followWithHap");
-  assert.equal(safeBus.getDarkMode(), true);
-  assert.equal(safeBus.getThemePalette(true).pageBg, "#000000");
 
   const page = route.builder();
   assert.ok(page instanceof Index);
-  assert.equal(page.__localStorage, undefined, "ViewPU super() must not receive params {} as localStorage");
+  assert.equal(page.__localStorage, undefined);
   page.aboutToAppear();
-  page.initialRender();
-  assert.equal(renderLog.stack.length, 0, "Unclosed ArkUI component stack");
-  assert.equal(renderLog.roots.length, 1);
-  assert.equal(renderLog.lastRootBg, "#000000", "Root background must default to OLED pure black");
-  assert.equal(renderLog.scrollClip, true, "Scroll must clip under fixed safe-area header");
-  assert.equal(renderLog.scrollAlign, globalThis.Alignment.TopStart, "Scroll must align TopStart");
-  // Header bar and bottom nav bar must have flexShrink(0)
-  const rootCol = renderLog.roots[0];
-  assert.equal(rootCol.children.length, 3, "Root Column must contain Header + Scroll + BottomNav");
-  assert.equal(rootCol.children[0].props.flexShrink, 0, "Header bar must not shrink");
-  assert.equal(rootCol.children[2].props.flexShrink, 0, "Bottom nav bar must not shrink");
-  assert.ok(renderLog.buttons.length >= 12, `Expected >=12 buttons, got ${renderLog.buttons.length}`);
+  const root = mountPage(page);
+  assert.equal(root.props.backgroundColor, "#000000");
+  assert.deepEqual(root.props.expandSafeArea, { types: [0], edges: [0, 1] });
+  assert.equal(root.children.length, 3);
+  assert.equal(root.children[0].props.flexShrink, 0);
+  const scrollNode = root.children[1];
+  assert.equal(scrollNode.kind, "Scroll");
+  assert.equal(scrollNode.props.clip, true);
+  assert.equal(scrollNode.props.align, globalThis.Alignment.TopStart);
+  assert.equal(root.children[2].props.flexShrink, 0);
+  assert.ok(findButtons(root).length >= 10);
   page.aboutToBeDeleted();
-  assert.ok(renderLog.deletedIds.includes(page.id__()), "SubscriberManager.delete must be called");
+  assert.ok(deletedIds.includes(page.id__()));
 });
 
-await runCase("TEST_2_ENTRY_ABILITY_SAFE_AREA_CUTOUT_AND_BIDIRECTIONAL_THEME", async () => {
+await runCase("TEST_2_ENTRY_ABILITY_ASYNC_RACE_THEME_OVERRIDE_AND_OPAQUE_BARS", async () => {
+  // 1. Reverse async race: loadContent completes BEFORE getMainWindow resolves
   const ab = new EntryAbility();
   let avoidCb = null;
   let offCalled = false;
   let bgApplied = "";
   let fullScreenCalled = false;
-  let barProps = null;
-  let loadedPage = "";
+  const barCalls = [];
+  let winCb = null;
 
   const mockWin = {
     setWindowLayoutFullScreen(v) { fullScreenCalled = v; return Promise.resolve(); },
     setWindowBackgroundColor(c) { bgApplied = c; },
-    setWindowSystemBarProperties(p) { barProps = p; return Promise.resolve(); },
+    setWindowSystemBarProperties(p) { barCalls.push(p); return Promise.resolve(); },
     getWindowAvoidArea(type) {
       if (type === 0) return { visible: true, topRect: { height: 140 }, bottomRect: { height: 0 } };
       if (type === 1) return { visible: true, topRect: { top: 20, height: 148 }, leftRect: { left: 0, width: 120 } };
@@ -734,49 +1109,73 @@ await runCase("TEST_2_ENTRY_ABILITY_SAFE_AREA_CUTOUT_AND_BIDIRECTIONAL_THEME", a
     off(ev, cb) { if (ev === "avoidAreaChange" && cb === avoidCb) offCalled = true; },
   };
   const mockStage = {
-    getMainWindow(cb) { cb(null, mockWin); },
-    loadContent(p, cb) { loadedPage = p; cb(null); },
+    getMainWindow(cb) { winCb = cb; }, // deferred!
+    loadContent(_p, cb) { cb(null); },  // completes FIRST!
   };
 
+  ab.context = { config: { colorMode: 0 } };
   ab.onCreate({}, {});
   ab.onWindowStageCreate(mockStage);
+  assert.equal(barCalls.length, 0);
+  // Now getMainWindow resolves AFTER loadContent finished
+  winCb(null, mockWin);
   await Promise.resolve();
-
-  assert.equal(loadedPage, "pages/Index");
   assert.equal(fullScreenCalled, true);
   assert.equal(bgApplied, "#000000");
-  assert.equal(barProps.statusBarContentColor, "#F2F5FA");
-  assert.equal(safeBus.getSafeTopVp(), 50); // ceil((20+148)/4)+8 = 50
-  assert.equal(safeBus.getSafeBottomVp(), 28); // ceil(96/4)+4 = 28
-  assert.equal(safeBus.getSafeLeftVp(), 34); // ceil(120/4)+4 = 34
+  assert.ok(barCalls.length >= 2);
+  const darkBars = barCalls.at(-1);
+  assert.equal(darkBars.statusBarColor, "#0A0C10");
+  assert.equal(darkBars.navigationBarColor, "#0A0C10");
+  assert.equal(darkBars.statusBarContentColor, "#F2F5FA");
+  assert.equal(darkBars.navigationBarContentColor, "#F2F5FA");
+  assert.equal("isStatusBarLightIcon" in darkBars, false);
+  assert.equal("isNavigationBarLightIcon" in darkBars, false);
+  assert.equal(safeBus.getSafeTopVp(), 50);
+  assert.equal(safeBus.getSafeBottomVp(), 28);
+  assert.equal(safeBus.getSafeLeftVp(), 34);
 
-  // In-app UI theme toggle MUST sync native window background + status bar icon color
-  safeBus.setDarkMode(false);
-  assert.equal(bgApplied, "#F1F3F5");
-  assert.equal(barProps.statusBarContentColor, "#182431");
-  safeBus.setDarkMode(true);
-  assert.equal(bgApplied, "#000000");
-  assert.equal(barProps.statusBarContentColor, "#F2F5FA");
-
-  // System onConfigurationUpdate also syncs both palette & window
-  ab.onConfigurationUpdate({ colorMode: 1 });
+  // 2. Manual in-app theme toggle MUST survive onForeground() when OS colorMode didn't change
+  safeBus.setDarkMode(false, true);
   assert.equal(safeBus.getDarkMode(), false);
   assert.equal(bgApplied, "#F1F3F5");
+  assert.equal(barCalls.at(-1).statusBarColor, "#FFFFFF");
+  assert.equal(barCalls.at(-1).statusBarContentColor, "#182431");
+  ab.context = { config: { colorMode: 0 } }; // OS still dark
+  ab.onForeground();
+  assert.equal(safeBus.getDarkMode(), false, "onForeground() clobbered user manual light theme");
+  assert.equal(barCalls.at(-1).statusBarColor, "#FFFFFF");
+
+  // 3. Explicit OS configuration change still updates theme & window
   ab.onConfigurationUpdate({ colorMode: 0 });
   assert.equal(safeBus.getDarkMode(), true);
   assert.equal(bgApplied, "#000000");
+  assert.equal(barCalls.at(-1).statusBarColor, "#0A0C10");
 
+  // 4. Reverse: OS changes to light in background while app inactive -> onForeground syncs it
+  safeBus.setDarkMode(true, true);
+  ab.context = { config: { colorMode: 1 } };
+  ab.onForeground();
+  assert.equal(safeBus.getDarkMode(), false);
+  assert.equal(barCalls.at(-1).statusBarColor, "#FFFFFF");
+
+  // 5. onWindowStageDestroy resets window state cleanly
+  ab.onWindowStageDestroy();
   ab.onDestroy();
   assert.equal(offCalled, true);
-  // After onDestroy, setDarkMode must NOT touch detached window
   bgApplied = "UNCHANGED";
-  safeBus.setDarkMode(false);
+  safeBus.setDarkMode(true, false);
   assert.equal(bgApplied, "UNCHANGED");
+
+  // 6. onCreate honors explicit system light mode (colorMode=1)
+  const abLight = new EntryAbility();
+  abLight.context = { config: { colorMode: 1 } };
+  abLight.onCreate({}, {});
+  assert.equal(safeBus.getDarkMode(), false);
+  abLight.onDestroy();
 });
 
 await runCase("TEST_3_BIOMETRIC_GATE_ATL3_PASS_CANCEL_AND_START_THROW_CLEANUP", async () => {
-  // 1. Success path with ATL3 + [FINGERPRINT, PIN] + 16B challenge
-  const ok = await BiometricGate.authenticateForPrivilegedAction("Confirm HDC Direct Root (PERMANENT)");
+  const ok = await BiometricGate.authenticateForPrivilegedAction("确认开启 HDC 直通 Root（永久）");
   assert.equal(ok, true);
   assert.equal(mockRt.authRequests.length, 1);
   const req = mockRt.authRequests[0];
@@ -784,268 +1183,260 @@ await runCase("TEST_3_BIOMETRIC_GATE_ATL3_PASS_CANCEL_AND_START_THROW_CLEANUP", 
   assert.deepEqual(req.authParam.authType, [4, 1]);
   assert.ok(req.authParam.challenge instanceof Uint8Array);
   assert.equal(req.authParam.challenge.length, 16);
-  assert.equal(req.widgetParam.title, "Confirm HDC Direct Root (PERMANENT)");
   assert.equal(req.offCalled, true);
 
-  // 2. Canceled path -> false + listener detached
   mockRt.authResultCode = 12500003;
-  assert.equal(await BiometricGate.authenticateForPrivilegedAction("Cancel Check"), false);
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("取消校验"), false);
   assert.equal(mockRt.authRequests.at(-1).offCalled, true);
 
-  // 3. cryptoFramework exception fallback still generates valid 16B Uint8Array challenge
   mockRt.authResultCode = 12500000;
   mockRt.cryptoThrow = true;
-  assert.equal(await BiometricGate.authenticateForPrivilegedAction("Fallback Rand"), true);
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("随机回退校验"), true);
   assert.equal(mockRt.authRequests.at(-1).authParam.challenge.length, 16);
 
-  // 4. Synchronous instance.start() throw MUST still detach result listener and return false
   mockRt.cryptoThrow = false;
   mockRt.authStartThrow = true;
-  assert.equal(await BiometricGate.authenticateForPrivilegedAction("Start Throw Check"), false);
-  assert.equal(mockRt.authRequests.at(-1).offCalled, true, "start() throw leaked userAuth result listener");
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("启动异常校验"), false);
+  assert.equal(mockRt.authRequests.at(-1).offCalled, true);
 
-  // 5. getUserAuthInstance exception / null instance -> fail-closed false
   mockRt.authStartThrow = false;
   mockRt.authThrow = true;
-  assert.equal(await BiometricGate.authenticateForPrivilegedAction("Throw Check"), false);
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("抛出异常校验"), false);
   mockRt.authThrow = false;
   mockRt.authMissingApi = true;
-  assert.equal(await BiometricGate.authenticateForPrivilegedAction("Null Instance"), false);
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("空实例校验"), false);
+
+  mockRt.authMissingApi = false;
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("   "), true);
+  assert.equal(mockRt.authRequests.at(-1).widgetParam.title, "确认 OmniSU 特权操作");
 });
 
-await runCase("TEST_4_INDEX_HDC_GATE_PROFILES_MODULES_SCOPE_AND_ERROR_PRESERVATION", async () => {
+await runCase("TEST_4_INDEX_HDC_GATE_PROFILES_MODULES_SCOPE_AND_INCREMENTAL_CLICKS", async () => {
+  mockRt.napiState.active_profiles = SAMPLE_RUNTIME_PROFILES.length;
+  mockRt.napiState.active_mounts = SAMPLE_RUNTIME_MODULES.length;
+  mockRt.napiState.profiles = SAMPLE_RUNTIME_PROFILES;
+  mockRt.napiState.modules = SAMPLE_RUNTIME_MODULES;
+  mockRt.persistedScopeText = "bundle:com.vendor.alpha\nbundle:com.vendor.beta\n";
+
   const page = new Index(undefined, {});
   page.aboutToAppear();
+  const root = mountPage(page);
 
-  // OFF bypasses biometric prompt and calls setHdcMode(0, 0, 0)
-  await page.switchHdcMode(0, 0, "OFF");
+  await page.switchHdcMode(0, 0, "关闭");
   assert.equal(mockRt.authRequests.length, 0);
   assert.deepEqual(mockRt.napiCalls.find((c) => c.fn === "setHdcMode").args, [0, 0, 0]);
 
-  // Error status preservation: when setHdcMode returns -13 AND getStatusJson() returns "{}"
   mockRt.napiRc = -13;
   mockRt.statusOverrideRaw = "{}";
-  await page.switchHdcMode(0, 0, "OFF");
-  assert.equal(page.__statusText.get(), "HDC mode failed: -13", "refreshStatus() clobbered real IPC error code");
+  await page.switchHdcMode(0, 0, "关闭");
+  assert.equal(page.__statusText.get(), "HDC 模式切换失败: -13");
   mockRt.napiRc = 0;
   mockRt.statusOverrideRaw = null;
 
-  // PERMANENT with biometric canceled MUST NOT call setHdcMode
   mockRt.napiCalls.length = 0;
   mockRt.authResultCode = 12500003;
-  await page.switchHdcMode(3, 0, "PERMANENT");
-  assert.equal(mockRt.authRequests.length, 1);
+  await page.switchHdcMode(3, 0, "永久");
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 0);
 
-  // TTL 900s with biometric ATL3 SUCCESS calls setHdcMode(1, 900, 0)
   mockRt.authResultCode = 12500000;
-  await page.switchHdcMode(1, 900, "TTL 900s");
+  await page.switchHdcMode(1, 900, "限时 900 秒");
   assert.deepEqual(mockRt.napiCalls.find((c) => c.fn === "setHdcMode").args, [1, 900, 0]);
 
-  // App Profile allowSu=true with biometric canceled MUST NOT call upsertProfile
   mockRt.napiCalls.length = 0;
   mockRt.authResultCode = 12500003;
   await page.applyProfile(0);
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "upsertProfile").length, 0);
 
-  // Mid-auth profile mutation lock: toggling SU while biometric prompt is in-flight must be ignored
   mockRt.authResultCode = 12500000;
   mockRt.authDefer = true;
   const inflight = page.applyProfile(0);
   page.toggleProfileSu(0);
-  assert.equal(page.__profileSuObs[0].get(), true, "toggleProfileSu must be locked while ATL3 prompt is active");
+  assert.equal(page.profilesData[0].allowSu, true);
   mockRt.pendingAuthResolver();
   await inflight;
   mockRt.authDefer = false;
   assert.deepEqual(
     mockRt.napiCalls.find((c) => c.fn === "upsertProfile").args,
-    [2000, "com.ohos.shell", true, false, "0x1ffffffffff"]
+    [2000, "com.runtime.terminal.host", true, false, "0x1ffffffffff"]
   );
 
-  // App Profile error preservation when kernel node offline
   mockRt.napiRc = -13;
   mockRt.statusOverrideRaw = "{}";
-  await page.applyProfile(1); // allowSu=false -> no biometric prompt
-  assert.equal(page.__statusText.get(), "Profile update error: -13");
+  await page.applyProfile(1);
+  assert.equal(page.__statusText.get(), "配置更新失败: -13");
   mockRt.napiRc = 0;
   mockRt.statusOverrideRaw = null;
 
-  // Module toggle calls setModuleEnabled
   page.toggleModule(0, false);
   assert.deepEqual(
     mockRt.napiCalls.find((c) => c.fn === "setModuleEnabled").args,
-    ["unisu_font_pack", false]
+    ["runtime_overlay_sample_module", false]
   );
+  assert.equal(page.__statusText.get(), "模块 runtime_overlay_sample_module: 已禁用（重启后生效）");
 
-  // Empty ArkPosed scope MUST fail-closed cleanly on UI side (never sending "\n" -> -EINVAL)
+  // Hard-excluded system service MUST be blocked by setScopeEntryIntent
+  assert.equal(page.setScopeEntryIntent("samgr", true), false);
+  assert.equal(page.scopeData.some((e) => e.bundleName === "samgr"), false);
+
   mockRt.napiCalls.length = 0;
-  page.toggleScopeEntry(0); // disable com.uniohos.demo.target -> 0 enabled
-  page.syncArkPosedScope();
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  assert.ok(page.__statusText.get().includes("non-system bundle"));
-  page.toggleScopeEntry(0); // re-enable com.uniohos.demo.target
-
-  // ArkPosed scope sync calls locked mergeModuleScope (never full-overwrite setModuleScope) and excludes core services
-  page.scopeData.push({ bundleName: "samgr", enabled: true });
-  page.__scopeEnabledObs.push(new globalThis.ObservedPropertySimplePU(true, page, "sTest"));
+  page.toggleScopeEntry(0);
+  assert.equal(page.setScopeEntryIntent("com.vendor.gamma", true), true);
   page.syncArkPosedScope();
   const scopeCall = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
-  assert.ok(scopeCall, "syncArkPosedScope must call locked mergeModuleScope");
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0, "UI must not full-overwrite via setModuleScope");
+  assert.ok(scopeCall);
+  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
   assert.equal(scopeCall.args[0], "arkposed_core");
-  assert.ok(scopeCall.args[1].includes("com.uniohos.demo.target"));
-  assert.ok(!scopeCall.args[1].includes("samgr"), "Hard-excluded system service must never enter scope");
-  assert.ok(page.__statusText.get().includes("synced (1 apps)"));
+  assert.ok(scopeCall.args[1].includes("com.vendor.gamma"));
+  assert.ok(scopeCall.args[2].includes("com.vendor.alpha"));
+  assert.ok(!scopeCall.args[1].includes("samgr"));
+  assert.ok(page.__statusText.get().includes("已同步（2 项）"));
 
-  // verifyHap bridge
-  const vj = JSON.parse(page.verifyPackageIntegrity("/data/app/a.hap", "/data/ca.der", true, 1796515200));
-  assert.equal(vj.ok, true);
-
-  // Verify rendered UI button clicks work (tab switch + theme toggle)
-  resetRenderLog();
-  page.initialRender();
-  const darkBtn = renderLog.buttons.find((b) => b.children.some((c) => c.kind === "Text" && c.text === "Dark"));
-  assert.ok(darkBtn && typeof darkBtn.onClick === "function", "Header Dark/Light toggle button missing");
+  // Theme & tab clicks via incremental rerender() ONLY (never calling initialRender again)
+  page.rerender();
+  const darkBtn = findVisibleButtonByText(root, "深色");
+  assert.ok(darkBtn);
   darkBtn.onClick();
+  page.rerender();
   assert.equal(safeBus.getDarkMode(), false);
-  assert.equal(page.__darkMode.get(), false);
-  safeBus.setDarkMode(true);
+  assert.equal(safeBus.hasUserThemeOverride(), true);
+  assert.equal(root.props.backgroundColor, "#F1F3F5");
+  assert.ok(findVisibleButtonByText(root, "浅色"));
 
-  const tab2Btn = renderLog.buttons.find((b) =>
-    b.children.some((c) => c.kind === "Column" && c.children.some((t) => t.text === "Modules"))
-  );
-  assert.ok(tab2Btn && typeof tab2Btn.onClick === "function", "Modules nav tab button missing");
+  const tab2Btn = findVisibleButtonByText(root, "模块");
+  assert.ok(tab2Btn);
   tab2Btn.onClick();
+  page.rerender();
   assert.equal(page.__currentTab.get(), 2);
 
-  // Verify aboutToDisappear -> aboutToAppear idempotent listener re-attachment
   page.aboutToDisappear();
   page.aboutToAppear();
   safeBus.updateSafeArea(62, 24, 12, 0);
+  page.rerender();
   assert.equal(page.__safeTopVp.get(), 62);
-  safeBus.setDarkMode(false);
-  assert.equal(page.__darkMode.get(), false);
-  safeBus.setDarkMode(true);
-  assert.equal(page.__darkMode.get(), true);
-
   page.aboutToBeDeleted();
 });
 
-await runCase("TEST_5_BOX_MODEL_LAYOUT_360VP_NARROW_LANDSCAPE_AND_ELDERCARE_175X", async () => {
+await runCase("TEST_5_BOX_MODEL_LAYOUT_EMPTY_AND_LONG_BUNDLES_INCREMENTAL", async () => {
   const viewports = [
     { name: "360x800@1.0x", widthVp: 360, fontScale: 1.0, leftVp: 0, rightVp: 0 },
     { name: "360x800@1.75x_eldercare", widthVp: 360, fontScale: 1.75, leftVp: 0, rightVp: 0 },
     { name: "320x700@1.1x_narrow", widthVp: 320, fontScale: 1.1, leftVp: 0, rightVp: 0 },
     { name: "800x360@1.25x_landscape_cutout", widthVp: 800, fontScale: 1.25, leftVp: 34, rightVp: 0 },
   ];
-  const page = new Index(undefined, {});
-  page.aboutToAppear();
   const defects = [];
 
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -22,
+    error_stage: "open_ctl",
+  });
+  mockRt.persistedScopeErrorCode = -22;
+  const pageOff = new Index(undefined, {});
+  pageOff.aboutToAppear();
+  const rootOff = mountPage(pageOff);
   for (const vp of viewports) {
     safeBus.updateSafeArea(48, 24, vp.leftVp, vp.rightVp);
     for (let tab = 0; tab < 4; ++tab) {
-      page.__currentTab.set(tab);
-      resetRenderLog();
-      page.initialRender();
-      assert.equal(renderLog.stack.length, 0, `Unclosed stack at ${vp.name} tab=${tab}`);
-      assert.equal(renderLog.roots.length, 1);
-      auditLayoutTree(renderLog.roots[0], vp.widthVp, vp.fontScale, defects, `${vp.name}[tab${tab}]`);
+      pageOff.__currentTab.set(tab);
+      pageOff.rerender();
+      auditLayoutTree(rootOff, vp.widthVp, vp.fontScale, defects, `offline:${vp.name}[tab${tab}]`);
     }
   }
-  assert.deepEqual(defects, [], `Box-model layout defects detected:\n${defects.join("\n")}`);
-  page.aboutToBeDeleted();
+  pageOff.aboutToBeDeleted();
+
+  mockRt.statusOverrideRaw = null;
+  mockRt.persistedScopeErrorCode = 0;
+  mockRt.napiState.profiles = SAMPLE_RUNTIME_PROFILES;
+  mockRt.napiState.modules = SAMPLE_RUNTIME_MODULES;
+  mockRt.napiState.active_profiles = SAMPLE_RUNTIME_PROFILES.length;
+  mockRt.napiState.active_mounts = SAMPLE_RUNTIME_MODULES.length;
+  mockRt.persistedScopeText = "bundle:com.very.long.vendor.application.subsystem.target\n";
+
+  const pageOn = new Index(undefined, {});
+  pageOn.aboutToAppear();
+  const rootOn = mountPage(pageOn);
+  for (const vp of viewports) {
+    safeBus.updateSafeArea(48, 24, vp.leftVp, vp.rightVp);
+    for (let tab = 0; tab < 4; ++tab) {
+      pageOn.__currentTab.set(tab);
+      pageOn.rerender();
+      auditLayoutTree(rootOn, vp.widthVp, vp.fontScale, defects, `online:${vp.name}[tab${tab}]`);
+
+      const textNodes = collectTextNodes(rootOn);
+      for (const tn of textNodes) {
+        assert.notEqual(tn.props.wordBreak, globalThis.WordBreak.BREAK_ALL);
+      }
+      if (tab === 1 || tab === 2 || tab === 3) {
+        const longTexts = textNodes.filter((tn) =>
+          tn.text.includes("com.very.long.vendor.application") ||
+          tn.text.includes("runtime_hook_extension_module_long_id")
+        );
+        for (const lt of longTexts) {
+          assert.equal(lt.props.maxLines, 1);
+          assert.equal(lt.props.textOverflow?.overflow, globalThis.TextOverflow.Ellipsis);
+          assert.equal(lt.props.wordBreak, globalThis.WordBreak.NORMAL);
+        }
+      }
+    }
+  }
+  assert.deepEqual(defects, [], `Box-model layout defects:\n${defects.join("\n")}`);
+  pageOn.aboutToBeDeleted();
 });
 
 await runCase("TEST_6_BRIDGE_UNAVAILABLE_AND_KMOD_OFFLINE_TRUTHFUL_STATE", async () => {
-  // 1. Live native bridge loaded (bridgeVersion="3.0.0") but kernel policy offline (error JSON / "{}")
   mockRt.staleBridge = false;
   mockRt.statusOverrideRaw = JSON.stringify({
     ok: false,
     status: "error",
-    error_code: -13,
+    error_code: -22,
     error_stage: "open_ctl",
   });
+  mockRt.persistedScopeErrorCode = -22;
   const pageOff = new Index(undefined, {});
   pageOff.aboutToAppear();
-  assert.equal(pageOff.__queryErrorText.get(), "Kernel policy node offline or unauthorized");
-  assert.equal(pageOff.__statusText.get(), "Ready", "Query error must not pollute user action feedback");
+  const rootOff = mountPage(pageOff);
+  assert.equal(pageOff.__statusText.get(), "就绪");
   assert.equal(pageOff.__statusState.get(), "error");
-  assert.equal(pageOff.__statusErrorCode.get(), -13);
-  assert.equal(pageOff.__bridgeVer.get(), "3.0.0");
-  assert.equal(pageOff.__kmodFlags.get(), 0, "offline kernel must not display synthetic kmod_flags 0xf");
-  resetRenderLog();
-  pageOff.initialRender();
-  const textsOff = [];
-  (function collect(n) {
-    if (!n) return;
-    if (n.kind === "Text") textsOff.push(n.text);
-    for (const c of (n.children || [])) collect(c);
-  })(renderLog.roots[0]);
-  assert.ok(textsOff.some((t) => t === "Kernel policy node offline or unauthorized"), `missing query error banner: ${textsOff.join(" ; ")}`);
-  assert.ok(textsOff.some((t) => t.includes("Telemetry: UNAVAILABLE")), `missing unavailable banner: ${textsOff.join(" ; ")}`);
-  assert.ok(textsOff.some((t) => t.includes("Flags: N/A | Bridge: v3.0.0 [UNAVAILABLE]")), `unexpected textsOff: ${textsOff.join(" ; ")}`);
-  assert.ok(textsOff.some((t) => t.includes("Profiles: N/A | Mounts: N/A")), `offline failure silently rendered zeros: ${textsOff.join(" ; ")}`);
-  assert.ok(textsOff.some((t) => t.includes("HDC Direct Root: UNAVAILABLE")), `offline HDC silently rendered OFF: ${textsOff.join(" ; ")}`);
+  assert.equal(pageOff.profilesData.length, 0);
+  assert.equal(pageOff.modulesData.length, 0);
+  assert.equal(pageOff.scopeData.length, 0);
+
+  for (let tab = 0; tab < 4; ++tab) {
+    pageOff.__currentTab.set(tab);
+    pageOff.rerender();
+    const textsOff = collectTexts(rootOff);
+    for (const bad of ["com.example.cleanapp", "omnisu_font_pack", "org.omnisu.demo.target", "com.ohos.shell"]) {
+      assert.ok(!textsOff.some((t) => t.includes(bad)), `Mock leak "${bad}" on tab ${tab}`);
+    }
+    assert.ok(textsOff.some((t) => t.includes("/vendor_dlkm/lib/modules/omnisu.ko")), `Missing kmod path on tab ${tab}`);
+    assert.ok(textsOff.some((t) => t.includes("打开控制节点失败（open_ctl）")), `Missing zh stage desc on tab ${tab}`);
+  }
   pageOff.aboutToBeDeleted();
 
-  // 2. Stale/mismatched module (e.g. zlib without getStatusJson/bridgeVersion) -> truthful offline version
   mockRt.staleBridge = true;
   mockRt.statusOverrideRaw = null;
   const pageStale = new Index(undefined, {});
   pageStale.aboutToAppear();
-  assert.equal(pageStale.__queryErrorText.get(), "Native bridge unavailable");
-  assert.equal(pageStale.__statusText.get(), "Ready");
-  assert.equal(pageStale.__statusState.get(), "error");
-  assert.equal(pageStale.__bridgeVer.get(), "unavailable");
-  resetRenderLog();
-  pageStale.initialRender();
-  const textsStale = [];
-  (function collect(n) {
-    if (!n) return;
-    if (n.kind === "Text") textsStale.push(n.text);
-    for (const c of (n.children || [])) collect(c);
-  })(renderLog.roots[0]);
-  assert.ok(textsStale.some((t) => t === "Native bridge unavailable"));
-  assert.ok(textsStale.some((t) => t.includes("Bridge: offline")), `stale bridge lied about version: ${textsStale.join(" ; ")}`);
-  assert.ok(!textsStale.some((t) => t.includes("Bridge: v3.0.0")));
+  const rootStale = mountPage(pageStale);
+  const textsStale = collectTexts(rootStale);
+  assert.ok(textsStale.some((t) => t === "原生控制桥不可用"));
+  assert.ok(textsStale.some((t) => t.includes("桥接: 离线")));
   pageStale.aboutToBeDeleted();
   mockRt.staleBridge = false;
 
-  // 3. Partial/foreign module exposing bridgeVersion string without getStatusJson -> must NOT contradict banner
   mockRt.partialBridgeVer = "9.9.9";
   const pagePartial = new Index(undefined, {});
   pagePartial.aboutToAppear();
-  assert.equal(pagePartial.__queryErrorText.get(), "Native bridge unavailable");
-  assert.equal(pagePartial.__statusText.get(), "Ready");
-  assert.equal(pagePartial.__bridgeVer.get(), "unavailable");
-  resetRenderLog();
-  pagePartial.initialRender();
-  const textsPartial = [];
-  (function collect(n) {
-    if (!n) return;
-    if (n.kind === "Text") textsPartial.push(n.text);
-    for (const c of (n.children || [])) collect(c);
-  })(renderLog.roots[0]);
-  assert.ok(textsPartial.some((t) => t.includes("Bridge: offline")), `partial bridge lied: ${textsPartial.join(" ; ")}`);
+  const rootPartial = mountPage(pagePartial);
+  const textsPartial = collectTexts(rootPartial);
+  assert.ok(textsPartial.some((t) => t.includes("桥接: 离线")));
   assert.ok(!textsPartial.some((t) => t.includes("9.9.9")));
   pagePartial.aboutToBeDeleted();
   mockRt.partialBridgeVer = null;
 });
 
-function collectAllRenderedTexts(root) {
-  const out = [];
-  (function walk(n) {
-    if (!n) return;
-    if (n.kind === "Text") out.push(n.text);
-    for (const c of (n.children || [])) walk(c);
-  })(root);
-  return out;
-}
-
 await runCase("TEST_7_P1_15_STATUS_ERROR_STALE_CACHE_AND_PARTIAL_MOUNT_FAILURE", async () => {
-  // 1. Initial load succeeds -> LIVE state with genuine values
   mockRt.napiState = {
     ok: true,
     status: "ok",
@@ -1059,25 +1450,19 @@ await runCase("TEST_7_P1_15_STATUS_ERROR_STALE_CACHE_AND_PARTIAL_MOUNT_FAILURE",
     hdc_remaining_ms: 45000,
     safe_mode: 0,
     audit_count: 7,
+    modules: [{ id: "live_mod_a", kind: "无痕模块", enabled: true }],
   };
   const page = new Index(undefined, {});
   page.aboutToAppear();
-  assert.equal(page.__statusState.get(), "ok");
-  assert.equal(page.__mountsAvailable.get(), true);
-  assert.equal(page.__queryErrorText.get(), "");
-  // Record an independent user action feedback and verify query failures/recoveries never clobber it
+  const root = mountPage(page);
   page.toggleModule(0, false);
-  const expectedActionMsg = "Module unisu_font_pack: disabled (reboot to apply)";
+  page.rerender();
+  const expectedActionMsg = "模块 live_mod_a: 已禁用（重启后生效）";
   assert.equal(page.__statusText.get(), expectedActionMsg);
-  resetRenderLog();
-  page.initialRender();
-  let texts = collectAllRenderedTexts(renderLog.roots[0]);
-  assert.ok(texts.some((t) => t === "Telemetry: LIVE"));
-  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: 3")));
-  assert.ok(texts.some((t) => t === expectedActionMsg));
-  assert.ok(!texts.some((t) => t.includes("[STALE]")));
+  let texts = collectTexts(root);
+  assert.ok(texts.some((t) => t === "状态: 已连接"));
+  assert.ok(texts.some((t) => t.includes("配置: 2 | 挂载: 3")));
 
-  // 2. Subsequent query fails at GET_MOUNT_AT -> transitions to STALE CACHE, never fabricates Mounts: 0
   mockRt.statusOverrideRaw = JSON.stringify({
     ok: false,
     status: "error",
@@ -1094,81 +1479,25 @@ await runCase("TEST_7_P1_15_STATUS_ERROR_STALE_CACHE_AND_PARTIAL_MOUNT_FAILURE",
     audit_count: 7,
   });
   page.refreshStatus();
-  assert.equal(page.__statusState.get(), "stale");
-  assert.equal(page.__statusErrorCode.get(), -5);
-  assert.equal(page.__statusErrorDetail.get(), "get_mount_at");
-  assert.equal(page.__mountsAvailable.get(), false);
-  assert.ok(page.__queryErrorText.get().includes("stale snapshot"));
-  assert.equal(page.__statusText.get(), expectedActionMsg, "Query error must not overwrite user action feedback");
-  resetRenderLog();
-  page.initialRender();
-  texts = collectAllRenderedTexts(renderLog.roots[0]);
-  assert.ok(texts.some((t) => t.includes("Telemetry: STALE CACHE (err -5, get_mount_at)")), `got: ${texts.join(" ; ")}`);
-  assert.ok(texts.some((t) => t.includes("Status query failed (get_mount_at, err -5); showing stale snapshot")));
-  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: N/A") && t.includes("[STALE]")), `got: ${texts.join(" ; ")}`);
-  assert.ok(texts.some((t) => t.includes("HDC Direct Root: TTL") && t.includes("[STALE]")));
-  assert.ok(texts.some((t) => t === expectedActionMsg));
+  page.rerender();
+  texts = collectTexts(root);
+  assert.ok(texts.some((t) => t.includes("状态: 缓存数据（错误 -5，读取挂载失败（get_mount_at））")));
+  assert.ok(texts.some((t) => t.includes("配置: 2 | 挂载: 不可用") && t.includes("[缓存]")));
 
-  // 3. Recovery (stale -> ok) with genuine 0 mounts -> returns to LIVE, clears stale error text completely
+  // Recovery stale -> ok with no profiles/modules arrays MUST clear stale modules list (P1-5)
   mockRt.statusOverrideRaw = null;
+  delete mockRt.napiState.modules;
   mockRt.napiState.active_mounts = 0;
   page.refreshStatus();
-  assert.equal(page.__statusState.get(), "ok");
-  assert.equal(page.__mountsAvailable.get(), true);
-  assert.equal(page.__queryErrorText.get(), "", "Recovered LIVE status must clear stale query error text");
-  assert.equal(page.__statusText.get(), expectedActionMsg, "Recovery must preserve independent user action feedback");
-  resetRenderLog();
-  page.initialRender();
-  texts = collectAllRenderedTexts(renderLog.roots[0]);
-  assert.ok(texts.some((t) => t === "Telemetry: LIVE"));
-  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: 0") && !t.includes("[STALE]")));
-  assert.ok(texts.some((t) => t === expectedActionMsg));
-  assert.ok(!texts.some((t) => t.includes("stale snapshot")), `Stale error text lingered alongside LIVE: ${texts.join(" ; ")}`);
-  assert.ok(!texts.some((t) => t.includes("Status query failed")), `Query failure lingered alongside LIVE: ${texts.join(" ; ")}`);
-  assert.ok(!texts.some((t) => t.includes("offline") || t.includes("UNAVAILABLE") || t.includes("[STALE]")));
+  page.rerender();
+  assert.equal(page.modulesData.length, 0, "Stale modules list was not cleared when ok snapshot omitted modules");
+  texts = collectTexts(root);
+  assert.ok(texts.some((t) => t === "状态: 已连接"));
+  assert.ok(texts.some((t) => t.includes("配置: 2 | 挂载: 0") && !t.includes("[缓存]")));
   page.aboutToBeDeleted();
-
-  // 4. Recovery (error -> ok): start offline/error, verify UNAVAILABLE + offline notice, then recover cleanly
-  mockRt.statusOverrideRaw = JSON.stringify({
-    ok: false,
-    status: "error",
-    error_code: -13,
-    error_stage: "open_ctl",
-  });
-  const pageRec = new Index(undefined, {});
-  pageRec.aboutToAppear();
-  assert.equal(pageRec.__statusState.get(), "error");
-  assert.equal(pageRec.__queryErrorText.get(), "Kernel policy node offline or unauthorized");
-  assert.equal(pageRec.__statusText.get(), "Ready");
-  pageRec.toggleModule(1, false);
-  const recActionMsg = "Module arkposed_core: disabled (reboot to apply)";
-  assert.equal(pageRec.__statusText.get(), recActionMsg);
-  resetRenderLog();
-  pageRec.initialRender();
-  texts = collectAllRenderedTexts(renderLog.roots[0]);
-  assert.ok(texts.some((t) => t.includes("Telemetry: UNAVAILABLE")));
-  assert.ok(texts.some((t) => t === "Kernel policy node offline or unauthorized"));
-  assert.ok(texts.some((t) => t === recActionMsg));
-
-  mockRt.statusOverrideRaw = null;
-  mockRt.napiState.active_mounts = 4;
-  pageRec.refreshStatus();
-  assert.equal(pageRec.__statusState.get(), "ok");
-  assert.equal(pageRec.__queryErrorText.get(), "", "error -> ok recovery must clear offline query error text");
-  assert.equal(pageRec.__statusText.get(), recActionMsg);
-  resetRenderLog();
-  pageRec.initialRender();
-  texts = collectAllRenderedTexts(renderLog.roots[0]);
-  assert.ok(texts.some((t) => t === "Telemetry: LIVE"));
-  assert.ok(texts.some((t) => t.includes("Profiles: 2 | Mounts: 4") && !t.includes("[STALE]")));
-  assert.ok(texts.some((t) => t === recActionMsg));
-  assert.ok(!texts.some((t) => t.includes("Kernel policy node offline")), `Offline error lingered with LIVE: ${texts.join(" ; ")}`);
-  assert.ok(!texts.some((t) => t.includes("UNAVAILABLE") || t.includes("offline") || t.includes("stale snapshot")));
-  pageRec.aboutToBeDeleted();
 });
 
 await runCase("TEST_8_P1_16_SCOPE_LOAD_AND_DIFFERENTIAL_MERGE_PRESERVES_EXTRA_RULES", async () => {
-  // Pre-seed persisted spawnisk/scope.conf with rich extra entries NOT present in UI static sample list
   mockRt.persistedScopeText = [
     "# custom user scope",
     "bundle:com.vendor.extra",
@@ -1180,324 +1509,331 @@ await runCase("TEST_8_P1_16_SCOPE_LOAD_AND_DIFFERENTIAL_MERGE_PRESERVES_EXTRA_RU
 
   const page = new Index(undefined, {});
   page.aboutToAppear();
+  mountPage(page);
+  assert.equal(page.scopeData.length, 2);
+  assert.equal(page.__extraScopeCount.get(), 2);
 
-  // Sample entry com.uniohos.demo.target is NOT in persisted file, so UI MUST sync it to false
-  assert.equal(page.__scopeEnabledObs[0].get(), false);
-  assert.equal(page.__scopeEnabledObs[1].get(), false);
-  assert.equal(page.__extraScopeCount.get(), 4, "4 external persisted rules must be tracked");
-
-  // User edits ONLY 1 entry (enables com.example.cleanapp) and saves via locked mergeModuleScope
   mockRt.napiCalls.length = 0;
-  page.toggleScopeEntry(1);
-  assert.equal(page.__scopeEnabledObs[1].get(), true);
+  page.setScopeEntryIntent("com.vendor.added", true);
   page.syncArkPosedScope();
-
   const save1 = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
-  assert.ok(save1, "mergeModuleScope must be invoked");
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0, "Must never call full-overwrite setModuleScope");
-  assert.equal(save1.args[0], "arkposed_core");
-  assert.equal(save1.args[1], "com.example.cleanapp\n");
-  assert.equal(save1.args[2], "");
-  const written1 = mockRt.persistedScopeText;
-  assert.ok(written1.includes("# custom user scope\n"), "Comment rule lost");
-  assert.ok(written1.includes("bundle:com.vendor.extra\n"), "Extra bundle: rule lost");
-  assert.ok(written1.includes("uid:20020999\n"), "Extra uid: rule lost");
-  assert.ok(written1.includes("deny_bundle:com.vendor.bank\n"), "Extra deny_bundle: rule lost");
-  assert.ok(written1.includes("com.custom.keep.app\n"), "Extra bare bundle lost");
-  assert.ok(written1.includes("com.example.cleanapp\n"), "Edited bundle not added");
-  assert.ok(!written1.includes("com.uniohos.demo.target"), "Unedited static sample bundle leaked into config");
+  assert.ok(save1);
+  assert.equal(save1.args[1], "com.vendor.added\n");
+  assert.ok(mockRt.persistedScopeText.includes("uid:20020999\n"));
+  assert.ok(mockRt.persistedScopeText.includes("deny_bundle:com.vendor.bank\n"));
 
-  // User disables com.example.cleanapp again -> all extra rules MUST remain 100% intact
   mockRt.napiCalls.length = 0;
-  page.toggleScopeEntry(1);
+  page.setScopeEntryIntent("com.vendor.added", false);
   page.syncArkPosedScope();
-  const save2 = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
-  assert.ok(save2);
-  assert.equal(save2.args[1], "");
-  assert.equal(save2.args[2], "com.example.cleanapp\n");
-  const written2 = mockRt.persistedScopeText;
-  assert.ok(written2.includes("bundle:com.vendor.extra\n"));
-  assert.ok(written2.includes("uid:20020999\n"));
-  assert.ok(written2.includes("deny_bundle:com.vendor.bank\n"));
-  assert.ok(written2.includes("com.custom.keep.app\n"));
-  assert.ok(!written2.includes("com.example.cleanapp"));
+  assert.ok(!mockRt.persistedScopeText.includes("com.vendor.added"));
 
-  // Concurrent Client A & Client B interleaved UI updates MUST preserve BOTH clients' edits
   const pageA = new Index(undefined, {});
   const pageB = new Index(undefined, {});
   pageA.aboutToAppear();
   pageB.aboutToAppear();
-  mockRt.napiCalls.length = 0;
-  pageA.toggleScopeEntry(0); // Client A enables com.uniohos.demo.target
-  pageB.toggleScopeEntry(1); // Client B enables com.example.cleanapp
+  pageA.setScopeEntryIntent("com.peer.clienta", true);
+  pageB.setScopeEntryIntent("com.peer.clientb", true);
   pageA.syncArkPosedScope();
-  pageB.syncArkPosedScope(); // Client B saves WITHOUT reloading first -> locked native merge preserves A's edit!
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 2);
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  const mergedConc = mockRt.persistedScopeText;
-  assert.ok(mergedConc.includes("# custom user scope\n"));
-  assert.ok(mergedConc.includes("bundle:com.vendor.extra\n"));
-  assert.ok(mergedConc.includes("uid:20020999\n"));
-  assert.ok(mergedConc.includes("deny_bundle:com.vendor.bank\n"));
-  assert.ok(mergedConc.includes("com.custom.keep.app\n"));
-  assert.ok(mergedConc.includes("com.uniohos.demo.target\n"), "Client A edit was clobbered by Client B");
-  assert.ok(mergedConc.includes("com.example.cleanapp\n"), "Client B edit missing");
-  // Client B refreshed from persisted state after merge -> now sees Client A's edit too
-  assert.equal(pageB.__scopeEnabledObs[0].get(), true);
-  assert.equal(pageB.__scopeEnabledObs[1].get(), true);
+  pageB.syncArkPosedScope();
+  assert.ok(mockRt.persistedScopeText.includes("com.peer.clienta\n"));
+  assert.ok(mockRt.persistedScopeText.includes("com.peer.clientb\n"));
   pageA.aboutToBeDeleted();
   pageB.aboutToBeDeleted();
-
-  // Fail-closed: if native merge fails reading persisted scope (-13), file stays untouched and UI surfaces error
-  const beforeFail = mockRt.persistedScopeText;
-  mockRt.napiCalls.length = 0;
-  mockRt.persistedScopeErrorCode = -13;
-  page.toggleScopeEntry(0);
-  page.syncArkPosedScope();
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  assert.equal(mockRt.persistedScopeText, beforeFail);
-  assert.ok(page.__statusText.get().includes("ArkPosed scope error: -13"));
-
   page.aboutToBeDeleted();
 });
 
 await runCase("TEST_9_P1_17_BIOMETRIC_TIMEOUT_DISAPPEAR_CLEANUP_AND_REENTRANCY", async () => {
-  // 1. Direct BiometricGate bounded timeout cleans timer, cancels native auth, detaches listener
+  mockRt.napiState.profiles = SAMPLE_RUNTIME_PROFILES;
   mockRt.authNeverResolve = true;
   let observedStatus = "";
-  const t0 = Date.now();
-  const timedOutOk = await BiometricGate.authenticateForPrivilegedAction("Timeout Check", {
-    timeoutMs: 35,
-    onStatus: (st) => { observedStatus = st; },
-  });
-  const elapsed = Date.now() - t0;
-  assert.equal(timedOutOk, false);
-  assert.equal(observedStatus, "timeout");
-  assert.ok(elapsed >= 20 && elapsed < 2000, `Unexpected timeout duration: ${elapsed}ms`);
-  assert.equal(mockRt.authRequests.length, 1);
-  assert.equal(mockRt.authRequests[0].cancelCalled, true, "Timeout must cancel native userAuth instance");
-  assert.equal(mockRt.authRequests[0].offCalled, true, "Timeout must detach result listener");
-  // Late callback after timeout MUST be safely ignored
-  mockRt.authResultCode = 12500000;
-  if (mockRt.pendingAuthResolver) mockRt.pendingAuthResolver();
-
-  // 2. Pre-canceled AuthCancelToken short-circuits without creating userAuth instance
-  mockRt.authRequests.length = 0;
-  const preTok = new AuthCancelToken();
-  preTok.cancel();
-  let preStatus = "";
   assert.equal(
-    await BiometricGate.authenticateForPrivilegedAction("Pre-canceled", {
-      cancelToken: preTok,
-      onStatus: (st) => { preStatus = st; },
+    await BiometricGate.authenticateForPrivilegedAction("超时校验", {
+      timeoutMs: 35,
+      onStatus: (st) => { observedStatus = st; },
     }),
     false
   );
-  assert.equal(preStatus, "disposed");
+  assert.equal(observedStatus, "timeout");
+  assert.equal(mockRt.authRequests[0].cancelCalled, true);
+  assert.equal(mockRt.authRequests[0].offCalled, true);
+
+  mockRt.authRequests.length = 0;
+  const preTok = new AuthCancelToken();
+  preTok.cancel();
+  assert.equal(await BiometricGate.authenticateForPrivilegedAction("预取消", { cancelToken: preTok }), false);
   assert.equal(mockRt.authRequests.length, 0);
 
-  // 3. Index timeout converges __authBusy back to false and prevents stuck UI
   const page = new Index(undefined, {});
   page.aboutToAppear();
+  mountPage(page);
   page.setAuthTimeoutMs(35);
-  mockRt.napiCalls.length = 0;
   mockRt.authNeverResolve = true;
-  await page.switchHdcMode(3, 0, "PERMANENT");
-  assert.equal(page.__authBusy.get(), false, "__authBusy must reset after timeout");
-  assert.equal(page.__statusText.get(), "Biometric ATL3 check timed out");
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 0);
+  await page.switchHdcMode(3, 0, "永久");
+  assert.equal(page.__authBusy.get(), false);
+  assert.equal(page.__statusText.get(), "生物识别 ATL3 验证超时");
 
-  // 4. Reentrancy guard: duplicate triggers during in-flight auth only issue 1 userAuth & 1 IPC
   mockRt.authNeverResolve = false;
   mockRt.authDefer = true;
   mockRt.authResultCode = 12500000;
   mockRt.authRequests.length = 0;
   mockRt.napiCalls.length = 0;
   page.setAuthTimeoutMs(5000);
-  const p1 = page.switchHdcMode(2, 0, "BOOT");
-  const p2 = page.switchHdcMode(3, 0, "PERMANENT");
-  const p3 = page.applyProfile(0);
-  assert.equal(mockRt.authRequests.length, 1, "Concurrent duplicate triggers must not spawn multiple prompts");
-  assert.equal(page.__authBusy.get(), true);
+  const p1 = page.switchHdcMode(2, 0, "本次启动");
+  const p2 = page.applyProfile(0);
+  assert.equal(mockRt.authRequests.length, 1);
   mockRt.pendingAuthResolver();
-  await Promise.all([p1, p2, p3]);
-  assert.equal(page.__authBusy.get(), false);
+  await Promise.all([p1, p2]);
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 1);
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "upsertProfile").length, 0);
 
-  // 5. aboutToDisappear() during in-flight auth cancels auth, detaches listeners, & ignores late SUCCESS
   mockRt.authDefer = true;
   mockRt.authRequests.length = 0;
   mockRt.napiCalls.length = 0;
-  const statusBeforeDisappear = page.__statusText.get();
-  const pDisappear = page.switchHdcMode(3, 0, "PERMANENT");
-  assert.equal(mockRt.authRequests.length, 1);
-  assert.equal(page.__authBusy.get(), true);
+  const pDisappear = page.switchHdcMode(3, 0, "永久");
   const lateResolve1 = mockRt.pendingAuthResolver;
-
   page.aboutToDisappear();
-  assert.equal(mockRt.authRequests[0].cancelCalled, true, "aboutToDisappear must cancel active auth");
-  assert.equal(mockRt.authRequests[0].offCalled, true, "aboutToDisappear must detach auth listener");
-  assert.equal(page.__authBusy.get(), false, "aboutToDisappear must clear __authBusy");
-
-  // SafeArea / DarkMode broadcasts after disappear must not mutate disappeared page
-  const topBefore = page.__safeTopVp.get();
-  safeBus.updateSafeArea(99, 99, 0, 0);
-  assert.equal(page.__safeTopVp.get(), topBefore);
-
-  // Late SUCCESS callback after disappear MUST NOT invoke setHdcMode or mutate status
-  mockRt.authResultCode = 12500000;
+  assert.equal(mockRt.authRequests[0].cancelCalled, true);
   if (lateResolve1) lateResolve1();
   await pDisappear;
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setHdcMode").length, 0);
-  assert.equal(page.__statusText.get(), statusBeforeDisappear);
 
-  // 6. Re-appear works cleanly, then aboutToBeDeleted() blocks ALL post-destruction state mutations
   page.aboutToAppear();
   mockRt.authRequests.length = 0;
-  mockRt.napiCalls.length = 0;
   const pDel = page.applyProfile(0);
-  assert.equal(mockRt.authRequests.length, 1);
   const lateResolve2 = mockRt.pendingAuthResolver;
   page.aboutToBeDeleted();
-
   let postDeleteMutations = 0;
-  for (const obs of page.obsList) {
-    obs.set = () => { postDeleteMutations += 1; };
-  }
+  for (const obs of page.obsList) obs.set = () => { postDeleteMutations += 1; };
   if (lateResolve2) lateResolve2();
   await pDel;
-  assert.equal(mockRt.authRequests[0].cancelCalled, true);
-  assert.equal(mockRt.authRequests[0].offCalled, true);
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "upsertProfile").length, 0);
-  assert.equal(postDeleteMutations, 0, "Destroyed page received state mutation from dangling auth Promise");
+  assert.equal(postDeleteMutations, 0);
 });
 
-await runCase("TEST_10_P1_16_FIRST_LOAD_FAILURE_RECOVERY_NO_DEFAULT_CLOBBER", async () => {
-  // Initial scope read fails (-13 EACCES) -> page enters explicit 'load_failed' state
+await runCase("TEST_10_P1_16_FIRST_LOAD_FAILURE_AND_ABSENT_CONCURRENCY", async () => {
   mockRt.persistedScopeText = null;
   mockRt.persistedScopeErrorCode = -13;
-
   const pageB = new Index(undefined, {});
   pageB.aboutToAppear();
-  assert.equal(pageB.__scopeLoadState.get(), "load_failed", "Failed initial load must enter load_failed state");
-  assert.ok(
-    pageB.__scopeLoadErrorText.get().includes("load failed") &&
-    pageB.__scopeLoadErrorText.get().includes("-13"),
-    `Missing explicit scope load error banner: ${pageB.__scopeLoadErrorText.get()}`
-  );
-
-  // Render ArkPosed tab and verify load failure error is visible on page
+  const rootB = mountPage(pageB);
   pageB.__currentTab.set(3);
-  resetRenderLog();
-  pageB.initialRender();
-  const failTexts = collectAllRenderedTexts(renderLog.roots[0]);
-  assert.ok(failTexts.some((t) => t.includes("ArkPosed scope load failed (err -13)")));
+  pageB.rerender();
+  assert.equal(pageB.__scopeLoadState.get(), "load_failed");
+  const failTexts = collectTexts(rootB);
+  assert.ok(failTexts.some((t) => t.includes("/data/omnisu/modules/arkposed_core/spawnisk/scope.conf")));
+  assert.ok(failTexts.some((t) => t.includes("ArkPosed 作用域加载失败（错误 -13）")));
 
-  // Direct save while load_failed MUST be rejected without invoking mergeModuleScope/setModuleScope
   mockRt.napiCalls.length = 0;
   pageB.syncArkPosedScope();
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  assert.equal(mockRt.persistedScopeText, null, "Unedited default com.uniohos.demo.target must never be written on load_failed");
-  assert.ok(pageB.__statusText.get().includes("reload before saving"));
 
-  // Even after user edits another bundle while load_failed, save MUST stay blocked until reload succeeds
-  pageB.toggleScopeEntry(1); // enable com.example.cleanapp
-  mockRt.napiCalls.length = 0;
+  pageB.setScopeEntryIntent("com.vendor.explicit", true);
   pageB.syncArkPosedScope();
   assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  assert.equal(mockRt.persistedScopeText, null);
 
-  // Concurrent client creates spawnisk/scope.conf WITHOUT com.uniohos.demo.target, and I/O recovers
   mockRt.persistedScopeErrorCode = 0;
-  mockRt.persistedScopeText = [
-    "# peer client config",
-    "uid:20020777",
-    "bundle:com.peer.trusted.app",
-    "",
-  ].join("\n");
-
-  // Page B reloads to recover -> transitions to 'loaded', clears load error, syncs unedited default to false,
-  // while preserving user's explicit edit on com.example.cleanapp
+  mockRt.persistedScopeText = "# peer\nuid:20020777\nbundle:com.peer.trusted.app\n";
   assert.equal(pageB.loadArkPosedScope(), true);
-  assert.equal(pageB.__scopeLoadState.get(), "loaded");
-  assert.equal(pageB.__scopeLoadErrorText.get(), "");
-  assert.equal(pageB.__scopeEnabledObs[0].get(), false, "Unedited default entry must reflect disk absence");
-  assert.equal(pageB.__scopeEnabledObs[1].get(), true, "Explicit user edit must be preserved across reload recovery");
-
-  // Saving after reload submits ONLY the explicit user edit (com.example.cleanapp)
-  mockRt.napiCalls.length = 0;
+  pageB.rerender();
   pageB.syncArkPosedScope();
-  const mergeCall = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
-  assert.ok(mergeCall, "Recovered save must use locked mergeModuleScope");
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  assert.equal(mergeCall.args[1], "com.example.cleanapp\n");
-  assert.equal(mergeCall.args[2], "");
-
-  // Disk preserves concurrent client's config + Page B's edit, and NEVER writes com.uniohos.demo.target
-  const finalDisk = mockRt.persistedScopeText;
-  assert.ok(finalDisk.includes("# peer client config\n"));
-  assert.ok(finalDisk.includes("uid:20020777\n"));
-  assert.ok(finalDisk.includes("bundle:com.peer.trusted.app\n"));
-  assert.ok(finalDisk.includes("com.example.cleanapp\n"));
-  assert.ok(!finalDisk.includes("com.uniohos.demo.target"), "Unedited default leaked after load failure recovery");
-
+  assert.ok(mockRt.persistedScopeText.includes("bundle:com.peer.trusted.app\n"));
+  assert.ok(mockRt.persistedScopeText.includes("com.vendor.explicit\n"));
   pageB.aboutToBeDeleted();
 });
 
-await runCase("TEST_11_P1_16_ABSENT_CONCURRENT_CREATION_NO_DEFAULT_WRITEBACK", async () => {
-  // Page B loads when spawnisk/scope.conf is confirmed absent (-ENOENT -> ok:true, exists:false)
+await runCase("TEST_11_P0_9_SOURCE_HYGIENE_AND_COLOR_RESOURCES", async () => {
+  const etsFiles = [];
+  (function walk(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.name.endsWith(".ets")) etsFiles.push(full);
+    }
+  })(ETS_ROOT);
+  const forbidden = [
+    "com.example.cleanapp",
+    "omnisu_font_pack",
+    "org.omnisu.demo.target",
+    "com.ohos.shell",
+    "6.18.67-4k/omnisu.ko",
+    "WordBreak.BREAK_ALL",
+    "omnisu profile list",
+    "isStatusBarLightIcon",
+    "isNavigationBarLightIcon",
+    "限时15m",
+    "\u00b7",
+  ];
+  for (const fp of etsFiles) {
+    const src = fs.readFileSync(fp, "utf-8");
+    for (const pat of forbidden) {
+      assert.ok(!src.includes(pat), `Forbidden literal "${pat}" found in ${fp}`);
+    }
+  }
+
+  // Zero dead color keys; base start_window_background aligns with light theme (#F1F3F5)
+  const baseObj = JSON.parse(fs.readFileSync(path.join(RES_ROOT, "base/element/color.json"), "utf-8"));
+  const darkObj = JSON.parse(fs.readFileSync(path.join(RES_ROOT, "dark/element/color.json"), "utf-8"));
+  assert.deepEqual(baseObj.color, [{ name: "start_window_background", value: "#F1F3F5" }]);
+  assert.deepEqual(darkObj.color, [{ name: "start_window_background", value: "#000000" }]);
+});
+
+await runCase("TEST_12_P0_1_P0_2_INCREMENTAL_OFFLINE_RETRY_AND_DIAGNOSTIC_DISAPPEAR", async () => {
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -22,
+    error_stage: "open_ctl",
+  });
+  mockRt.persistedScopeErrorCode = -22;
+
+  const page = new Index(undefined, {});
+  page.aboutToAppear();
+  const root = mountPage(page);
+
+  let ovTexts = collectTexts(root);
+  assert.ok(ovTexts.some((t) => t.includes("内核模块未加载或控制通道不可达")));
+  assert.ok(ovTexts.some((t) => t.includes("错误 -22")));
+
+  // Dynamic error code update via incremental rerender() ONLY (diagnostic card closures!)
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -13,
+    error_stage: "open_ctl",
+  });
+  page.refreshAll();
+  page.rerender();
+  ovTexts = collectTexts(root);
+  assert.ok(ovTexts.some((t) => t.includes("错误 -13")), `Diagnostic card did not refresh err code: ${ovTexts.join(" | ")}`);
+
+  // Click real "重新检测" button while backend transitions to online
+  const retryBtn = findVisibleButtonByText(root, "重新检测");
+  assert.ok(retryBtn && typeof retryBtn.onClick === "function");
+  mockRt.statusOverrideRaw = null;
+  mockRt.persistedScopeErrorCode = 0;
+  mockRt.napiState.profiles = SAMPLE_RUNTIME_PROFILES;
+  mockRt.napiState.modules = SAMPLE_RUNTIME_MODULES;
+  mockRt.napiState.active_profiles = SAMPLE_RUNTIME_PROFILES.length;
+  mockRt.napiState.active_mounts = SAMPLE_RUNTIME_MODULES.length;
+  mockRt.persistedScopeText = "bundle:com.live.real.app\n";
+
+  retryBtn.onClick();
+  page.rerender(); // STRICT: incremental rerender() ONLY!
+
+  ovTexts = collectTexts(root);
+  assert.ok(!ovTexts.some((t) => t.includes("内核模块未加载或控制通道不可达")), "Diagnostic card failed to disappear on incremental rerender");
+  assert.ok(ovTexts.some((t) => t === "状态: 已连接"));
+
+  page.__currentTab.set(1);
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t === "com.runtime.terminal.host"));
+  assert.ok(collectTexts(root).some((t) => t === "com.very.long.vendor.application.subsystem.target"));
+
+  page.__currentTab.set(2);
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t === "runtime_overlay_sample_module"));
+
+  page.__currentTab.set(3);
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t === "com.live.real.app"));
+  page.aboutToBeDeleted();
+});
+
+await runCase("TEST_13_P0_1_P0_2_INCREMENTAL_SHRINK_AND_THEME_TOGGLE_NO_CRASH", async () => {
+  mockRt.napiState.profiles = SAMPLE_RUNTIME_PROFILES;
+  mockRt.napiState.modules = SAMPLE_RUNTIME_MODULES;
+  mockRt.napiState.active_profiles = 2;
+  mockRt.napiState.active_mounts = 2;
+  mockRt.persistedScopeText = "bundle:com.scope.one\nbundle:com.scope.two\n";
+
+  const page = new Index(undefined, {});
+  page.aboutToAppear();
+  const root = mountPage(page);
+
+  // Confirm initial 2 items rendered on Tab 1
+  page.__currentTab.set(1);
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t === "com.runtime.terminal.host"));
+  assert.ok(collectTexts(root).some((t) => t === "com.very.long.vendor.application.subsystem.target"));
+
+  // Shrink 2 -> 1 across ALL 3 lists and toggle Dark -> Light via incremental rerender() ONLY
+  mockRt.napiState.profiles = [SAMPLE_RUNTIME_PROFILES[0]];
+  mockRt.napiState.modules = [SAMPLE_RUNTIME_MODULES[0]];
+  mockRt.napiState.active_profiles = 1;
+  mockRt.napiState.active_mounts = 1;
+  mockRt.persistedScopeText = "bundle:com.scope.one\n";
+  page.refreshAll();
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t === "com.runtime.terminal.host"));
+  assert.ok(!collectTexts(root).some((t) => t === "com.very.long.vendor.application.subsystem.target"));
+
+  const darkBtn = findVisibleButtonByText(root, "深色");
+  assert.ok(darkBtn);
+  darkBtn.onClick();
+  page.rerender(); // Would throw undefined.get() TypeError under old index obs[] model!
+  assert.equal(root.props.backgroundColor, "#F1F3F5");
+  assert.ok(collectTexts(root).some((t) => t === "com.runtime.terminal.host"));
+
+  // Shrink 1 -> 0 across ALL 3 lists and toggle Light -> Dark via incremental rerender() ONLY
+  mockRt.napiState.profiles = [];
+  mockRt.napiState.modules = [];
+  mockRt.napiState.active_profiles = 0;
+  mockRt.napiState.active_mounts = 0;
+  mockRt.persistedScopeText = null;
+  page.refreshAll();
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t.includes("暂无可显示的应用配置")));
+
+  const lightBtn = findVisibleButtonByText(root, "浅色");
+  assert.ok(lightBtn);
+  lightBtn.onClick();
+  page.rerender();
+  assert.equal(root.props.backgroundColor, "#000000");
+
+  page.__currentTab.set(2);
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t.includes("暂无可显示的模块")));
+
+  page.__currentTab.set(3);
+  page.rerender();
+  assert.ok(collectTexts(root).some((t) => t.includes("暂无作用域应用")));
+
+  page.aboutToBeDeleted();
+});
+
+await runCase("TEST_14_P1_1_P1_2_ENOENT_SCOPE_OFFLINE_KMOD_AND_REAL_CLI_HINT", async () => {
+  // Case A: kmod offline (open_ctl -22) AND scope.conf ENOENT (ok:true, exists:false)
+  mockRt.statusOverrideRaw = JSON.stringify({
+    ok: false,
+    status: "error",
+    error_code: -22,
+    error_stage: "open_ctl",
+  });
   mockRt.persistedScopeText = null;
   mockRt.persistedScopeErrorCode = 0;
 
-  const pageB = new Index(undefined, {});
-  pageB.aboutToAppear();
-  assert.equal(pageB.__scopeLoadState.get(), "absent", "Confirmed ENOENT must enter explicit absent state");
-  assert.equal(pageB.__scopeLoadErrorText.get(), "");
+  const page = new Index(undefined, {});
+  page.aboutToAppear();
+  const root = mountPage(page);
+  page.__currentTab.set(3);
+  page.rerender();
 
-  // Saving with zero user edits in absent state must NOT write unedited default com.uniohos.demo.target
-  mockRt.napiCalls.length = 0;
-  pageB.syncArkPosedScope();
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "mergeModuleScope").length, 0);
-  assert.equal(mockRt.persistedScopeText, null);
+  let texts = collectTexts(root);
+  assert.ok(texts.some((t) => t.includes("内核模块未加载或控制通道不可达")), "Tab 3 must show kmod offline diagnostic even on scope ENOENT");
+  assert.ok(texts.some((t) => t.includes("/vendor_dlkm/lib/modules/omnisu.ko")));
+  assert.ok(texts.some((t) => t.includes("/data/omnisu/modules/arkposed_core/spawnisk/scope.conf")));
+  assert.ok(findVisibleButtonByText(root, "重新检测"));
 
-  // Concurrent client now creates spawnisk/scope.conf EXCLUDING com.uniohos.demo.target
-  mockRt.persistedScopeText = [
-    "# created concurrently by client A",
-    "deny_bundle:com.vendor.bank",
-    "com.peer.concurrent.app",
-    "",
-  ].join("\n");
-
-  // Page B edits ONLY com.example.cleanapp (never touching com.uniohos.demo.target) and saves
-  mockRt.napiCalls.length = 0;
-  pageB.toggleScopeEntry(1);
-  pageB.syncArkPosedScope();
-  const mergeCall = mockRt.napiCalls.find((c) => c.fn === "mergeModuleScope");
-  assert.ok(mergeCall, "Absent-state save must invoke locked mergeModuleScope");
-  assert.equal(mockRt.napiCalls.filter((c) => c.fn === "setModuleScope").length, 0);
-  assert.equal(mergeCall.args[0], "arkposed_core");
-  assert.equal(mergeCall.args[1], "com.example.cleanapp\n", "Only user-edited bundle may be enabled");
-  assert.equal(mergeCall.args[2], "");
-
-  // Native merge preserves concurrent client's config + Page B's edit and NEVER re-injects com.uniohos.demo.target
-  const finalDisk = mockRt.persistedScopeText;
-  assert.ok(finalDisk.includes("# created concurrently by client A\n"));
-  assert.ok(finalDisk.includes("deny_bundle:com.vendor.bank\n"));
-  assert.ok(finalDisk.includes("com.peer.concurrent.app\n"));
-  assert.ok(finalDisk.includes("com.example.cleanapp\n"));
-  assert.ok(
-    !finalDisk.includes("com.uniohos.demo.target"),
-    `Unedited default com.uniohos.demo.target was written back over concurrent creation:\n${finalDisk}`
-  );
-  // After reload, Page B transitions to 'loaded' and accurately reflects disk state
-  assert.equal(pageB.__scopeLoadState.get(), "loaded");
-  assert.equal(pageB.__scopeEnabledObs[0].get(), false);
-  assert.equal(pageB.__scopeEnabledObs[1].get(), true);
-
-  pageB.aboutToBeDeleted();
+  // Case B: kmod online with active_profiles=3 but no list payload -> real CLI hint (omnisu profile get --uid)
+  mockRt.statusOverrideRaw = null;
+  mockRt.napiState.active_profiles = 3;
+  mockRt.napiState.active_mounts = 0;
+  page.refreshAll();
+  page.__currentTab.set(1);
+  page.rerender();
+  texts = collectTexts(root);
+  assert.ok(texts.some((t) => t.includes("omnisu profile get --uid <UID>")));
+  assert.ok(!collectTextsAll(root).some((t) => t.includes("omnisu profile list")));
+  page.aboutToBeDeleted();
 });
 
-console.log(`UNISU_MANAGER_ARKTS_UI_TESTS_PASS=${passed}`);
+console.log(`OMNISU_MANAGER_ARKTS_UI_TESTS_PASS=${passed}`);

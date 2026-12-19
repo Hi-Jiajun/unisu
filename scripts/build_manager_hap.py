@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic HarmonyOS NEXT UniSUManager.hap builder (real es2abc + restool) & HAP v3.2 signer.
+"""Deterministic HarmonyOS NEXT OmniSUManager.hap builder (real es2abc + restool) & HAP v3.2 signer.
 
 Features:
   - Compiles real ArkTS/ViewPU Stage UI sources under manager-app/entry/src/main/ets/
@@ -14,7 +14,7 @@ Features:
     NIST P-256 X.509 v3 3-level chain + CMS/PKCS#7 SignedData (with signingTime) +
     full HAP v3.2 Signing Block (0x20000003 FSVerity CodeSign for HAP & native .so +
     0x20000002 Profile + 0x20000000 AppSig with standard ContentDigestBlock v2).
-  - Strict 4 KiB page-aligned STORED entries for libs/arm64-v8a/libunisu_mgr_napi.so
+  - Strict 4 KiB page-aligned STORED entries for libs/arm64-v8a/libomnisu_mgr_napi.so
     and ets/modules.abc, 4-byte aligned STORED resources.index, deterministic 192x192
     RGBA PNG icons, and anti-stuffing compliant ZIP layout (0xD935 alignment TLV).
 """
@@ -65,7 +65,7 @@ REQUIRED_RAW_ABC_BYTE_MARKERS = (
     b"SafeAreaBus",
     b"Index",
     b"ViewPU",
-    b"unisu_mgr_napi",
+    b"omnisu_mgr_napi",
 )
 
 # NIST P-256 (secp256r1) curve constants
@@ -79,12 +79,12 @@ P256_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
 SUPPORTED_SIGNING_MODES = ("dev-ca", "device-trusted")
 SUPPORTED_APLS = ("normal", "system_basic", "system_core")
 SUPPORTED_PROFILE_TYPES = ("release", "debug")
-DEFAULT_DEVELOPER_ID = "uniohos-unisu-dev"
+DEFAULT_DEVELOPER_ID = "omnisu-dev"
 EXTERNAL_SIGNING_ENV_VARS = (
-    "UNISU_SIGNING_KEY_DIR",
-    "UNISU_TRUSTED_CERT_DIR",
-    "UNISU_SIGNING_CERT_PREFIX",
-    "UNISU_EXTERNAL_HAP_SIGNER",
+    "OMNISU_SIGNING_KEY_DIR",
+    "OMNISU_TRUSTED_CERT_DIR",
+    "OMNISU_SIGNING_CERT_PREFIX",
+    "OMNISU_EXTERNAL_HAP_SIGNER",
 )
 PEM_BLOCK_RE = re.compile(
     r"-----BEGIN ([A-Z0-9 ]+)-----\r?\n([A-Za-z0-9+/=\r\n]+)-----END ([A-Z0-9 ]+)-----"
@@ -97,7 +97,7 @@ REQUIRED_UI_DISASM_MARKERS = (
     "BiometricGate",
     "authenticateForPrivilegedAction",
     "@ohos:userIAM.userAuth",
-    "@app:com.uniohos.unisu/entry/unisu_mgr_napi",
+    "@app:org.omnisu.manager/entry/omnisu_mgr_napi",
     "Index",
     "ViewPU",
     "ObservedPropertySimplePU",
@@ -934,7 +934,7 @@ def resolve_external_key_paths(
     """Strictly resolve external device-trusted signing certs/keys with fail-closed checks."""
     eff_dir_str = signing_key_dir
     if eff_dir_str is None:
-        for ek in ("UNISU_SIGNING_KEY_DIR", "UNISU_TRUSTED_CERT_DIR"):
+        for ek in ("OMNISU_SIGNING_KEY_DIR", "OMNISU_TRUSTED_CERT_DIR"):
             if ek in os.environ:
                 val = os.environ.get(ek, "").strip()
                 if not val:
@@ -943,8 +943,8 @@ def resolve_external_key_paths(
                 break
 
     eff_prefix = cert_prefix
-    if eff_prefix is None and "UNISU_SIGNING_CERT_PREFIX" in os.environ:
-        eff_prefix = os.environ.get("UNISU_SIGNING_CERT_PREFIX", "").strip()
+    if eff_prefix is None and "OMNISU_SIGNING_CERT_PREFIX" in os.environ:
+        eff_prefix = os.environ.get("OMNISU_SIGNING_CERT_PREFIX", "").strip()
 
     explicit_map = {
         "root_ca_cert": root_ca_cert,
@@ -1010,7 +1010,7 @@ def resolve_external_key_paths(
             p = base_map[role]
         else:
             raise FileNotFoundError(
-                f"Fail-Closed: device-trusted signing requires --signing-key-dir (or UNISU_SIGNING_KEY_DIR) "
+                f"Fail-Closed: device-trusted signing requires --signing-key-dir (or OMNISU_SIGNING_KEY_DIR) "
                 f"or all 6 explicit cert/key paths (missing {role})"
             )
         if not p.is_file():
@@ -1365,7 +1365,7 @@ def resolve_es2abc(
             )
         return p
 
-    for env_key in ("UNISU_ES2ABC", "ES2ABC"):
+    for env_key in ("OMNISU_ES2ABC", "ES2ABC"):
         if env_key in os.environ:
             val = os.environ.get(env_key, "").strip()
             if not val:
@@ -1387,7 +1387,7 @@ def resolve_es2abc(
             )
         return cand
 
-    for td_env in ("UNISU_OHOS_TOOLS_DIR", "OHOS_SDK_TOOLS_DIR"):
+    for td_env in ("OMNISU_OHOS_TOOLS_DIR", "OHOS_SDK_TOOLS_DIR"):
         if td_env in os.environ:
             val = os.environ.get(td_env, "").strip()
             if not val:
@@ -1405,14 +1405,14 @@ def resolve_es2abc(
         if _is_executable_file(p):
             return p
 
-    if os.environ.get("UNISU_NO_AUTO_TOOL_SEARCH", "").strip() not in ("1", "true", "TRUE", "yes", "YES"):
+    if os.environ.get("OMNISU_NO_AUTO_TOOL_SEARCH", "").strip() not in ("1", "true", "TRUE", "yes", "YES"):
         found = _search_ancestor_ohos_tool(search_roots, "es2abc")
         if found is not None:
             return found
 
     raise FileNotFoundError(
         "Fail-Closed: real OpenHarmony 'es2abc' compiler not found (refusing synthetic .abc stub). "
-        "Provide --es2abc <path>, UNISU_ES2ABC, ES2ABC, or UNISU_OHOS_TOOLS_DIR."
+        "Provide --es2abc <path>, OMNISU_ES2ABC, ES2ABC, or OMNISU_OHOS_TOOLS_DIR."
     )
 
 
@@ -1450,7 +1450,7 @@ def resolve_optional_tool(
     candidates: list[Path] = [es2abc_path.parent / tool_name]
     for td_raw in (
         tools_dir,
-        os.environ.get("UNISU_OHOS_TOOLS_DIR", ""),
+        os.environ.get("OMNISU_OHOS_TOOLS_DIR", ""),
         os.environ.get("OHOS_SDK_TOOLS_DIR", ""),
     ):
         if td_raw and td_raw.strip():
@@ -1466,7 +1466,7 @@ def resolve_optional_tool(
         if _is_executable_file(p):
             return p
 
-    if os.environ.get("UNISU_NO_AUTO_TOOL_SEARCH", "").strip() not in ("1", "true", "TRUE", "yes", "YES"):
+    if os.environ.get("OMNISU_NO_AUTO_TOOL_SEARCH", "").strip() not in ("1", "true", "TRUE", "yes", "YES"):
         found = _search_ancestor_ohos_tool(search_roots, tool_name)
         if found is not None:
             return found
@@ -2003,9 +2003,9 @@ def _has_aarch64_bti_pac_property(note_blob: bytes) -> bool:
 
 def validate_ohos_napi_so(
     data: bytes,
-    label: str = "libs/arm64-v8a/libunisu_mgr_napi.so",
+    label: str = "libs/arm64-v8a/libomnisu_mgr_napi.so",
     *,
-    expected_soname: str = "libunisu_mgr_napi.so",
+    expected_soname: str = "libomnisu_mgr_napi.so",
 ) -> dict[str, object]:
     """Fail-closed pure-Python ELF64 AArch64 check ensuring direct libace_napi.z.so linkage."""
     if len(data) < 64 or data[:4] != b"\x7fELF":
@@ -2250,7 +2250,7 @@ def build_deterministic_unsigned_hap(
         work_dir,
     )
     napi_so_bytes = napi_so_path.read_bytes()
-    napi_so_meta = validate_ohos_napi_so(napi_so_bytes, "libs/arm64-v8a/libunisu_mgr_napi.so")
+    napi_so_meta = validate_ohos_napi_so(napi_so_bytes, "libs/arm64-v8a/libomnisu_mgr_napi.so")
 
     if restool_path is not None:
         module_json_bytes, res_index_bytes, res_files = _compile_resources_with_restool(
@@ -2288,7 +2288,7 @@ def build_deterministic_unsigned_hap(
     # metadata JSONs stored uncompressed matching HarmonyOS Settings.hap & app_packing_tool.jar
     raw_entries: list[tuple[str, bytes, int, int]] = [
         ("ets/modules.abc", abc_bytes, zipfile.ZIP_STORED, 4096),
-        ("libs/arm64-v8a/libunisu_mgr_napi.so", napi_so_bytes, zipfile.ZIP_STORED, 4096),
+        ("libs/arm64-v8a/libomnisu_mgr_napi.so", napi_so_bytes, zipfile.ZIP_STORED, 4096),
         ("module.json", module_json_bytes, zipfile.ZIP_STORED, 1),
         ("pack.info", pack_info_raw, zipfile.ZIP_STORED, 1),
         ("resources.index", res_index_bytes, zipfile.ZIP_STORED, 4),
@@ -2524,8 +2524,8 @@ def build_provision_profile_json(
     profile_type: str = "release",
     dist_type: str = "os_integration",
     app_feature: str | None = None,
-    developer_id: str = "uniohos-unisu-dev",
-    profile_issuer: str = "UniOHOS Test CA",
+    developer_id: str = "omnisu-dev",
+    profile_issuer: str = "OmniSU Test CA",
 ) -> tuple[bytes, str, str]:
     if apl not in SUPPORTED_APLS:
         raise ValueError(f"Unsupported --apl {apl!r}; expected one of {SUPPORTED_APLS}")
@@ -2682,8 +2682,8 @@ def sign_hap_v3_deterministic(
     profile_type: str = "release",
     dist_type: str = "os_integration",
     app_feature: str | None = None,
-    developer_id: str = "uniohos-unisu-dev",
-    profile_issuer: str = "UniOHOS Test CA",
+    developer_id: str = "omnisu-dev",
+    profile_issuer: str = "OmniSU Test CA",
 ) -> tuple[bytes, bytes, str, dict[str, object]]:
     nb_epoch = parse_der_time_epoch(not_before)
     na_epoch = parse_der_time_epoch(not_after)
@@ -2708,10 +2708,10 @@ def sign_hap_v3_deterministic(
     d_app = _derive_scalar(key_seed, b"app_leaf")
     d_prof = _derive_scalar(key_seed, b"prof_leaf")
 
-    dn_root = build_x509_name("UniOHOS", "UniSU Root CA")
-    dn_sub = build_x509_name("UniOHOS", "UniSU Signing SubCA")
-    dn_app = build_x509_name("UniOHOS", f"{bundle_name} App Release")
-    dn_prof = build_x509_name("UniOHOS", f"{bundle_name} Profile Release")
+    dn_root = build_x509_name("OmniSU", "OmniSU Root CA")
+    dn_sub = build_x509_name("OmniSU", "OmniSU Signing SubCA")
+    dn_app = build_x509_name("OmniSU", f"{bundle_name} App Release")
+    dn_prof = build_x509_name("OmniSU", f"{bundle_name} Profile Release")
 
     root_der, root_ski = build_x509_cert_v3(
         0x1001, dn_root, dn_root, not_before, not_after,
@@ -2779,8 +2779,8 @@ def sign_hap_v3_deterministic(
         "profile_type": profile_type,
         "dist_type": "none" if (profile_type == "debug" and dist_type == "enterprise_normal") else dist_type,
         "app_feature": app_feature if app_feature else _default_app_feature(apl),
-        "root_ca_subject_dn": "O=UniOHOS, CN=UniSU Root CA",
-        "leaf_cert_subject_dn": f"O=UniOHOS, CN={bundle_name} App Release",
+        "root_ca_subject_dn": "O=OmniSU, CN=OmniSU Root CA",
+        "leaf_cert_subject_dn": f"O=OmniSU, CN={bundle_name} App Release",
     }
     return signed_hap, root_der, leaf_sha256, sign_meta
 
@@ -2796,7 +2796,7 @@ def sign_hap_v3_with_external_chain(
     profile_type: str = "release",
     dist_type: str = "os_integration",
     app_feature: str | None = None,
-    developer_id: str = "uniohos-unisu-dev",
+    developer_id: str = "omnisu-dev",
     profile_issuer: str | None = None,
 ) -> tuple[bytes, bytes, str, dict[str, object]]:
     """Sign HAP v3.2 deterministically using a validated external device-trusted ECDSA P-256 chain."""
@@ -3234,8 +3234,8 @@ def build_preinstall_config(
     requested_permissions: list[str],
     sign_meta: dict[str, object],
     *,
-    install_dir: str = "/system/app/UniSUManager",
-    hap_filename: str = "UniSUManager.hap",
+    install_dir: str = "/system/app/OmniSUManager",
+    hap_filename: str = "OmniSUManager.hap",
     removable: bool = False,
 ) -> dict[str, object]:
     """Generate minimal HarmonyOS BMS preinstall manifest entries from the signed HAP's leaf cert."""
@@ -3252,7 +3252,7 @@ def build_preinstall_config(
         for p in sorted(set(requested_permissions))
     ]
     return {
-        "schema": "uniohos.preinstall.manifest.v1",
+        "schema": "omnisu.preinstall.manifest.v1",
         "bundleName": bundle_name,
         "target_hap_path": f"{install_dir.rstrip('/')}/{hap_filename}",
         "deployment": {
@@ -3370,7 +3370,7 @@ def verify_zip_and_alignment(hap_path: Path) -> dict[str, int]:
             "pack.info",
             "resources.index",
             "ets/modules.abc",
-            "libs/arm64-v8a/libunisu_mgr_napi.so",
+            "libs/arm64-v8a/libomnisu_mgr_napi.so",
             "resources/base/media/app_icon.png",
             "resources/base/media/startIcon.png",
             "resources/base/profile/main_pages.json",
@@ -3410,11 +3410,11 @@ def build_and_sign_once(
     profile_type: str = "release",
     dist_type: str = "os_integration",
     app_feature: str | None = None,
-    developer_id: str = "uniohos-unisu-dev",
+    developer_id: str = "omnisu-dev",
     profile_issuer: str | None = None,
 ) -> tuple[bytes, bytes, str, dict[str, int], dict[str, object]]:
     work_dir.mkdir(parents=True, exist_ok=True)
-    unsigned_p = work_dir / "UniSUManager.unsigned.hap"
+    unsigned_p = work_dir / "OmniSUManager.unsigned.hap"
 
     if resign_in_hap is not None:
         raw_in = resign_in_hap.read_bytes()
@@ -3423,11 +3423,11 @@ def build_and_sign_once(
         verify_zip_and_alignment(unsigned_p)
         bundle_name, req_perms, native_libs, abc_meta = extract_hap_bundle_meta_and_libs(unsigned_p)
         napi_lib_map = dict(native_libs)
-        if "libs/arm64-v8a/libunisu_mgr_napi.so" not in napi_lib_map:
-            raise ValueError("Fail-Closed: --resign-in-hap missing libs/arm64-v8a/libunisu_mgr_napi.so")
+        if "libs/arm64-v8a/libomnisu_mgr_napi.so" not in napi_lib_map:
+            raise ValueError("Fail-Closed: --resign-in-hap missing libs/arm64-v8a/libomnisu_mgr_napi.so")
         resign_napi_meta = validate_ohos_napi_so(
-            napi_lib_map["libs/arm64-v8a/libunisu_mgr_napi.so"],
-            "libs/arm64-v8a/libunisu_mgr_napi.so",
+            napi_lib_map["libs/arm64-v8a/libomnisu_mgr_napi.so"],
+            "libs/arm64-v8a/libomnisu_mgr_napi.so",
         )
         build_meta: dict[str, object] = {
             "abc": abc_meta,
@@ -3469,9 +3469,9 @@ def build_and_sign_once(
             for p in mod_j.get("module", {}).get("requestPermissions", [])
             if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"]
         ]
-        native_libs = [("libs/arm64-v8a/libunisu_mgr_napi.so", napi_so.read_bytes())]
+        native_libs = [("libs/arm64-v8a/libomnisu_mgr_napi.so", napi_so.read_bytes())]
 
-    signed_p = work_dir / "UniSUManager.signed.hap"
+    signed_p = work_dir / "OmniSUManager.signed.hap"
     if signing_mode == "dev-ca":
         signed_bytes, root_der, leaf_sha, sign_meta = sign_hap_v3_deterministic(
             unsigned_bytes,
@@ -3487,7 +3487,7 @@ def build_and_sign_once(
             dist_type=dist_type,
             app_feature=app_feature,
             developer_id=developer_id,
-            profile_issuer=profile_issuer or "UniOHOS Test CA",
+            profile_issuer=profile_issuer or "OmniSU Test CA",
         )
         signed_p.write_bytes(signed_bytes)
     elif signing_mode == "device-trusted":
@@ -3539,12 +3539,12 @@ def _resolve_signing_mode(cli_mode: str | None) -> str:
         if cli_mode not in SUPPORTED_SIGNING_MODES:
             raise ValueError(f"Fail-Closed: invalid --signing-mode {cli_mode!r}")
         return cli_mode
-    env_mode = os.environ.get("UNISU_SIGNING_MODE")
+    env_mode = os.environ.get("OMNISU_SIGNING_MODE")
     if env_mode is not None:
         m = env_mode.strip()
         if m not in SUPPORTED_SIGNING_MODES:
             raise ValueError(
-                f"Fail-Closed: invalid UNISU_SIGNING_MODE={env_mode!r} "
+                f"Fail-Closed: invalid OMNISU_SIGNING_MODE={env_mode!r} "
                 f"(expected one of {SUPPORTED_SIGNING_MODES})"
             )
         return m
@@ -3552,7 +3552,7 @@ def _resolve_signing_mode(cli_mode: str | None) -> str:
     if ambient_ext:
         raise ValueError(
             f"Fail-Closed: external signing env var(s) {', '.join(ambient_ext)} are set without "
-            "--signing-mode or UNISU_SIGNING_MODE (pass --signing-mode device-trusted or explicitly "
+            "--signing-mode or OMNISU_SIGNING_MODE (pass --signing-mode device-trusted or explicitly "
             "--signing-mode dev-ca to prevent silent downgrade)"
         )
     return "dev-ca"
@@ -3579,19 +3579,19 @@ def _resolve_optional_file_env(explicit: str | None, env_key: str, flag_name: st
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Deterministic UniSUManager.hap builder (real es2abc + restool) & HAP v3.2 signer."
+        description="Deterministic OmniSUManager.hap builder (real es2abc + restool) & HAP v3.2 signer."
     )
     ap.add_argument("--manager-app-dir", help="Path to manager-app/ directory (defaults to repo manager-app).")
-    ap.add_argument("--napi-so", help="Path to compiled ARM64 libunisu_mgr_napi.so (required unless --resign-in-hap).")
+    ap.add_argument("--napi-so", help="Path to compiled ARM64 libomnisu_mgr_napi.so (required unless --resign-in-hap).")
     ap.add_argument("--resign-in-hap", help="Optional existing signed/unsigned HAP to strip and re-sign deterministically.")
-    ap.add_argument("--out-hap", required=True, help="Output path for signed UniSUManager.hap.")
+    ap.add_argument("--out-hap", required=True, help="Output path for signed OmniSUManager.hap.")
     ap.add_argument("--out-root-ca", required=True, help="Output path for DER trust anchor root CA.")
     ap.add_argument("--out-report", help="Optional JSON build report path.")
     ap.add_argument("--out-preinstall-config", help="Optional JSON output for minimal BMS preinstall manifest entries.")
     ap.add_argument("--work-dir", required=True, help="Scratch work directory on NVMe (never /tmp).")
-    ap.add_argument("--es2abc", help="Path to real OpenHarmony es2abc compiler (or UNISU_ES2ABC / ES2ABC).")
-    ap.add_argument("--restool", help="Path to real OpenHarmony restool (or UNISU_RESTOOL / RESTOOL; required by default).")
-    ap.add_argument("--ark-disasm", help="Optional path to OpenHarmony ark_disasm (or UNISU_ARK_DISASM / ARK_DISASM).")
+    ap.add_argument("--es2abc", help="Path to real OpenHarmony es2abc compiler (or OMNISU_ES2ABC / ES2ABC).")
+    ap.add_argument("--restool", help="Path to real OpenHarmony restool (or OMNISU_RESTOOL / RESTOOL; required by default).")
+    ap.add_argument("--ark-disasm", help="Optional path to OpenHarmony ark_disasm (or OMNISU_ARK_DISASM / ARK_DISASM).")
     ap.add_argument("--tools-dir", help="Optional OpenHarmony tools directory containing es2abc/restool.")
     ap.add_argument("--require-restool", action="store_true",
                     help="Explicitly require restool (default behavior; kept for CLI compatibility).")
@@ -3602,9 +3602,9 @@ def main() -> int:
     ap.add_argument("--signing-mode", choices=SUPPORTED_SIGNING_MODES, default=None,
                     help="Signing mode: 'dev-ca' (offline deterministic test CA) or 'device-trusted' (external key chain).")
     ap.add_argument("--signing-key-dir",
-                    help="External trusted key/cert directory for --signing-mode device-trusted (or UNISU_SIGNING_KEY_DIR).")
+                    help="External trusted key/cert directory for --signing-mode device-trusted (or OMNISU_SIGNING_KEY_DIR).")
     ap.add_argument("--cert-prefix",
-                    help="Optional filename prefix in --signing-key-dir (or UNISU_SIGNING_CERT_PREFIX).")
+                    help="Optional filename prefix in --signing-key-dir (or OMNISU_SIGNING_CERT_PREFIX).")
     ap.add_argument("--root-ca-cert", help="Explicit external Root CA certificate PEM path.")
     ap.add_argument("--sub-ca-cert", help="Explicit external SubCA certificate PEM path.")
     ap.add_argument("--app-cert", help="Explicit external App Signing leaf certificate PEM path.")
@@ -3612,11 +3612,11 @@ def main() -> int:
     ap.add_argument("--profile-cert", help="Explicit external Profile Signing leaf certificate PEM path.")
     ap.add_argument("--profile-key", help="Explicit external Profile Signing EC P-256 private key PEM path.")
     ap.add_argument("--external-signer",
-                    help="Optional external HAP v3.2 signer binary for --signing-mode device-trusted (or UNISU_EXTERNAL_HAP_SIGNER).")
+                    help="Optional external HAP v3.2 signer binary for --signing-mode device-trusted (or OMNISU_EXTERNAL_HAP_SIGNER).")
     ap.add_argument("--trusted-root-ca-json",
-                    help="Optional device trusted_root_ca.json to enforce root CA match (or UNISU_TRUSTED_ROOT_CA_JSON).")
+                    help="Optional device trusted_root_ca.json to enforce root CA match (or OMNISU_TRUSTED_ROOT_CA_JSON).")
     ap.add_argument("--trusted-apps-sources-json",
-                    help="Optional device trusted_apps_sources.json to enforce full 4-DN match (or UNISU_TRUSTED_APPS_SOURCES_JSON).")
+                    help="Optional device trusted_apps_sources.json to enforce full 4-DN match (or OMNISU_TRUSTED_APPS_SOURCES_JSON).")
     ap.add_argument("--apl", choices=SUPPORTED_APLS, default="system_basic",
                     help="Provisioning profile APL level (default: system_basic).")
     ap.add_argument("--profile-type", choices=SUPPORTED_PROFILE_TYPES, default="release",
@@ -3673,7 +3673,7 @@ def main() -> int:
         mgr_dir = Path(args.manager_app_dir).resolve() if args.manager_app_dir else (repo_root / "manager-app")
         napi_so = Path(args.napi_so).resolve()
         if not napi_so.is_file():
-            raise FileNotFoundError(f"libunisu_mgr_napi.so not found: {napi_so}")
+            raise FileNotFoundError(f"libomnisu_mgr_napi.so not found: {napi_so}")
 
     has_ext_key_args = any(
         x is not None
@@ -3697,7 +3697,7 @@ def main() -> int:
             )
         eff_not_before = args.not_before if args.not_before is not None else DEFAULT_NOT_BEFORE
         eff_not_after = args.not_after if args.not_after is not None else DEFAULT_NOT_AFTER
-        eff_key_seed = args.key_seed if args.key_seed is not None else "unisu-manager-deterministic-s4-seed-v1"
+        eff_key_seed = args.key_seed if args.key_seed is not None else "omnisu-manager-deterministic-s4-seed-v1"
         nb_ep = parse_der_time_epoch(eff_not_before)
         na_ep = parse_der_time_epoch(eff_not_after)
         if nb_ep > na_ep:
@@ -3711,15 +3711,15 @@ def main() -> int:
                     f"Invalid --signing-time ({args.signing_time}): outside [{eff_not_before}, {eff_not_after}]"
                 )
         trusted_root_json = _resolve_optional_file_env(
-            args.trusted_root_ca_json, "UNISU_TRUSTED_ROOT_CA_JSON", "--trusted-root-ca-json"
+            args.trusted_root_ca_json, "OMNISU_TRUSTED_ROOT_CA_JSON", "--trusted-root-ca-json"
         )
         trusted_sources_json = _resolve_optional_file_env(
-            args.trusted_apps_sources_json, "UNISU_TRUSTED_APPS_SOURCES_JSON", "--trusted-apps-sources-json"
+            args.trusted_apps_sources_json, "OMNISU_TRUSTED_APPS_SOURCES_JSON", "--trusted-apps-sources-json"
         )
         if trusted_root_json is not None or trusted_sources_json is not None:
             # Synthesize dev-ca certs to verify against requested trust store (expected to fail-closed if untrusted)
             _d_root = _derive_scalar(eff_key_seed.encode("utf-8"), b"root_ca")
-            _dn_root = build_x509_name("UniOHOS", "UniSU Root CA")
+            _dn_root = build_x509_name("OmniSU", "OmniSU Root CA")
             _root_der, _ = build_x509_cert_v3(
                 0x1001, _dn_root, _dn_root, eff_not_before, eff_not_after,
                 _d_root, _d_root, True, 1, 0x06, 1, None,
@@ -3755,10 +3755,10 @@ def main() -> int:
             profile_key=args.profile_key,
         )
         trusted_root_json = _resolve_optional_file_env(
-            args.trusted_root_ca_json, "UNISU_TRUSTED_ROOT_CA_JSON", "--trusted-root-ca-json"
+            args.trusted_root_ca_json, "OMNISU_TRUSTED_ROOT_CA_JSON", "--trusted-root-ca-json"
         )
         trusted_sources_json = _resolve_optional_file_env(
-            args.trusted_apps_sources_json, "UNISU_TRUSTED_APPS_SOURCES_JSON", "--trusted-apps-sources-json"
+            args.trusted_apps_sources_json, "OMNISU_TRUSTED_APPS_SOURCES_JSON", "--trusted-apps-sources-json"
         )
         chain_bundle = load_and_validate_external_chain(
             key_paths,
@@ -3768,10 +3768,10 @@ def main() -> int:
             trusted_apps_sources_json=trusted_sources_json,
         )
         ext_signer_raw = args.external_signer
-        if ext_signer_raw is None and "UNISU_EXTERNAL_HAP_SIGNER" in os.environ:
-            ev = os.environ.get("UNISU_EXTERNAL_HAP_SIGNER", "").strip()
+        if ext_signer_raw is None and "OMNISU_EXTERNAL_HAP_SIGNER" in os.environ:
+            ev = os.environ.get("OMNISU_EXTERNAL_HAP_SIGNER", "").strip()
             if not ev:
-                raise ValueError("Fail-Closed: UNISU_EXTERNAL_HAP_SIGNER is set but empty")
+                raise ValueError("Fail-Closed: OMNISU_EXTERNAL_HAP_SIGNER is set but empty")
             ext_signer_raw = ev
         external_signer_path = None
         if ext_signer_raw is not None:
@@ -3810,7 +3810,7 @@ def main() -> int:
         restool_path = resolve_optional_tool(
             "restool",
             args.restool,
-            ("UNISU_RESTOOL", "RESTOOL"),
+            ("OMNISU_RESTOOL", "RESTOOL"),
             args.tools_dir,
             es2abc_path,
             search_roots,
@@ -3819,7 +3819,7 @@ def main() -> int:
         ark_disasm_path = resolve_optional_tool(
             "ark_disasm",
             args.ark_disasm,
-            ("UNISU_ARK_DISASM", "ARK_DISASM"),
+            ("OMNISU_ARK_DISASM", "ARK_DISASM"),
             args.tools_dir,
             es2abc_path,
             search_roots,
@@ -3875,7 +3875,7 @@ def main() -> int:
         sha1 = hashlib.sha256(hap1).hexdigest()
         sha2 = hashlib.sha256(hap2).hexdigest()
         if sha1 != sha2 or hap1 != hap2:
-            raise RuntimeError(f"Clean R1 != R2 for UniSUManager.hap: {sha1} vs {sha2}")
+            raise RuntimeError(f"Clean R1 != R2 for OmniSUManager.hap: {sha1} vs {sha2}")
         if ca1 != ca2 or leaf1 != leaf2:
             raise RuntimeError("Root CA or leaf cert non-deterministic!")
         if meta1["abc"] != meta2["abc"]:
@@ -3963,9 +3963,9 @@ def main() -> int:
             "ark_disasm_closure": meta2["ark_disasm_closure"],
             "preinstall_config_path": preinstall_cfg_path,
             "page_aligned_4k": {
-                "libs/arm64-v8a/libunisu_mgr_napi.so": {
-                    "data_offset": off1["libs/arm64-v8a/libunisu_mgr_napi.so"],
-                    "mod_4096": off1["libs/arm64-v8a/libunisu_mgr_napi.so"] % 4096,
+                "libs/arm64-v8a/libomnisu_mgr_napi.so": {
+                    "data_offset": off1["libs/arm64-v8a/libomnisu_mgr_napi.so"],
+                    "mod_4096": off1["libs/arm64-v8a/libomnisu_mgr_napi.so"] % 4096,
                 },
                 "ets/modules.abc": {
                     "data_offset": off1["ets/modules.abc"],

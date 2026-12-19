@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * unisu_mgr_napi.c - Native N-API Bridge & Policy Controller for UniSU Manager
- * (com.uniohos.unisu, libunisu_mgr_napi.so).
+ * omnisu_mgr_napi.c - Native N-API Bridge & Policy Controller for OmniSU Manager
+ * (org.omnisu.manager, libomnisu_mgr_napi.so).
  *
  * Directly links unversioned OpenHarmony N-API symbols from libace_napi.z.so
- * when built for OHOS (or with UNISU_MGR_DIRECT_NAPI=1) so registration works
+ * when built for OHOS (or with OMNISU_MGR_DIRECT_NAPI=1) so registration works
  * inside isolated app linker namespaces (moduleNs_default). Falls back to
  * dlsym(RTLD_DEFAULT, ...) only for standalone non-OHOS host C tooling/tests.
  */
 #define _GNU_SOURCE
-#ifndef UNISU_MGR_DIRECT_NAPI
+#ifndef OMNISU_MGR_DIRECT_NAPI
 #if defined(__OHOS__)
-#define UNISU_MGR_DIRECT_NAPI 1
+#define OMNISU_MGR_DIRECT_NAPI 1
 #else
-#define UNISU_MGR_DIRECT_NAPI 0
+#define OMNISU_MGR_DIRECT_NAPI 0
 #endif
 #endif
-#if !UNISU_MGR_DIRECT_NAPI
+#if !OMNISU_MGR_DIRECT_NAPI
 #include <dlfcn.h>
 #endif
 #include <errno.h>
@@ -34,11 +34,11 @@
 #include <unistd.h>
 
 #include "spawnisk_api.h"
-#include "unisu_config_io.h"
-#include "unisu_core_logic.h"
-#include "unisu_ctl_client.h"
-#include "unisu_hap_cms.h"
-#include "unisu_mgr_napi.h"
+#include "omnisu_config_io.h"
+#include "omnisu_core_logic.h"
+#include "omnisu_ctl_client.h"
+#include "omnisu_hap_cms.h"
+#include "omnisu_mgr_napi.h"
 
 /* Minimal OpenHarmony N-API ABI structures for dynamic registration */
 typedef struct napi_env__ *napi_env;
@@ -71,7 +71,7 @@ typedef int (*ohos_napi_get_value_bool_fn)(napi_env env, napi_value val, bool *r
 typedef int (*ohos_napi_get_value_string_utf8_fn)(napi_env env, napi_value val, char *buf,
                                                   size_t bufsize, size_t *res);
 
-#if UNISU_MGR_DIRECT_NAPI
+#if OMNISU_MGR_DIRECT_NAPI
 /*
  * Direct unversioned PLT linkage against libace_napi.z.so (matching OHOS
  * napi/native_api.h). In isolated app namespaces, dlsym(RTLD_DEFAULT, ...)
@@ -99,32 +99,32 @@ extern int napi_get_value_string_utf8(napi_env env, napi_value val, char *buf,
 static const char *mgr_hdc_mode_str(uint32_t m)
 {
     switch (m) {
-    case UNISU_HDC_MODE_OFF:       return "off";
-    case UNISU_HDC_MODE_TTL:       return "ttl";
-    case UNISU_HDC_MODE_BOOT:      return "boot";
-    case UNISU_HDC_MODE_PERMANENT: return "permanent";
+    case OMNISU_HDC_MODE_OFF:       return "off";
+    case OMNISU_HDC_MODE_TTL:       return "ttl";
+    case OMNISU_HDC_MODE_BOOT:      return "boot";
+    case OMNISU_HDC_MODE_PERMANENT: return "permanent";
     default:                       return "unknown";
     }
 }
 
-static const struct unisu_cfg_io_ops *g_mgr_io_ops = NULL;
-static const unisu_mgr_ctl_ops_t *g_mgr_ctl_ops = NULL;
+static const struct omnisu_cfg_io_ops *g_mgr_io_ops = NULL;
+static const omnisu_mgr_ctl_ops_t *g_mgr_ctl_ops = NULL;
 static const char *g_mgr_test_modules_dir = NULL;
 
 __attribute__((visibility("default")))
-void unisu_mgr_test_set_io_ops(const struct unisu_cfg_io_ops *ops)
+void omnisu_mgr_test_set_io_ops(const struct omnisu_cfg_io_ops *ops)
 {
     __atomic_store_n(&g_mgr_io_ops, ops, __ATOMIC_RELEASE);
 }
 
 __attribute__((visibility("default")))
-void unisu_mgr_test_set_ctl_ops(const unisu_mgr_ctl_ops_t *ops)
+void omnisu_mgr_test_set_ctl_ops(const omnisu_mgr_ctl_ops_t *ops)
 {
     __atomic_store_n(&g_mgr_ctl_ops, ops, __ATOMIC_RELEASE);
 }
 
 __attribute__((visibility("default")))
-void unisu_mgr_test_set_modules_dir(const char *modules_dir)
+void omnisu_mgr_test_set_modules_dir(const char *modules_dir)
 {
     __atomic_store_n(&g_mgr_test_modules_dir, modules_dir, __ATOMIC_RELEASE);
 }
@@ -138,14 +138,14 @@ static const char *mgr_resolve_modules_dir(const char *modules_dir)
         if (ov && ov[0] != '\0')
             return ov;
     }
-    return UNISU_DEFAULT_MODULES_DIR;
+    return OMNISU_DEFAULT_MODULES_DIR;
 }
 
 static int mgr_atomic_write(const char *path, const void *buf, size_t len, mode_t mode)
 {
-    const struct unisu_cfg_io_ops *ops = __atomic_load_n(&g_mgr_io_ops, __ATOMIC_ACQUIRE);
+    const struct omnisu_cfg_io_ops *ops = __atomic_load_n(&g_mgr_io_ops, __ATOMIC_ACQUIRE);
 
-    return unisu_cfg_write_atomic_ops(path, buf, len, mode, ops);
+    return omnisu_cfg_write_atomic_ops(path, buf, len, mode, ops);
 }
 
 static bool mgr_parse_u64_strict(const char *s, uint64_t *out)
@@ -197,11 +197,11 @@ static void mgr_write_status_error_json(char *out_json, size_t cap, int err_code
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
+int omnisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
 {
-    const unisu_mgr_ctl_ops_t *cops = __atomic_load_n(&g_mgr_ctl_ops, __ATOMIC_ACQUIRE);
-    struct unisu_info_resp info;
-    struct unisu_mount_entry_req mreq;
+    const omnisu_mgr_ctl_ops_t *cops = __atomic_load_n(&g_mgr_ctl_ops, __ATOMIC_ACQUIRE);
+    struct omnisu_info_resp info;
+    struct omnisu_mount_entry_req mreq;
     int fd;
     int irc;
     int mrc;
@@ -216,8 +216,8 @@ int unisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
 
     errno = 0;
     fd = (cops && cops->open_ctl_fn)
-             ? cops->open_ctl_fn(ctl_path, UNISU_ROLE_MANAGER_APP, cops->udata)
-             : unisu_open_ctl_fd(ctl_path, UNISU_ROLE_MANAGER_APP);
+             ? cops->open_ctl_fn(ctl_path, OMNISU_ROLE_MANAGER_APP, cops->udata)
+             : omnisu_open_ctl_fd(ctl_path, OMNISU_ROLE_MANAGER_APP);
     if (fd < 0) {
         int err = (errno != 0) ? -errno : -ENOENT;
         mgr_write_status_error_json(out_json, cap, err, "open_ctl");
@@ -226,8 +226,8 @@ int unisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
 
     errno = 0;
     irc = (cops && cops->ioctl_fn)
-              ? cops->ioctl_fn(fd, (unsigned long)UNISU_IOC_GET_INFO, &info, cops->udata)
-              : ioctl(fd, UNISU_IOC_GET_INFO, &info);
+              ? cops->ioctl_fn(fd, (unsigned long)OMNISU_IOC_GET_INFO, &info, cops->udata)
+              : ioctl(fd, OMNISU_IOC_GET_INFO, &info);
     if (irc != 0) {
         int err = (errno != 0) ? -errno : ((irc < 0) ? irc : -EIO);
         if (cops && cops->close_fn)
@@ -240,8 +240,8 @@ int unisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
 
     errno = 0;
     mrc = (cops && cops->ioctl_fn)
-              ? cops->ioctl_fn(fd, (unsigned long)UNISU_IOC_GET_MOUNT_AT, &mreq, cops->udata)
-              : ioctl(fd, UNISU_IOC_GET_MOUNT_AT, &mreq);
+              ? cops->ioctl_fn(fd, (unsigned long)OMNISU_IOC_GET_MOUNT_AT, &mreq, cops->udata)
+              : ioctl(fd, OMNISU_IOC_GET_MOUNT_AT, &mreq);
     {
         int mount_err = (mrc != 0) ? ((errno != 0) ? -errno : ((mrc < 0) ? mrc : -EIO)) : 0;
         if (cops && cops->close_fn)
@@ -278,38 +278,38 @@ int unisu_mgr_get_status_json(const char *ctl_path, char *out_json, size_t cap)
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_set_hdc_mode(const char *ctl_path, const char *conf_path,
+int omnisu_mgr_set_hdc_mode(const char *ctl_path, const char *conf_path,
                            uint32_t mode, uint32_t ttl_sec, uint32_t max_sessions)
 {
-    const char *cfg_p = (conf_path && conf_path[0]) ? conf_path : UNISU_DEFAULT_HDC_CONF;
-    struct unisu_hdc_mode_req req;
+    const char *cfg_p = (conf_path && conf_path[0]) ? conf_path : OMNISU_DEFAULT_HDC_CONF;
+    struct omnisu_hdc_mode_req req;
     int fd;
 
     memset(&req, 0, sizeof(req));
     req.mode = mode;
     req.ttl_seconds = ttl_sec;
     req.max_sessions = max_sessions;
-    req.persist_flag = (mode == UNISU_HDC_MODE_PERMANENT) ? 1U : 0U;
+    req.persist_flag = (mode == OMNISU_HDC_MODE_PERMANENT) ? 1U : 0U;
 
-    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_MANAGER_APP);
+    fd = omnisu_open_ctl_fd(ctl_path, OMNISU_ROLE_MANAGER_APP);
     if (fd < 0)
         return -errno;
-    if (ioctl(fd, UNISU_IOC_SET_HDC_MODE, &req) != 0) {
+    if (ioctl(fd, OMNISU_IOC_SET_HDC_MODE, &req) != 0) {
         int err = -errno;
         close(fd);
         return err;
     }
     close(fd);
 
-    return unisu_hdc_conf_save(cfg_p, NULL, mode == UNISU_HDC_MODE_PERMANENT);
+    return omnisu_hdc_conf_save(cfg_p, NULL, mode == OMNISU_HDC_MODE_PERMANENT);
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_upsert_profile_cert(const char *ctl_path, uint32_t app_uid, const char *bundle_name,
+int omnisu_mgr_upsert_profile_cert(const char *ctl_path, uint32_t app_uid, const char *bundle_name,
                                   bool allow_su, bool unmount_modules, uint64_t caps,
                                   const char *cert_sha256_hex)
 {
-    struct unisu_app_profile prof;
+    struct omnisu_app_profile prof;
     int fd;
     int rc = 0;
 
@@ -317,40 +317,40 @@ int unisu_mgr_upsert_profile_cert(const char *ctl_path, uint32_t app_uid, const 
         return -EINVAL;
 
     memset(&prof, 0, sizeof(prof));
-    prof.version = UNISU_ABI_VERSION;
+    prof.version = OMNISU_ABI_VERSION;
     prof.app_uid = app_uid;
     if (allow_su)
-        prof.flags |= UNISU_PROF_FLAG_ALLOW_SU;
+        prof.flags |= OMNISU_PROF_FLAG_ALLOW_SU;
     if (unmount_modules)
-        prof.flags |= UNISU_PROF_FLAG_UNMOUNT_MODULES;
+        prof.flags |= OMNISU_PROF_FLAG_UNMOUNT_MODULES;
     else
-        prof.flags |= UNISU_PROF_FLAG_GLOBAL_MNT_NS;
+        prof.flags |= OMNISU_PROF_FLAG_GLOBAL_MNT_NS;
     if (cert_sha256_hex && cert_sha256_hex[0] != '\0') {
-        if (unisu_hap_parse_hex_sha256(cert_sha256_hex, prof.cert_sha256) != 0)
+        if (omnisu_hap_parse_hex_sha256(cert_sha256_hex, prof.cert_sha256) != 0)
             return -EINVAL;
-        prof.flags |= UNISU_PROF_FLAG_VERIFY_CERT_SHA256;
+        prof.flags |= OMNISU_PROF_FLAG_VERIFY_CERT_SHA256;
     }
     prof.target_uid = 0U;
     prof.target_gid = 0U;
-    prof.capabilities = caps ? caps : UNISU_CAP_FULL_SET;
-    prof.token_mode = UNISU_TOKEN_BIND_SYSTEM_CORE;
+    prof.capabilities = caps ? caps : OMNISU_CAP_FULL_SET;
+    prof.token_mode = OMNISU_TOKEN_BIND_SYSTEM_CORE;
     snprintf(prof.bundle_name, sizeof(prof.bundle_name), "%s", bundle_name);
-    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", UNISU_DEFAULT_ROOT_DOMAIN);
+    snprintf(prof.selinux_domain, sizeof(prof.selinux_domain), "%s", OMNISU_DEFAULT_ROOT_DOMAIN);
 
-    fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_MANAGER_APP);
+    fd = omnisu_open_ctl_fd(ctl_path, OMNISU_ROLE_MANAGER_APP);
     if (fd < 0)
         return -errno;
-    if (ioctl(fd, UNISU_IOC_UPSERT_PROFILE, &prof) != 0)
+    if (ioctl(fd, OMNISU_IOC_UPSERT_PROFILE, &prof) != 0)
         rc = -errno;
     close(fd);
     return rc;
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_upsert_profile(const char *ctl_path, uint32_t app_uid, const char *bundle_name,
+int omnisu_mgr_upsert_profile(const char *ctl_path, uint32_t app_uid, const char *bundle_name,
                              bool allow_su, bool unmount_modules, uint64_t caps)
 {
-    return unisu_mgr_upsert_profile_cert(ctl_path, app_uid, bundle_name,
+    return omnisu_mgr_upsert_profile_cert(ctl_path, app_uid, bundle_name,
                                          allow_su, unmount_modules, caps, NULL);
 }
 
@@ -376,7 +376,7 @@ static bool mgr_module_id_valid(const char *module_id)
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_set_module_enabled(const char *modules_dir, const char *module_id, bool enabled)
+int omnisu_mgr_set_module_enabled(const char *modules_dir, const char *module_id, bool enabled)
 {
     const char *mroot = mgr_resolve_modules_dir(modules_dir);
     char dis_path[320];
@@ -491,7 +491,7 @@ static int mgr_read_scope_file_locked(const char *scope_path, char *out_text, si
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_get_module_scope(const char *modules_dir, const char *module_id,
+int omnisu_mgr_get_module_scope(const char *modules_dir, const char *module_id,
                                char *out_text, size_t cap)
 {
     const char *mroot = mgr_resolve_modules_dir(modules_dir);
@@ -510,7 +510,7 @@ int unisu_mgr_get_module_scope(const char *modules_dir, const char *module_id,
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_set_module_scope(const char *modules_dir, const char *module_id, const char *scope_text)
+int omnisu_mgr_set_module_scope(const char *modules_dir, const char *module_id, const char *scope_text)
 {
     const char *mroot = mgr_resolve_modules_dir(modules_dir);
     char scope_path[320];
@@ -590,7 +590,7 @@ static bool mgr_append_scope_line(char *dst, size_t cap, size_t *pos, const char
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
+int omnisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
                                  const char *enable_bundles, const char *disable_bundles)
 {
     const char *mroot = mgr_resolve_modules_dir(modules_dir);
@@ -620,14 +620,14 @@ int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
     if (rc != 0)
         return rc;
 
-    rc = unisu_cfg_lock_acquire(scope_path, &lock_fd);
+    rc = omnisu_cfg_lock_acquire(scope_path, &lock_fd);
     if (rc != 0)
         return rc;
 
     existing[0] = '\0';
     rc = mgr_read_scope_file_locked(scope_path, existing, sizeof(existing));
     if (rc != 0 && rc != -ENOENT) {
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         return rc;
     }
 
@@ -669,7 +669,7 @@ int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
                         /* Drop hard-excluded or explicitly disabled bundle only */
                     } else {
                         if (!mgr_append_scope_line(merged, sizeof(merged), &out_pos, ts, tlen)) {
-                            unisu_cfg_lock_release(lock_fd);
+                            omnisu_cfg_lock_release(lock_fd);
                             return -ENOSPC;
                         }
                         for (size_t k = 0U; k < en_cnt; k++) {
@@ -680,7 +680,7 @@ int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
                 } else {
                     /* Preserve all comments, uid:, cert_sha256:, deny_bundle:, deny_uid:, and * verbatim */
                     if (!mgr_append_scope_line(merged, sizeof(merged), &out_pos, ts, tlen)) {
-                        unisu_cfg_lock_release(lock_fd);
+                        omnisu_cfg_lock_release(lock_fd);
                         return -ENOSPC;
                     }
                 }
@@ -694,7 +694,7 @@ int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
         if (en_seen[i] || mgr_bundle_list_contains(dis_list, dis_cnt, en_list[i], elen))
             continue;
         if (!mgr_append_scope_line(merged, sizeof(merged), &out_pos, en_list[i], elen)) {
-            unisu_cfg_lock_release(lock_fd);
+            omnisu_cfg_lock_release(lock_fd);
             return -ENOSPC;
         }
         en_seen[i] = true;
@@ -705,23 +705,23 @@ int unisu_mgr_merge_module_scope(const char *modules_dir, const char *module_id,
     }
 
     if (out_pos == 0U || out_pos > 2048U || !spawnisk_scope_text_valid(merged)) {
-        unisu_cfg_lock_release(lock_fd);
+        omnisu_cfg_lock_release(lock_fd);
         return -EINVAL;
     }
 
     rc = mgr_atomic_write(scope_path, merged, out_pos, 0644);
-    unisu_cfg_lock_release(lock_fd);
+    omnisu_cfg_lock_release(lock_fd);
     return rc;
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_verify_hap_opts_json(const char *hap_path, const char *root_ca_path,
+int omnisu_mgr_verify_hap_opts_json(const char *hap_path, const char *root_ca_path,
                                    bool require_root_ca, int64_t now_epoch,
                                    char *out_json, size_t cap)
 {
     struct stat st;
-    struct unisu_cms_verify_result res;
-    struct unisu_cms_verify_opts vopts;
+    struct omnisu_cms_verify_result res;
+    struct omnisu_cms_verify_opts vopts;
     uint8_t *anchor = NULL;
     size_t anchor_len = 0U;
     const char *effective_ca = (root_ca_path && root_ca_path[0] != '\0') ? root_ca_path : NULL;
@@ -737,8 +737,8 @@ int unisu_mgr_verify_hap_opts_json(const char *hap_path, const char *root_ca_pat
     out_json[0] = '\0';
 
     if (!effective_ca && require_root_ca) {
-        const char *def_ca = getenv("UNISU_DEFAULT_ROOT_CA_DER");
-        effective_ca = (def_ca && def_ca[0] != '\0') ? def_ca : UNISU_DEFAULT_ROOT_CA_DER;
+        const char *def_ca = getenv("OMNISU_DEFAULT_ROOT_CA_DER");
+        effective_ca = (def_ca && def_ca[0] != '\0') ? def_ca : OMNISU_DEFAULT_ROOT_CA_DER;
     }
 
     if (effective_ca) {
@@ -752,7 +752,7 @@ int unisu_mgr_verify_hap_opts_json(const char *hap_path, const char *root_ca_pat
         if (afd < 0)
             return require_root_ca ? -EACCES : -errno;
         if (fstat(afd, &ast) != 0 || !S_ISREG(ast.st_mode) || ast.st_size <= 0 ||
-            (size_t)ast.st_size > UNISU_CMS_MAX_DER_LEN) {
+            (size_t)ast.st_size > OMNISU_CMS_MAX_DER_LEN) {
             close(afd);
             return -EINVAL;
         }
@@ -811,16 +811,16 @@ int unisu_mgr_verify_hap_opts_json(const char *hap_path, const char *root_ca_pat
     vopts.trust_anchor_len = anchor_len;
     vopts.now_epoch = (__s64)now_epoch;
     if (require_root_ca)
-        vopts.flags |= UNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
+        vopts.flags |= OMNISU_CMS_VERIFY_OPT_REQUIRE_ANCHOR;
 
-    rc = unisu_hap_parse_and_verify_opts((const uint8_t *)mapped, (size_t)st.st_size,
+    rc = omnisu_hap_parse_and_verify_opts((const uint8_t *)mapped, (size_t)st.st_size,
                                          &vopts, &res);
     (void)munmap(mapped, (size_t)st.st_size);
     free(anchor);
     if (rc != 0)
         return rc;
 
-    unisu_hap_format_hex_sha256(res.leaf_cert_sha256, hex_leaf);
+    omnisu_hap_format_hex_sha256(res.leaf_cert_sha256, hex_leaf);
     n = snprintf(out_json, cap,
                  "{\"ok\":true,\"hap_version\":%u,\"certs\":%u,\"chain_depth\":%u,"
                  "\"sig_verified\":%s,\"chain_verified\":%s,\"merkle_verified\":%s,"
@@ -846,12 +846,12 @@ static bool mgr_env_flag_fail_closed(const char *s)
 }
 
 __attribute__((visibility("default")))
-int unisu_mgr_verify_hap_json(const char *hap_path, const char *root_ca_path,
+int omnisu_mgr_verify_hap_json(const char *hap_path, const char *root_ca_path,
                               char *out_json, size_t cap)
 {
-    bool req_ca = mgr_env_flag_fail_closed(getenv("UNISU_REQUIRE_ROOT_CA"));
+    bool req_ca = mgr_env_flag_fail_closed(getenv("OMNISU_REQUIRE_ROOT_CA"));
 
-    return unisu_mgr_verify_hap_opts_json(hap_path, root_ca_path, req_ca, 0, out_json, cap);
+    return omnisu_mgr_verify_hap_opts_json(hap_path, root_ca_path, req_ca, 0, out_json, cap);
 }
 
 static napi_value js_get_status_json(napi_env env, napi_callback_info info)
@@ -864,7 +864,7 @@ static napi_value js_get_status_json(napi_env env, napi_callback_info info)
 
     (void)info;
     buf[0] = '\0';
-    rc = unisu_mgr_get_status_json(NULL, buf, sizeof(buf));
+    rc = omnisu_mgr_get_status_json(NULL, buf, sizeof(buf));
     if (rc != 0 && buf[0] == '\0') {
         snprintf(buf, sizeof(buf),
                  "{\"ok\":false,\"status\":\"error\",\"error_code\":%d,\"error_stage\":\"status_query\"}",
@@ -895,7 +895,7 @@ static napi_value js_set_hdc_mode(napi_env env, napi_callback_info info)
             get_u32(env, argv[2], &max_s) != 0)
             rc = -EINVAL;
         else
-            rc = unisu_mgr_set_hdc_mode(NULL, NULL, mode, ttl, max_s);
+            rc = omnisu_mgr_set_hdc_mode(NULL, NULL, mode, ttl, max_s);
     } else if (get_cb) {
         rc = -EINVAL;
     }
@@ -936,7 +936,7 @@ static napi_value js_upsert_profile(napi_env env, napi_callback_info info)
             !mgr_parse_u64_strict(caps_hex, &caps_val)) {
             rc = -EINVAL;
         } else {
-            rc = unisu_mgr_upsert_profile(NULL, uid, bundle, allow_su, umount_mod, caps_val);
+            rc = omnisu_mgr_upsert_profile(NULL, uid, bundle, allow_su, umount_mod, caps_val);
         }
     } else if (get_cb) {
         rc = -EINVAL;
@@ -969,7 +969,7 @@ static napi_value js_set_module_enabled(napi_env env, napi_callback_info info)
             get_bool(env, argv[1], &enabled) != 0)
             rc = -EINVAL;
         else
-            rc = unisu_mgr_set_module_enabled(NULL, mod_id, enabled);
+            rc = omnisu_mgr_set_module_enabled(NULL, mod_id, enabled);
     } else if (get_cb) {
         rc = -EINVAL;
     }
@@ -1012,7 +1012,7 @@ static napi_value js_upsert_profile_cert(napi_env env, napi_callback_info info)
             !napi_read_utf8_exact(get_str, env, argv[5], cert_hex, sizeof(cert_hex))) {
             rc = -EINVAL;
         } else {
-            rc = unisu_mgr_upsert_profile_cert(NULL, uid, bundle, allow_su, umount_mod,
+            rc = omnisu_mgr_upsert_profile_cert(NULL, uid, bundle, allow_su, umount_mod,
                                                caps_val, cert_hex[0] ? cert_hex : NULL);
         }
     } else if (get_cb) {
@@ -1088,7 +1088,7 @@ static napi_value js_get_module_scope(napi_env env, napi_callback_info info)
         if (!napi_read_utf8_exact(get_str, env, argv[0], mod_id, sizeof(mod_id)))
             rc = -EINVAL;
         else
-            rc = unisu_mgr_get_module_scope(NULL, mod_id, raw_scope, sizeof(raw_scope));
+            rc = omnisu_mgr_get_module_scope(NULL, mod_id, raw_scope, sizeof(raw_scope));
     } else if (get_cb) {
         rc = -EINVAL;
     }
@@ -1144,7 +1144,7 @@ static napi_value js_merge_module_scope(napi_env env, napi_callback_info info)
             !napi_read_utf8_exact(get_str, env, argv[2], disable_txt, sizeof(disable_txt)))
             rc = -EINVAL;
         else
-            rc = unisu_mgr_merge_module_scope(NULL, mod_id, enable_txt, disable_txt);
+            rc = omnisu_mgr_merge_module_scope(NULL, mod_id, enable_txt, disable_txt);
     } else if (get_cb) {
         rc = -EINVAL;
     }
@@ -1173,7 +1173,7 @@ static napi_value js_set_module_scope(napi_env env, napi_callback_info info)
             !napi_read_utf8_exact(get_str, env, argv[1], scope_txt, sizeof(scope_txt)))
             rc = -EINVAL;
         else
-            rc = unisu_mgr_set_module_scope(NULL, mod_id, scope_txt);
+            rc = omnisu_mgr_set_module_scope(NULL, mod_id, scope_txt);
     } else if (get_cb) {
         rc = -EINVAL;
     }
@@ -1189,7 +1189,7 @@ static napi_value js_verify_hap(napi_env env, napi_callback_info info)
     char hap_path[256] = { 0 };
     char ca_path[256] = { 0 };
     char buf[512];
-    bool req_ca = mgr_env_flag_fail_closed(getenv("UNISU_REQUIRE_ROOT_CA"));
+    bool req_ca = mgr_env_flag_fail_closed(getenv("OMNISU_REQUIRE_ROOT_CA"));
     int64_t now_epoch = 0;
     napi_value out = NULL;
     ohos_napi_get_cb_info_fn get_cb =
@@ -1215,7 +1215,7 @@ static napi_value js_verify_hap(napi_env env, napi_callback_info info)
             if (!get_bool || get_bool(env, argv[2], &arg_req) != 0)
                 ok = false;
             else
-                req_ca = req_ca || arg_req; /* Never weaken env-enforced UNISU_REQUIRE_ROOT_CA */
+                req_ca = req_ca || arg_req; /* Never weaken env-enforced OMNISU_REQUIRE_ROOT_CA */
         }
         if (ok && argc >= 4U && argv[3]) {
             if (get_i64 && get_i64(env, argv[3], &now_epoch) == 0) {
@@ -1232,7 +1232,7 @@ static napi_value js_verify_hap(napi_env env, napi_callback_info info)
             }
         }
         if (!ok ||
-            unisu_mgr_verify_hap_opts_json(hap_path, ca_path[0] ? ca_path : NULL,
+            omnisu_mgr_verify_hap_opts_json(hap_path, ca_path[0] ? ca_path : NULL,
                                            req_ca, now_epoch, buf, sizeof(buf)) != 0)
             snprintf(buf, sizeof(buf), "{\"ok\":false}");
     }
@@ -1279,25 +1279,25 @@ static napi_value mgr_napi_init(napi_env env, napi_value exports)
     return exports;
 }
 
-static napi_module g_unisu_mgr_module = {
+static napi_module g_omnisu_mgr_module = {
     .nm_version       = 1,
     .nm_flags         = 0U,
     .nm_filename      = NULL,
     .nm_register_func = mgr_napi_init,
-    .nm_modname       = "unisu_mgr_napi",
+    .nm_modname       = "omnisu_mgr_napi",
     .nm_priv          = NULL,
     .reserved         = { 0 },
 };
 
 __attribute__((constructor))
-static void register_unisu_mgr_napi_module(void)
+static void register_omnisu_mgr_napi_module(void)
 {
-#if UNISU_MGR_DIRECT_NAPI
-    napi_module_register(&g_unisu_mgr_module);
+#if OMNISU_MGR_DIRECT_NAPI
+    napi_module_register(&g_omnisu_mgr_module);
 #else
     ohos_napi_module_register_fn reg_fn =
         MGR_RESOLVE_NAPI(ohos_napi_module_register_fn, napi_module_register);
     if (reg_fn)
-        reg_fn(&g_unisu_mgr_module);
+        reg_fn(&g_omnisu_mgr_module);
 #endif
 }

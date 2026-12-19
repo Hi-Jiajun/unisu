@@ -1,4 +1,4 @@
-name: UniSU Hygiene & Host Test CI
+name: OmniSU Hygiene & Host Test CI
 
 on:
   push:
@@ -21,4 +21,4 @@ jobs:
       - name: Run Full Host Test Suite (FORTIFY_SOURCE=3) & SELinux CIL Gate
         run: |
           make hygiene host-test
-          python3 -B scripts/verify_selinux_cil.py --cil selinux/unisu_root.cil --standalone
+          python3 -B scripts/verify_selinux_cil.py --cil selinux/omnisu_root.cil --standalone

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * unisu_stage_erofs.c - Integrity-Verified, Zero-/tmp, Read-Only Loop-Mounted
+ * omnisu_stage_erofs.c - Integrity-Verified, Zero-/tmp, Read-Only Loop-Mounted
  * stage_libs.erofs Injection Base Implementation.
  *
  * Security invariants:
@@ -30,19 +30,19 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include "unisu_config_io.h"
-#include "unisu_core_logic.h"
-#include "unisu_crypto.h"
-#include "unisu_ctl_client.h"
-#include "unisu_stage_erofs.h"
+#include "omnisu_config_io.h"
+#include "omnisu_core_logic.h"
+#include "omnisu_crypto.h"
+#include "omnisu_ctl_client.h"
+#include "omnisu_stage_erofs.h"
 
 #ifndef LOOP_CONFIGURE
 #define LOOP_CONFIGURE 0x4C0A
 #endif
 
-static const struct unisu_stage_test_ops *g_stage_test_ops = NULL;
+static const struct omnisu_stage_test_ops *g_stage_test_ops = NULL;
 
-void unisu_stage_test_set_ops(const struct unisu_stage_test_ops *ops)
+void omnisu_stage_test_set_ops(const struct omnisu_stage_test_ops *ops)
 {
     g_stage_test_ops = ops;
 }
@@ -86,7 +86,7 @@ static bool path_has_prefix_boundary(const char *path, const char *prefix)
     return strncmp(path, prefix, plen) == 0 && (path[plen] == '\0' || path[plen] == '/');
 }
 
-bool unisu_stage_path_is_forbidden_tmp(const char *path)
+bool omnisu_stage_path_is_forbidden_tmp(const char *path)
 {
     if (!path || path[0] != '/' || path[1] == '\0')
         return true;
@@ -99,7 +99,7 @@ bool unisu_stage_path_is_forbidden_tmp(const char *path)
     return false;
 }
 
-int unisu_stage_validate_mountpoint(const char *mountpoint)
+int omnisu_stage_validate_mountpoint(const char *mountpoint)
 {
     static const char *const forbidden_exact[] = {
         "/",
@@ -123,14 +123,14 @@ int unisu_stage_validate_mountpoint(const char *mountpoint)
     };
     size_t len;
 
-    if (unisu_stage_path_is_forbidden_tmp(mountpoint))
+    if (omnisu_stage_path_is_forbidden_tmp(mountpoint))
         return -EPERM;
     if (path_has_prefix_boundary(mountpoint, "/dev") ||
         path_has_prefix_boundary(mountpoint, "/proc") ||
         path_has_prefix_boundary(mountpoint, "/sys"))
         return -EPERM;
     len = strlen(mountpoint);
-    if (len >= UNISU_MAX_MOUNT_TARGET || mountpoint[len - 1U] == '/')
+    if (len >= OMNISU_MAX_MOUNT_TARGET || mountpoint[len - 1U] == '/')
         return -EINVAL;
     for (size_t i = 0U; i < sizeof(forbidden_exact) / sizeof(forbidden_exact[0]); i++) {
         if (strcmp(mountpoint, forbidden_exact[i]) == 0)
@@ -139,15 +139,15 @@ int unisu_stage_validate_mountpoint(const char *mountpoint)
     return 0;
 }
 
-static int validate_manifest_fields(const struct unisu_stage_manifest_v1 *m)
+static int validate_manifest_fields(const struct omnisu_stage_manifest_v1 *m)
 {
     if (!m)
         return -EINVAL;
-    if (m->magic != UNISU_STAGE_MANIFEST_MAGIC || m->version != UNISU_STAGE_MANIFEST_VERSION)
+    if (m->magic != OMNISU_STAGE_MANIFEST_MAGIC || m->version != OMNISU_STAGE_MANIFEST_VERSION)
         return -EINVAL;
-    if ((m->flags & ~UNISU_STAGE_VALID_FLAGS_MASK) != 0U)
+    if ((m->flags & ~OMNISU_STAGE_VALID_FLAGS_MASK) != 0U)
         return -EINVAL;
-    if (m->image_size < UNISU_STAGE_MIN_IMAGE_BYTES || m->image_size > UNISU_STAGE_MAX_IMAGE_BYTES)
+    if (m->image_size < OMNISU_STAGE_MIN_IMAGE_BYTES || m->image_size > OMNISU_STAGE_MAX_IMAGE_BYTES)
         return -EINVAL;
     if (m->file_count == 0U || m->file_count > 1024U)
         return -EINVAL;
@@ -156,45 +156,45 @@ static int validate_manifest_fields(const struct unisu_stage_manifest_v1 *m)
     return 0;
 }
 
-int unisu_stage_manifest_save(const char *manifest_path,
+int omnisu_stage_manifest_save(const char *manifest_path,
                               const char *hmac_key_path,
-                              const struct unisu_stage_manifest_v1 *in_manifest)
+                              const struct omnisu_stage_manifest_v1 *in_manifest)
 {
-    struct unisu_stage_manifest_v1 m;
+    struct omnisu_stage_manifest_v1 m;
     int rc;
 
-    if (!manifest_path || unisu_stage_path_is_forbidden_tmp(manifest_path))
+    if (!manifest_path || omnisu_stage_path_is_forbidden_tmp(manifest_path))
         return -EPERM;
     rc = validate_manifest_fields(in_manifest);
     if (rc != 0)
         return rc;
 
     m = *in_manifest;
-    if ((m.flags & UNISU_STAGE_FLAG_HMAC_PRESENT) != 0U) {
+    if ((m.flags & OMNISU_STAGE_FLAG_HMAC_PRESENT) != 0U) {
         char key_path[320];
-        uint8_t key[UNISU_HMAC_KEY_BYTES];
-        unisu_cfg_derive_key_path(manifest_path, hmac_key_path, key_path, sizeof(key_path));
-        if (unisu_stage_path_is_forbidden_tmp(key_path))
+        uint8_t key[OMNISU_HMAC_KEY_BYTES];
+        omnisu_cfg_derive_key_path(manifest_path, hmac_key_path, key_path, sizeof(key_path));
+        if (omnisu_stage_path_is_forbidden_tmp(key_path))
             return -EPERM;
-        rc = unisu_cfg_load_or_create_key(key_path, true, key);
+        rc = omnisu_cfg_load_or_create_key(key_path, true, key);
         if (rc != 0)
             return rc;
-        unisu_hmac_sha256(key, sizeof(key), &m,
-                          offsetof(struct unisu_stage_manifest_v1, manifest_hmac),
+        omnisu_hmac_sha256(key, sizeof(key), &m,
+                          offsetof(struct omnisu_stage_manifest_v1, manifest_hmac),
                           m.manifest_hmac);
-        unisu_memzero_explicit(key, sizeof(key));
+        omnisu_memzero_explicit(key, sizeof(key));
     } else {
         memset(m.manifest_hmac, 0, sizeof(m.manifest_hmac));
     }
 
-    return unisu_cfg_write_atomic(manifest_path, &m, sizeof(m), 0444);
+    return omnisu_cfg_write_atomic(manifest_path, &m, sizeof(m), 0444);
 }
 
-int unisu_stage_manifest_load(const char *manifest_path,
+int omnisu_stage_manifest_load(const char *manifest_path,
                               const char *hmac_key_path,
-                              struct unisu_stage_manifest_v1 *out_manifest)
+                              struct omnisu_stage_manifest_v1 *out_manifest)
 {
-    struct unisu_stage_manifest_v1 m;
+    struct omnisu_stage_manifest_v1 m;
     struct stat st;
     int fd;
     size_t got = 0U;
@@ -202,7 +202,7 @@ int unisu_stage_manifest_load(const char *manifest_path,
 
     if (!manifest_path || !out_manifest)
         return -EINVAL;
-    if (unisu_stage_path_is_forbidden_tmp(manifest_path))
+    if (omnisu_stage_path_is_forbidden_tmp(manifest_path))
         return -EPERM;
 
     fd = open(manifest_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -239,26 +239,26 @@ int unisu_stage_manifest_load(const char *manifest_path,
 
     /* Fail-closed anti-downgrade: if caller requires HMAC via hmac_key_path, manifest MUST carry HMAC */
     if (hmac_key_path && hmac_key_path[0] != '\0' &&
-        (m.flags & UNISU_STAGE_FLAG_HMAC_PRESENT) == 0U)
+        (m.flags & OMNISU_STAGE_FLAG_HMAC_PRESENT) == 0U)
         return -EBADMSG;
 
-    if ((m.flags & UNISU_STAGE_FLAG_HMAC_PRESENT) != 0U) {
+    if ((m.flags & OMNISU_STAGE_FLAG_HMAC_PRESENT) != 0U) {
         char key_path[320];
-        uint8_t key[UNISU_HMAC_KEY_BYTES];
-        uint8_t expected[UNISU_HMAC_TAG_BYTES];
-        unisu_cfg_derive_key_path(manifest_path, hmac_key_path, key_path, sizeof(key_path));
-        if (unisu_stage_path_is_forbidden_tmp(key_path))
+        uint8_t key[OMNISU_HMAC_KEY_BYTES];
+        uint8_t expected[OMNISU_HMAC_TAG_BYTES];
+        omnisu_cfg_derive_key_path(manifest_path, hmac_key_path, key_path, sizeof(key_path));
+        if (omnisu_stage_path_is_forbidden_tmp(key_path))
             return -EPERM;
-        rc = unisu_cfg_load_or_create_key(key_path, false, key);
+        rc = omnisu_cfg_load_or_create_key(key_path, false, key);
         if (rc != 0)
             return -EBADMSG;
-        unisu_hmac_sha256(key, sizeof(key), &m,
-                          offsetof(struct unisu_stage_manifest_v1, manifest_hmac),
+        omnisu_hmac_sha256(key, sizeof(key), &m,
+                          offsetof(struct omnisu_stage_manifest_v1, manifest_hmac),
                           expected);
-        unisu_memzero_explicit(key, sizeof(key));
-        if (!unisu_ct_memeq(m.manifest_hmac, expected, sizeof(expected)))
+        omnisu_memzero_explicit(key, sizeof(key));
+        if (!omnisu_ct_memeq(m.manifest_hmac, expected, sizeof(expected)))
             return -EBADMSG;
-    } else if (!unisu_ct_is_all_zero(m.manifest_hmac, sizeof(m.manifest_hmac))) {
+    } else if (!omnisu_ct_is_all_zero(m.manifest_hmac, sizeof(m.manifest_hmac))) {
         return -EBADMSG;
     }
 
@@ -292,8 +292,8 @@ static ssize_t pread_full(int fd, void *buf, size_t len, off_t off)
     return (ssize_t)got;
 }
 
-int unisu_stage_verify_image_fd(int img_fd,
-                                const struct unisu_stage_manifest_v1 *manifest,
+int omnisu_stage_verify_image_fd(int img_fd,
+                                const struct omnisu_stage_manifest_v1 *manifest,
                                 bool require_strict_ro_mode,
                                 uint8_t out_sha256[32])
 {
@@ -301,7 +301,7 @@ int unisu_stage_verify_image_fd(int img_fd,
     uint8_t sb_hdr[64];
     uint8_t io_buf[16384];
     uint8_t digest[32];
-    struct unisu_sha256_ctx sha;
+    struct omnisu_sha256_ctx sha;
     uint64_t off = 0ULL;
     uint32_t magic;
     uint8_t blkszbits;
@@ -318,31 +318,31 @@ int unisu_stage_verify_image_fd(int img_fd,
         return -errno;
     if (!S_ISREG(st.st_mode))
         return -EINVAL;
-    if (require_strict_ro_mode || (manifest->flags & UNISU_STAGE_FLAG_STRICT_RO) != 0U) {
+    if (require_strict_ro_mode || (manifest->flags & OMNISU_STAGE_FLAG_STRICT_RO) != 0U) {
         if ((st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) != 0)
             return -EPERM;
     } else {
         if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
             return -EPERM;
     }
-    if (st.st_size < (off_t)UNISU_STAGE_MIN_IMAGE_BYTES ||
-        st.st_size > (off_t)UNISU_STAGE_MAX_IMAGE_BYTES ||
+    if (st.st_size < (off_t)OMNISU_STAGE_MIN_IMAGE_BYTES ||
+        st.st_size > (off_t)OMNISU_STAGE_MAX_IMAGE_BYTES ||
         (uint64_t)st.st_size != manifest->image_size)
         return -EBADMSG;
 
     /* Verify EROFS superblock magic and block size bits at offset 1024 */
-    r = pread_full(img_fd, sb_hdr, sizeof(sb_hdr), (off_t)UNISU_EROFS_SUPER_OFFSET);
+    r = pread_full(img_fd, sb_hdr, sizeof(sb_hdr), (off_t)OMNISU_EROFS_SUPER_OFFSET);
     if (r != (ssize_t)sizeof(sb_hdr))
         return -EBADMSG;
     magic = load_le32(sb_hdr);
     blkszbits = sb_hdr[12];
-    if (magic != UNISU_EROFS_SUPER_MAGIC_LE)
+    if (magic != OMNISU_EROFS_SUPER_MAGIC_LE)
         return -EBADMSG;
     if (blkszbits < 9U || blkszbits > 12U)
         return -EBADMSG;
 
     /* Stream full image via pread (zero heap alloc, zero /tmp spill, preserves FD offset) */
-    unisu_sha256_init(&sha);
+    omnisu_sha256_init(&sha);
     while (off < manifest->image_size) {
         uint64_t rem = manifest->image_size - off;
         size_t want = (rem < sizeof(io_buf)) ? (size_t)rem : sizeof(io_buf);
@@ -354,7 +354,7 @@ int unisu_stage_verify_image_fd(int img_fd,
         }
         if (r == 0)
             return -EBADMSG;
-        unisu_sha256_update(&sha, io_buf, (size_t)r);
+        omnisu_sha256_update(&sha, io_buf, (size_t)r);
         off += (uint64_t)r;
     }
 
@@ -366,39 +366,39 @@ int unisu_stage_verify_image_fd(int img_fd,
             return -EBADMSG;
     }
 
-    unisu_sha256_final(&sha, digest);
+    omnisu_sha256_final(&sha, digest);
     if (out_sha256)
         memcpy(out_sha256, digest, sizeof(digest));
-    if (!unisu_ct_memeq(digest, manifest->image_sha256, sizeof(digest)))
+    if (!omnisu_ct_memeq(digest, manifest->image_sha256, sizeof(digest)))
         return -EBADMSG;
 
     return 0;
 }
 
-int unisu_stage_verify_image_file(const char *img_path,
+int omnisu_stage_verify_image_file(const char *img_path,
                                   const char *manifest_path,
                                   const char *hmac_key_path,
                                   bool require_strict_ro_mode,
                                   uint8_t out_sha256[32])
 {
-    struct unisu_stage_manifest_v1 manifest;
+    struct omnisu_stage_manifest_v1 manifest;
     int fd;
     int rc;
 
     if (!img_path || !manifest_path)
         return -EINVAL;
-    if (unisu_stage_path_is_forbidden_tmp(img_path) ||
-        unisu_stage_path_is_forbidden_tmp(manifest_path))
+    if (omnisu_stage_path_is_forbidden_tmp(img_path) ||
+        omnisu_stage_path_is_forbidden_tmp(manifest_path))
         return -EPERM;
 
-    rc = unisu_stage_manifest_load(manifest_path, hmac_key_path, &manifest);
+    rc = omnisu_stage_manifest_load(manifest_path, hmac_key_path, &manifest);
     if (rc != 0)
         return rc;
 
     fd = open(img_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return -errno;
-    rc = unisu_stage_verify_image_fd(fd, &manifest, require_strict_ro_mode, out_sha256);
+    rc = omnisu_stage_verify_image_fd(fd, &manifest, require_strict_ro_mode, out_sha256);
     close(fd);
     return rc;
 }
@@ -498,7 +498,7 @@ static int stage_call_count_mounts(const char *mountpoint,
     return stage_count_mounts(mountpoint, out_dev, dev_cap, out_is_ro_erofs);
 }
 
-int unisu_stage_is_mounted(const char *mountpoint,
+int omnisu_stage_is_mounted(const char *mountpoint,
                            char *out_dev,
                            size_t dev_cap,
                            bool *out_is_ro_erofs)
@@ -562,7 +562,7 @@ static int setup_ro_autoclear_loop(int img_fd, uint64_t image_size,
             cfg.block_size = 4096U;
             cfg.info.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
             cfg.info.lo_sizelimit = image_size;
-            snprintf((char *)cfg.info.lo_file_name, sizeof(cfg.info.lo_file_name), "unisu_stage_libs.erofs");
+            snprintf((char *)cfg.info.lo_file_name, sizeof(cfg.info.lo_file_name), "omnisu_stage_libs.erofs");
             if (ioctl(loop_fd, LOOP_CONFIGURE, &cfg) == 0) {
                 *out_loop_fd = loop_fd;
                 return 0;
@@ -588,7 +588,7 @@ static int setup_ro_autoclear_loop(int img_fd, uint64_t image_size,
         memset(&li, 0, sizeof(li));
         li.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
         li.lo_sizelimit = image_size;
-        snprintf((char *)li.lo_file_name, sizeof(li.lo_file_name), "unisu_stage_libs.erofs");
+        snprintf((char *)li.lo_file_name, sizeof(li.lo_file_name), "omnisu_stage_libs.erofs");
         if (ioctl(loop_fd, LOOP_SET_STATUS64, &li) != 0) {
             int err = -errno;
             (void)ioctl(loop_fd, LOOP_CLR_FD, 0);
@@ -652,7 +652,7 @@ static void stage_clear_loop_if_stage(const char *dev_path)
             memset(&li, 0, sizeof(li));
             if (ioctl(lfd, LOOP_GET_STATUS64, &li) == 0) {
                 li.lo_file_name[LO_NAME_SIZE - 1] = '\0';
-                if (strcmp((const char *)li.lo_file_name, "unisu_stage_libs.erofs") == 0)
+                if (strcmp((const char *)li.lo_file_name, "omnisu_stage_libs.erofs") == 0)
                     (void)ioctl(lfd, LOOP_CLR_FD, 0);
             }
             close(lfd);
@@ -660,13 +660,13 @@ static void stage_clear_loop_if_stage(const char *dev_path)
     }
 }
 
-const char *unisu_stage_rollback_state_name(enum unisu_stage_rollback_state state)
+const char *omnisu_stage_rollback_state_name(enum omnisu_stage_rollback_state state)
 {
     switch (state) {
-    case UNISU_STAGE_RB_NONE:          return "NONE";
-    case UNISU_STAGE_RB_CLEANED:       return "CLEANED";
-    case UNISU_STAGE_RB_INDETERMINATE: return "INDETERMINATE";
-    case UNISU_STAGE_RB_RESIDUAL:      return "RESIDUAL";
+    case OMNISU_STAGE_RB_NONE:          return "NONE";
+    case OMNISU_STAGE_RB_CLEANED:       return "CLEANED";
+    case OMNISU_STAGE_RB_INDETERMINATE: return "INDETERMINATE";
+    case OMNISU_STAGE_RB_RESIDUAL:      return "RESIDUAL";
     default:                           return "UNKNOWN";
     }
 }
@@ -695,7 +695,7 @@ static void stage_verify_rollback_outcome(const char *mountpoint,
                                           const char *loop_dev,
                                           int prev_mcnt,
                                           int umount_rc,
-                                          struct unisu_stage_mount_status *st)
+                                          struct omnisu_stage_mount_status *st)
 {
     char after_dev[128] = { 0 };
     int after_cnt;
@@ -715,11 +715,11 @@ static void stage_verify_rollback_outcome(const char *mountpoint,
         if (umount_rc == -EINVAL) {
             after_cnt = stage_call_count_mounts(mountpoint, after_dev, sizeof(after_dev), NULL);
             if (after_cnt > 0)
-                st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+                st->rollback_state = OMNISU_STAGE_RB_RESIDUAL;
             else
-                st->rollback_state = UNISU_STAGE_RB_INDETERMINATE;
+                st->rollback_state = OMNISU_STAGE_RB_INDETERMINATE;
         } else {
-            st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+            st->rollback_state = OMNISU_STAGE_RB_RESIDUAL;
         }
         return;
     }
@@ -727,24 +727,24 @@ static void stage_verify_rollback_outcome(const char *mountpoint,
     after_cnt = stage_call_count_mounts(mountpoint, after_dev, sizeof(after_dev), NULL);
     if (after_cnt < 0) {
         st->rollback_rc = after_cnt;
-        st->rollback_state = UNISU_STAGE_RB_INDETERMINATE;
+        st->rollback_state = OMNISU_STAGE_RB_INDETERMINATE;
         return;
     }
     if (prev_mcnt > 1) {
         /* Top mount was our loop_dev; expect stack depth to drop and top_dev != loop_dev */
         if (after_cnt < prev_mcnt && strcmp(after_dev, loop_dev) != 0) {
-            st->rollback_state = UNISU_STAGE_RB_CLEANED;
+            st->rollback_state = OMNISU_STAGE_RB_CLEANED;
         } else {
             st->rollback_rc = -EBUSY;
-            st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+            st->rollback_state = OMNISU_STAGE_RB_RESIDUAL;
         }
         return;
     }
     if (after_cnt == 0) {
-        st->rollback_state = UNISU_STAGE_RB_CLEANED;
+        st->rollback_state = OMNISU_STAGE_RB_CLEANED;
     } else {
         st->rollback_rc = -EBUSY;
-        st->rollback_state = UNISU_STAGE_RB_RESIDUAL;
+        st->rollback_state = OMNISU_STAGE_RB_RESIDUAL;
     }
 }
 
@@ -752,12 +752,12 @@ static int stage_ctl_register_mount(const char *ctl_path, const char *mountpoint
 {
     bool explicit_ctl = (ctl_path != NULL && ctl_path[0] != '\0');
     int ctl_fd;
-    struct unisu_mount_entry_req mreq;
+    struct omnisu_mount_entry_req mreq;
 
     if (g_stage_test_ops && g_stage_test_ops->ctl_reg_fn)
         return g_stage_test_ops->ctl_reg_fn(ctl_path, mountpoint, add);
 
-    ctl_fd = unisu_open_ctl_fd(ctl_path, UNISU_ROLE_ROOT_CLI);
+    ctl_fd = omnisu_open_ctl_fd(ctl_path, OMNISU_ROLE_ROOT_CLI);
     if (ctl_fd < 0) {
         int err = (errno != 0) ? -errno : -EACCES;
         if (!explicit_ctl && (err == -ENOSYS || err == -ENOENT || err == -EINVAL))
@@ -766,13 +766,13 @@ static int stage_ctl_register_mount(const char *ctl_path, const char *mountpoint
     }
 
     memset(&mreq, 0, sizeof(mreq));
-    mreq.mount_kind = UNISU_MNT_STAGE_EROFS;
+    mreq.mount_kind = OMNISU_MNT_STAGE_EROFS;
     if (snprintf(mreq.target_path, sizeof(mreq.target_path), "%s", mountpoint) >=
         (int)sizeof(mreq.target_path)) {
         close(ctl_fd);
         return -ENAMETOOLONG;
     }
-    if (ioctl(ctl_fd, add ? UNISU_IOC_ADD_MOUNT_PATH : UNISU_IOC_DEL_MOUNT_PATH, &mreq) != 0) {
+    if (ioctl(ctl_fd, add ? OMNISU_IOC_ADD_MOUNT_PATH : OMNISU_IOC_DEL_MOUNT_PATH, &mreq) != 0) {
         int err = -errno;
         close(ctl_fd);
         if (!add && err == -ENOENT)
@@ -783,16 +783,16 @@ static int stage_ctl_register_mount(const char *ctl_path, const char *mountpoint
     return 0;
 }
 
-int unisu_stage_erofs_mount_ex(const char *img_path,
+int omnisu_stage_erofs_mount_ex(const char *img_path,
                                const char *manifest_path,
                                const char *hmac_key_path,
                                const char *mountpoint,
                                const char *ctl_path,
                                bool require_strict_ro_mode,
-                               struct unisu_stage_mount_status *out_status)
+                               struct omnisu_stage_mount_status *out_status)
 {
-    struct unisu_stage_mount_status st;
-    struct unisu_stage_manifest_v1 manifest;
+    struct omnisu_stage_mount_status st;
+    struct omnisu_stage_manifest_v1 manifest;
     struct stat mp_st;
     struct stat lock_st;
     char loop_dev[64];
@@ -803,19 +803,19 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
     int rc;
 
     memset(&st, 0, sizeof(st));
-    st.rollback_state = UNISU_STAGE_RB_NONE;
-    st.fail_reason = UNISU_STAGE_FAIL_NONE;
+    st.rollback_state = OMNISU_STAGE_RB_NONE;
+    st.fail_reason = OMNISU_STAGE_FAIL_NONE;
 
     if (!img_path || !manifest_path || !mountpoint) {
         rc = -EINVAL;
         goto fail_precheck;
     }
-    if (unisu_stage_path_is_forbidden_tmp(img_path) ||
-        unisu_stage_path_is_forbidden_tmp(manifest_path)) {
+    if (omnisu_stage_path_is_forbidden_tmp(img_path) ||
+        omnisu_stage_path_is_forbidden_tmp(manifest_path)) {
         rc = -EPERM;
         goto fail_precheck;
     }
-    rc = unisu_stage_validate_mountpoint(mountpoint);
+    rc = omnisu_stage_validate_mountpoint(mountpoint);
     if (rc != 0)
         goto fail_precheck;
 
@@ -845,7 +845,7 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
         goto fail_precheck;
     }
 
-    mnt_check = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
+    mnt_check = omnisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
     if (mnt_check < 0) {
         (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
@@ -859,7 +859,7 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
         goto fail_precheck;
     }
 
-    rc = unisu_stage_manifest_load(manifest_path, hmac_key_path, &manifest);
+    rc = omnisu_stage_manifest_load(manifest_path, hmac_key_path, &manifest);
     if (rc != 0) {
         (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
@@ -875,7 +875,7 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
         goto fail_precheck;
     }
 
-    rc = unisu_stage_verify_image_fd(img_fd, &manifest, require_strict_ro_mode, NULL);
+    rc = omnisu_stage_verify_image_fd(img_fd, &manifest, require_strict_ro_mode, NULL);
     if (rc != 0) {
         close(img_fd);
         (void)stage_call_flock(lock_fd, LOCK_UN);
@@ -933,7 +933,7 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
         if (mcnt < 0) {
             int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
             st.primary_rc = mcnt;
-            st.fail_reason = UNISU_STAGE_FAIL_MOUNTINFO_READ;
+            st.fail_reason = OMNISU_STAGE_FAIL_MOUNTINFO_READ;
             stage_verify_rollback_outcome(mountpoint, loop_dev, mcnt, um_rc, &st);
             (void)stage_call_flock(lock_fd, LOCK_UN);
             close(lock_fd);
@@ -947,8 +947,8 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
             st.primary_rc = -EIO;
             st.rollback_rc = 0;
             st.rollback_umount_attempted = false;
-            st.fail_reason = UNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED;
-            st.rollback_state = UNISU_STAGE_RB_INDETERMINATE;
+            st.fail_reason = OMNISU_STAGE_FAIL_MOUNT_NOT_OBSERVED;
+            st.rollback_state = OMNISU_STAGE_RB_INDETERMINATE;
             (void)stage_call_flock(lock_fd, LOCK_UN);
             close(lock_fd);
             if (out_status)
@@ -959,15 +959,15 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
             st.primary_rc = -EBUSY;
             if (strcmp(top_dev, loop_dev) == 0) {
                 int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
-                st.fail_reason = UNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP;
+                st.fail_reason = OMNISU_STAGE_FAIL_OVERMOUNT_SELF_TOP;
                 stage_verify_rollback_outcome(mountpoint, loop_dev, mcnt, um_rc, &st);
             } else {
                 /* Refuse blind umount2() so we never detach an unrelated top-most mount */
                 st.foreign_top_mount = true;
                 st.rollback_umount_attempted = false;
                 st.rollback_rc = -EPERM;
-                st.fail_reason = UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT;
-                st.rollback_state = UNISU_STAGE_RB_RESIDUAL;
+                st.fail_reason = OMNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT;
+                st.rollback_state = OMNISU_STAGE_RB_RESIDUAL;
             }
             (void)stage_call_flock(lock_fd, LOCK_UN);
             close(lock_fd);
@@ -981,8 +981,8 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
             st.foreign_top_mount = true;
             st.rollback_umount_attempted = false;
             st.rollback_rc = -EPERM;
-            st.fail_reason = UNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT;
-            st.rollback_state = UNISU_STAGE_RB_RESIDUAL;
+            st.fail_reason = OMNISU_STAGE_FAIL_FOREIGN_TOP_MOUNT;
+            st.rollback_state = OMNISU_STAGE_RB_RESIDUAL;
             (void)stage_call_flock(lock_fd, LOCK_UN);
             close(lock_fd);
             if (out_status)
@@ -992,7 +992,7 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
         if (!top_ro_erofs) {
             int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
             st.primary_rc = -EPERM;
-            st.fail_reason = UNISU_STAGE_FAIL_NON_RO_EROFS;
+            st.fail_reason = OMNISU_STAGE_FAIL_NON_RO_EROFS;
             stage_verify_rollback_outcome(mountpoint, loop_dev, mcnt, um_rc, &st);
             (void)stage_call_flock(lock_fd, LOCK_UN);
             close(lock_fd);
@@ -1007,7 +1007,7 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
     if (rc != 0) {
         int um_rc = stage_rollback_unmount_checked(mountpoint, loop_dev);
         st.primary_rc = rc;
-        st.fail_reason = UNISU_STAGE_FAIL_CTL_REGISTER;
+        st.fail_reason = OMNISU_STAGE_FAIL_CTL_REGISTER;
         stage_verify_rollback_outcome(mountpoint, loop_dev, 1, um_rc, &st);
         (void)stage_call_flock(lock_fd, LOCK_UN);
         close(lock_fd);
@@ -1020,33 +1020,33 @@ int unisu_stage_erofs_mount_ex(const char *img_path,
     close(lock_fd);
     st.primary_rc = 0;
     st.rollback_rc = 0;
-    st.rollback_state = UNISU_STAGE_RB_NONE;
-    st.fail_reason = UNISU_STAGE_FAIL_NONE;
+    st.rollback_state = OMNISU_STAGE_RB_NONE;
+    st.fail_reason = OMNISU_STAGE_FAIL_NONE;
     if (out_status)
         *out_status = st;
     return 0;
 
 fail_precheck:
     st.primary_rc = rc;
-    st.rollback_state = UNISU_STAGE_RB_NONE;
-    st.fail_reason = UNISU_STAGE_FAIL_PRECHECK;
+    st.rollback_state = OMNISU_STAGE_RB_NONE;
+    st.fail_reason = OMNISU_STAGE_FAIL_PRECHECK;
     if (out_status)
         *out_status = st;
     return rc;
 }
 
-int unisu_stage_erofs_mount(const char *img_path,
+int omnisu_stage_erofs_mount(const char *img_path,
                             const char *manifest_path,
                             const char *hmac_key_path,
                             const char *mountpoint,
                             const char *ctl_path,
                             bool require_strict_ro_mode)
 {
-    return unisu_stage_erofs_mount_ex(img_path, manifest_path, hmac_key_path,
+    return omnisu_stage_erofs_mount_ex(img_path, manifest_path, hmac_key_path,
                                       mountpoint, ctl_path, require_strict_ro_mode, NULL);
 }
 
-int unisu_stage_erofs_umount_ctl(const char *mountpoint,
+int omnisu_stage_erofs_umount_ctl(const char *mountpoint,
                                  const char *ctl_path,
                                  bool allow_detach_fallback)
 {
@@ -1057,11 +1057,11 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
 
     if (!mountpoint)
         return -EINVAL;
-    rc = unisu_stage_validate_mountpoint(mountpoint);
+    rc = omnisu_stage_validate_mountpoint(mountpoint);
     if (rc != 0)
         return rc;
 
-    mounted = unisu_stage_is_mounted(mountpoint, dev_path, sizeof(dev_path), &is_ro_erofs);
+    mounted = omnisu_stage_is_mounted(mountpoint, dev_path, sizeof(dev_path), &is_ro_erofs);
     if (mounted < 0)
         return mounted;
     if (mounted == 0)
@@ -1073,7 +1073,7 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
     if (stage_call_umount2(mountpoint, 0) != 0) {
         int saved = errno;
         if (saved == EINVAL) {
-            int chk = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
+            int chk = omnisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
             if (chk < 0)
                 return chk;
             if (chk > 0)
@@ -1083,7 +1083,7 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
             if (stage_call_umount2(mountpoint, MNT_DETACH) != 0) {
                 int det_err = errno;
                 if (det_err == EINVAL) {
-                    int chk = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
+                    int chk = omnisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
                     if (chk < 0)
                         return chk;
                     if (chk > 0)
@@ -1098,7 +1098,7 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
     }
 
     /* Confirm zero residual mountpoint in /proc/self/mountinfo before deregistering */
-    mounted = unisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
+    mounted = omnisu_stage_is_mounted(mountpoint, NULL, 0U, NULL);
     if (mounted < 0)
         return mounted;
     if (mounted > 0)
@@ -1110,7 +1110,7 @@ int unisu_stage_erofs_umount_ctl(const char *mountpoint,
     return stage_ctl_register_mount(ctl_path, mountpoint, false);
 }
 
-int unisu_stage_erofs_umount(const char *mountpoint, bool allow_detach_fallback)
+int omnisu_stage_erofs_umount(const char *mountpoint, bool allow_detach_fallback)
 {
-    return unisu_stage_erofs_umount_ctl(mountpoint, NULL, allow_detach_fallback);
+    return omnisu_stage_erofs_umount_ctl(mountpoint, NULL, allow_detach_fallback);
 }

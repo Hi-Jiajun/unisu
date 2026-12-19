@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#ifndef UNISU_PUB_SPAWNISK_INTERNAL_H
-#define UNISU_PUB_SPAWNISK_INTERNAL_H
+#ifndef OMNISU_SPAWNISK_INTERNAL_H
+#define OMNISU_SPAWNISK_INTERNAL_H
 
 #include <stddef.h>
 #include "spawnisk_api.h"
@@ -88,4 +88,4 @@ int      spawnisk_loader_test_attach_slot_with_abi(void *dl_handle, uintptr_t me
                                                    const spawnisk_module_abi_t *abi);
 uint64_t spawnisk_loader_test_get_dlclose_count(void);
 
-#endif /* UNISU_PUB_SPAWNISK_INTERNAL_H */
+#endif /* OMNISU_SPAWNISK_INTERNAL_H */

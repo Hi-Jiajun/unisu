@@ -27,7 +27,7 @@
 #include <unistd.h>
 
 #include "arkposed_api.h"
-#include "unisu_elf_aps2.h"
+#include "omnisu_elf_aps2.h"
 
 #ifndef R_AARCH64_GLOB_DAT
 #define R_AARCH64_GLOB_DAT  1025U
@@ -3102,7 +3102,7 @@ static int ark_phdr_iter_cb(struct dl_phdr_info *info, size_t size, void *data)
     if (rela && relasz > 0U)
         scan_ark_rela_locked(rela, relasz, sctx);
     if (android_rela && android_relasz >= 6U)
-        (void)unisu_aps2_decode_rela(android_rela, android_relasz,
+        (void)omnisu_aps2_decode_rela(android_rela, android_relasz,
                                      ark_process_one_reloc_locked, sctx);
     return 0;
 }

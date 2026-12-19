@@ -4,8 +4,8 @@
  * modeled on libxposed 101/102 & Vector) for HarmonyOS NEXT ArkTS (.abc)
  * and N-API Dual-Runtime Extensibility.
  */
-#ifndef UNISU_PUB_ARKPOSED_API_H
-#define UNISU_PUB_ARKPOSED_API_H
+#ifndef OMNISU_ARKPOSED_API_H
+#define OMNISU_ARKPOSED_API_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -366,4 +366,4 @@ void arkposed_test_set_drain_timeout_ms(uint32_t timeout_ms);
 }
 #endif
 
-#endif /* UNISU_PUB_ARKPOSED_API_H */
+#endif /* OMNISU_ARKPOSED_API_H */

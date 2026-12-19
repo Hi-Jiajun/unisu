@@ -24,10 +24,10 @@ ALLOW_DOC_IMAGES = False
 FORBID_GPL_SPDX = True
 ALLOW_LINUX_SYSCALL_NOTE = True
 ALLOW_GPL_DIRS = ('kmod',)
-ALLOW_GPL_FILES = ('Kbuild', 'include/unisu_uapi.h')
+ALLOW_GPL_FILES = ('Kbuild', 'include/omnisu_uapi.h', 'include/unisu_uapi.h')
 
 RX_HOST_HOME = re.compile(
-    r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
+    r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|paeonia|paeoniaos|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
 )
 RX_MACOS_HOME = re.compile(
     r"(?<![A-Za-z0-9_./-])/Users/(?!(?:runner|user|yourname|currentUser)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"

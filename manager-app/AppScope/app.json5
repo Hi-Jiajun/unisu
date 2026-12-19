@@ -1,8 +1,8 @@
 {
   "app": {
-    "bundleName": "com.uniohos.unisu",
+    "bundleName": "org.omnisu.manager",
     "bundleType": "app",
-    "vendor": "UniOHOS",
+    "vendor": "OmniSU",
     "versionCode": 20000,
     "versionName": "2.0.0",
     "icon": "$media:app_icon",

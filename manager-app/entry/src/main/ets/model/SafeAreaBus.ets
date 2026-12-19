@@ -10,6 +10,8 @@ let currentBottomVp: number = 16;
 let currentLeftVp: number = 0;
 let currentRightVp: number = 0;
 let currentDarkMode: boolean = true;
+let userThemeOverride: boolean = false;
+let lastSystemColorMode: number | undefined = undefined;
 
 const safeListeners: Array<(topVp: number, botVp: number, leftVp: number, rightVp: number) => void> = [];
 const darkListeners: Array<(dark: boolean) => void> = [];
@@ -63,7 +65,7 @@ const OLED_DARK_THEME: ThemePalette = {
   textPrimary: "#F2F5FA",
   textSecondary: "#A3B0C4",
   textMuted: "#748299",
-  accent: "#3B82F6",
+  accent: "#F38FA3",
   accentSoft: "#152645",
   success: "981",
   successSoft: "#0E2E24",
@@ -86,7 +88,7 @@ const LIGHT_THEME: ThemePalette = {
   textPrimary: "#182431",
   textSecondary: "#526072",
   textMuted: "#717E90",
-  accent: "#0A59F7",
+  accent: "#D62846",
   accentSoft: "#E6F0FF",
   success: "#00A870",
   successSoft: "#E5F7F0",
@@ -105,8 +107,20 @@ export function getDarkMode(): boolean {
   return currentDarkMode;
 }
 
-export function setDarkMode(dark: boolean): void {
+export function hasUserThemeOverride(): boolean {
+  return userThemeOverride;
+}
+
+export function resetThemeStateForSystem(): void {
+  userThemeOverride = false;
+  lastSystemColorMode = undefined;
+}
+
+export function setDarkMode(dark: boolean, fromUser: boolean = false): void {
   const next = Boolean(dark);
+  if (fromUser) {
+    userThemeOverride = true;
+  }
   currentDarkMode = next;
   for (let i = 0; i < darkListeners.length; ++i) {
     try {
@@ -131,17 +145,19 @@ export function removeDarkModeListener(fn: ((dark: boolean) => void) | undefined
   }
 }
 
-export function syncColorModeFromConfig(cfg: any): boolean {
+export function syncColorModeFromConfig(cfg: any, forceIfUnchanged: boolean = true): boolean {
   try {
     if (cfg && typeof cfg.colorMode === "number") {
       /* HarmonyOS ConfigurationConstant.ColorMode: DARK=0, LIGHT=1, NOT_SET=-1 */
-      if (cfg.colorMode === 0) {
-        setDarkMode(true);
-        return true;
-      }
-      if (cfg.colorMode === 1) {
-        setDarkMode(false);
-        return false;
+      if (cfg.colorMode === 0 || cfg.colorMode === 1) {
+        const changed = lastSystemColorMode !== cfg.colorMode;
+        lastSystemColorMode = cfg.colorMode;
+        if (forceIfUnchanged || !userThemeOverride || changed) {
+          userThemeOverride = false;
+          const nextDark = cfg.colorMode === 0;
+          setDarkMode(nextDark, false);
+          return nextDark;
+        }
       }
     }
   } catch (_e) {
@@ -281,8 +297,8 @@ export function applyWindowThemeColors(mainWin: any, dark: boolean): void {
   try {
     if (typeof mainWin.setWindowSystemBarProperties === "function") {
       const p = mainWin.setWindowSystemBarProperties({
-        statusBarColor: "#00000000",
-        navigationBarColor: "#00000000",
+        statusBarColor: th.headerBg,
+        navigationBarColor: th.tabBarBg,
         statusBarContentColor: th.sysBarContent,
         navigationBarContentColor: th.sysBarContent
       });
@@ -305,12 +321,15 @@ export function configureStandaloneWindow(
       const res = mainWin.setWindowLayoutFullScreen(true);
       if (res && typeof res.then === "function") {
         res.then(() => {
+          applyWindowThemeColors(mainWin, currentDarkMode);
           if (typeof onFullScreenResult === "function") onFullScreenResult(true);
         }).catch(() => {
+          applyWindowThemeColors(mainWin, currentDarkMode);
           if (typeof onFullScreenResult === "function") onFullScreenResult(false);
         });
-      } else if (typeof onFullScreenResult === "function") {
-        onFullScreenResult(true);
+      } else {
+        applyWindowThemeColors(mainWin, currentDarkMode);
+        if (typeof onFullScreenResult === "function") onFullScreenResult(true);
       }
     }
   } catch (_eFs) {
