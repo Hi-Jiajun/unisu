@@ -16,7 +16,7 @@
 | Directory | License | Role |
 | :--- | :--- | :--- |
 | [`kmod/`](kmod/) | `GPL-2.0-only` | Zero-GOT Linux 6.x KMI companion kernel module (`omnisu.ko`), live SELinux domain resolver, pure-C HAP cryptographic verifier, RCU profile tables, and optional SRCU thin-hook patches. |
-| [`include/`](include/) | Dual / `Linux-syscall-note` | Syscall UAPI (`omnisu_uapi.h` under `GPL-2.0 WITH Linux-syscall-note`) and dual-licensed (`Apache-2.0 OR GPL-2.0-only`) portable HAP CMS/crypto/core headers. |
+| [`include/`](include/) | Dual / `Linux-syscall-note` | Syscall UAPI (`omnisu_uapi.h` under `GPL-2.0-only WITH Linux-syscall-note`) and dual-licensed (`Apache-2.0 OR GPL-2.0-only`) portable HAP CMS/crypto/core headers. |
 | [`userspace/`](userspace/) | `Apache-2.0` | Concurrent `AF_UNIX` `SO_PEERCRED` credential broker, minimal leaf-subtree Systemless engine, `stage_libs.erofs` runtime, and TSan-clean `/dev/__parameters__` seqlock `resetprop`. |
 | [`spawnisk/`](spawnisk/) | `Apache-2.0` | Native OpenHarmony `AddAppSpawnHook` stage loader with per-bundle scope isolation, APS2 ELF decoder, and ARM64 `BTI c + PACIBSP` inline hook engine. |
 | [`arkposed/`](arkposed/) & [`manager-app/`](manager-app/) | `Apache-2.0` | Dual-Track `ArkPosed` runtime (ELF PLT/GOT + Panda `.abc` bytecode splicing), `@omnisu/arkposed-api`, and deterministic Stage API 26 Manager HAP builder. |
@@ -39,7 +39,7 @@
 
 ---
 
-## 3. Quick Start (30-Second Host Verification)
+## 3. Quick Start (Host Verification)
 
 ```bash
 make hygiene && make host-test
@@ -48,7 +48,7 @@ python3 -B scripts/verify_selinux_cil.py --cil selinux/omnisu_root.cil --standal
 
 ---
 
-## 4. Upstream & Downstream Ecosystem
+## 4. Related Repositories
 
 - **Official Documentation Portal**: [Security & Power Architecture](https://paeoniaos.github.io/docs/architecture/security-and-power)
 - **PaeoniaOS Core & Silicon Kernel**: [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core), [`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)
@@ -58,6 +58,6 @@ python3 -B scripts/verify_selinux_cil.py --cil selinux/omnisu_root.cil --standal
 
 ## 5. License & Compliance
 
-- `kmod/`: `GPL-2.0-only` ([`LICENSES/GPL-2.0-only.txt`](LICENSES/GPL-2.0-only.txt)); `include/omnisu_uapi.h` under `GPL-2.0 WITH Linux-syscall-note`; `include/omnisu_core_logic.h`, `include/omnisu_hap_crypto.h`, `include/omnisu_hap_cms.h` dual-licensed `Apache-2.0 OR GPL-2.0-only`.
+- `kmod/`: `GPL-2.0-only` ([`LICENSES/GPL-2.0-only.txt`](LICENSES/GPL-2.0-only.txt)); `include/omnisu_uapi.h` under `GPL-2.0-only WITH Linux-syscall-note`; `include/omnisu_core_logic.h`, `include/omnisu_hap_crypto.h`, `include/omnisu_hap_cms.h` dual-licensed `Apache-2.0 OR GPL-2.0-only`.
 - `userspace/`, `spawnisk/`, `arkposed/`, `manager-app/`, `selinux/`, `tests/`, `scripts/`, documentation: `Apache-2.0` ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt)); see [`LICENSE`](LICENSE).
 - **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
