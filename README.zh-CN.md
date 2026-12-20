@@ -1,3 +1,8 @@
+> **仓库已归档并迁移**：项目已统一迁移至公开单仓 **[`Hi-Jiajun/OmniSU`](https://github.com/Hi-Jiajun/OmniSU)**。
+> 本仓库（`Hi-Jiajun/unisu`）仅作历史只读存档。后续源码更新、问题反馈与版本发布请前往 `https://github.com/Hi-Jiajun/OmniSU`。
+
+---
+
 [English](README.md) | **简体中文**
 
 # OmniSU：面向 OpenHarmony / HarmonyOS NEXT 的原生内核策略门禁与运行时扩展框架

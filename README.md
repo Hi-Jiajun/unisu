@@ -1,3 +1,8 @@
+> **Repository Archived / Moved**: Active development has moved to the unified public monorepo **[`Hi-Jiajun/OmniSU`](https://github.com/Hi-Jiajun/OmniSU)**.
+> This repository (`Hi-Jiajun/unisu`) is kept read-only for historical reference. Please open issues, pull requests, and follow future releases at `https://github.com/Hi-Jiajun/OmniSU`.
+
+---
+
 **English** | [简体中文](README.zh-CN.md)
 
 # OmniSU: Native Kernel-Backed Policy & Runtime Extension Stack for OpenHarmony / HarmonyOS NEXT
